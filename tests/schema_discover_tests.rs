@@ -205,12 +205,15 @@ async fn test_discover_enum_rename_warning() -> Result<(), DbErr> {
     Ok(())
 }
 
-/// Safe discover must NOT produce enum warnings even when variants changed.
+/// An enum variant change can never be auto-applied — it always needs a
+/// hand-written migration — so the notice must not be gated on `assumptions`.
+/// Turning assumptions off must never silently drop it from the report.
 #[sea_orm_macros::test]
 #[cfg(feature = "sqlx-postgres")]
 #[cfg(feature = "schema-sync")]
-async fn test_discover_safe_no_enum_warnings() -> Result<(), DbErr> {
-    let ctx = TestContext::new("test_discover_safe_no_enum_warnings").await;
+async fn test_discover_enum_variant_change_reported_without_assumptions() -> Result<(), DbErr> {
+    let ctx =
+        TestContext::new("test_discover_enum_variant_change_reported_without_assumptions").await;
     let db = &ctx.db;
 
     db.get_schema_builder()
@@ -235,8 +238,8 @@ async fn test_discover_safe_no_enum_warnings() -> Result<(), DbErr> {
         result
             .suggestions
             .iter()
-            .all(|s| s.kind != sea_orm::schema::SuggestionKind::EnumVariantChange),
-        "safe discover should not suggest enum changes; got: {:?}",
+            .any(|s| s.kind == sea_orm::schema::SuggestionKind::EnumVariantChange),
+        "enum variant change must be reported even with assumptions off; got: {:?}",
         result.suggestions
     );
 

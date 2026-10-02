@@ -1,9 +1,18 @@
 //! Suggested fixes emitted during schema discovery.
 //!
 //! Suggestions are heuristic-powered proposals for renames and other changes
-//! that the system can reasonably detect. They are only generated when the
-//! `assumptions` flag is enabled. Suggestions reference the changes they
-//! act upon via [`ChangeId`].
+//! that the system can reasonably detect. Suggestions reference the changes
+//! they act upon via [`ChangeId`].
+//!
+//! The `assumptions` flag decides whether a suggestion is *acted on*, not
+//! whether it is reported:
+//!
+//! - With assumptions on, a detected rename is auto-applied and the suggestion
+//!   records what was done (and how to override it).
+//! - With assumptions off, the same rename falls back to DROP + ADD and the
+//!   suggestion says so.
+//! - Enum variant changes and enum renames can never be auto-applied, so their
+//!   suggestions are reported the same way either way.
 
 use super::changes::ChangeId;
 
@@ -21,15 +30,22 @@ pub struct DiscoverSuggestion {
 
 /// Categories of schema discovery suggestions.
 ///
-/// Suggestions are only generated when `assumptions` is enabled.
-/// They represent changes that the system can heuristically detect and auto-apply.
+/// These are changes the system detects heuristically. Whether one is
+/// auto-applied depends on the `assumptions` flag; whether it is reported
+/// does not.
 #[cfg_attr(docsrs, doc(cfg(feature = "schema-sync")))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SuggestionKind {
-    /// A column was removed and another with the same type was added — obvious rename (auto-assumed).
+    /// A column or table was removed and a matching one added — an obvious
+    /// rename. Auto-applied when `assumptions` is on, reported as a proposal
+    /// when it is off.
     PossibleRename,
     /// An enum type exists in both DB and entities but with different variants.
+    /// Never auto-applied: adding variants needs `ALTER TYPE ... ADD VALUE` and
+    /// removing them needs the type recreated, so this always has to be
+    /// migrated by hand.
     EnumVariantChange,
-    /// An enum type appears to have been renamed (same variants, different name).
+    /// An enum type appears to have been renamed (same variants, different
+    /// name). Never auto-applied — needs `ALTER TYPE ... RENAME TO`.
     EnumRename,
 }

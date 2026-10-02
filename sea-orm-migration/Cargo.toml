@@ -1,6 +1,5 @@
-# TODO: temporary change for development
-# [workspace]
-# # A separate workspace
+[workspace]
+# A separate workspace
 
 [package]
 authors       = ["Billy Chan <ccw.billy.123@gmail.com>"]

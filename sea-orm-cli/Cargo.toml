@@ -1,5 +1,5 @@
-# [workspace]
-# # A separate workspace
+[workspace]
+# A separate workspace
 
 [package]
 authors = [

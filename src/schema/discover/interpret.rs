@@ -339,30 +339,45 @@ fn interpret_table_creates(
     }
 }
 
-/// Column type equivalence for table-move signature matching. Treats
-/// `Integer`/`BigInteger` as interchangeable: SQLite's `INTEGER PRIMARY KEY`
-/// round-trips from discovery as `BigInteger`, even though an entity with an
-/// `i32` primary key declares it as `Integer` — the create side of a move is
-/// always the entity's own declared schema, while the drop side is always
-/// DB-introspected, so this mismatch would otherwise silently defeat exact
-/// signature matching for essentially every table with an auto-increment key.
+/// Column type equivalence for table-move signature matching
 fn column_types_equivalent(
+    db_backend: DbBackend,
     a: &Option<sea_query::ColumnType>,
     b: &Option<sea_query::ColumnType>,
 ) -> bool {
-    use sea_query::ColumnType::{BigInteger, Integer};
+    use sea_query::ColumnType::{
+        BigInteger, BigUnsigned, Integer, SmallUnsigned, String, TinyUnsigned, Unsigned, VarBinary,
+    };
+    use sea_query::StringLen;
+
     match (a, b) {
-        (Some(Integer), Some(BigInteger)) | (Some(BigInteger), Some(Integer)) => true,
+        // SQLite has one integer storage class; discovery can't distinguish
+        // width or signedness after the fact, so only apply this on SQLite.
+        (
+            Some(Integer | BigInteger | TinyUnsigned | SmallUnsigned | Unsigned | BigUnsigned),
+            Some(BigInteger),
+        )
+        | (
+            Some(BigInteger),
+            Some(Integer | BigInteger | TinyUnsigned | SmallUnsigned | Unsigned | BigUnsigned),
+        ) if db_backend == DbBackend::Sqlite => true,
+
+        (Some(String(StringLen::None)), Some(String(_)))
+        | (Some(String(_)), Some(String(StringLen::None))) => true,
+
+        (Some(VarBinary(StringLen::None)), Some(VarBinary(_)))
+        | (Some(VarBinary(_)), Some(VarBinary(StringLen::None))) => true,
+
         _ => a == b,
     }
 }
 
 /// Column signature equality used for table-move detection, tolerant of the
 /// entity-vs-introspected type quirks handled by [`column_types_equivalent`].
-fn signatures_match(a: &[ColumnSignature], b: &[ColumnSignature]) -> bool {
+fn signatures_match(db_backend: DbBackend, a: &[ColumnSignature], b: &[ColumnSignature]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b.iter()).all(|(a, b)| {
-            a.name == b.name && column_types_equivalent(&a.column_type, &b.column_type)
+            a.name == b.name && column_types_equivalent(db_backend, &a.column_type, &b.column_type)
         })
 }
 
@@ -411,7 +426,7 @@ fn interpret_table_moves(
         // proximity heuristic (tables have no natural position to compare).
         let matches: Vec<_> = creates
             .iter()
-            .filter(|(_, _, _, cols)| signatures_match(cols, drop_columns))
+            .filter(|(_, _, _, cols)| signatures_match(config.db_backend, cols, drop_columns))
             .collect();
         if matches.len() != 1 {
             continue;
@@ -419,7 +434,7 @@ fn interpret_table_moves(
         let &(create_id, to_table, create_stmt, _) = matches[0];
         let reverse_matches = drops
             .iter()
-            .filter(|(_, _, cols)| signatures_match(cols, drop_columns))
+            .filter(|(_, _, cols)| signatures_match(config.db_backend, cols, drop_columns))
             .count();
         if reverse_matches != 1 {
             continue;
@@ -1346,6 +1361,71 @@ mod tests {
                 .contains("RENAME"),
             "got: {}",
             result.statements[0].stmt.sql
+        );
+    }
+
+    /// Regression test: an entity declares plain `String` as
+    /// `String(StringLen::None)` and lets the backend pick a width, but MySQL
+    /// stores `varchar(255)` and introspection reads it back as
+    /// `String(StringLen::N(255))`. Comparing the two exactly defeated move
+    /// detection for any table with a plain string column.
+    #[test]
+    fn table_move_detected_despite_backend_resolved_string_length() {
+        let introspected = vec![ColumnSignature {
+            name: "name".to_string(),
+            column_type: Some(sea_query::ColumnType::String(sea_query::StringLen::N(255))),
+        }];
+        let declared = vec![ColumnSignature {
+            name: "name".to_string(),
+            column_type: Some(sea_query::ColumnType::String(sea_query::StringLen::None)),
+        }];
+
+        let mut change_set = ChangeSet::default();
+        record_table_create(&mut change_set, TableId::new("destination"), declared);
+        record_table_drop(&mut change_set, TableId::new("origin"), introspected);
+
+        let result = interpret(
+            change_set,
+            &InterpretConfig {
+                db_backend: DbBackend::MySql,
+                assumptions: true,
+            },
+        );
+
+        assert_eq!(result.table_moves.len(), 1, "got: {:?}", result.table_moves);
+        assert_eq!(result.table_moves[0].from_name(), "origin");
+        assert_eq!(result.table_moves[0].to_name(), "destination");
+    }
+
+    /// Two *concrete* string lengths are still a real difference — only an
+    /// unspecified length is treated as "whatever the backend chose".
+    #[test]
+    fn table_move_not_detected_for_differing_concrete_string_lengths() {
+        let short = vec![ColumnSignature {
+            name: "name".to_string(),
+            column_type: Some(sea_query::ColumnType::String(sea_query::StringLen::N(64))),
+        }];
+        let long = vec![ColumnSignature {
+            name: "name".to_string(),
+            column_type: Some(sea_query::ColumnType::String(sea_query::StringLen::N(255))),
+        }];
+
+        let mut change_set = ChangeSet::default();
+        record_table_create(&mut change_set, TableId::new("destination"), short);
+        record_table_drop(&mut change_set, TableId::new("origin"), long);
+
+        let result = interpret(
+            change_set,
+            &InterpretConfig {
+                db_backend: DbBackend::MySql,
+                assumptions: true,
+            },
+        );
+
+        assert!(
+            result.table_moves.is_empty(),
+            "got: {:?}",
+            result.table_moves
         );
     }
 }
