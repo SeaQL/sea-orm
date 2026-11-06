@@ -5,8 +5,7 @@ use sea_orm::sea_query::{
     TableRenameStatement, TableTruncateStatement,
     extension::postgres::{TypeAlterStatement, TypeCreateStatement, TypeDropStatement},
 };
-use sea_orm::{ConnectionTrait, DbBackend, DbErr, StatementBuilder, TransactionTrait};
-#[allow(unused_imports)]
+use sea_orm::{ConnectionTrait, DbBackend, DbErr, QueryResult, StatementBuilder, TransactionTrait};
 use sea_schema::probe::SchemaProbe;
 
 /// Helper struct for writing migration scripts in migration file
@@ -24,19 +23,19 @@ impl<'c> SchemaManager<'c> {
         }
     }
 
-    pub async fn execute<S>(&self, stmt: S) -> Result<(), DbErr>
+    pub fn execute<S>(&self, stmt: S) -> impl Future<Output = Result<(), DbErr>>
     where
         S: StatementBuilder,
     {
-        self.conn.execute(&stmt).await.map(|_| ())
+        async move { self.conn.execute(&stmt).await.map(|_| ()) }
     }
 
     #[doc(hidden)]
-    pub async fn exec_stmt<S>(&self, stmt: S) -> Result<(), DbErr>
+    pub fn exec_stmt<S>(&self, stmt: S) -> impl Future<Output = Result<(), DbErr>>
     where
         S: StatementBuilder,
     {
-        self.conn.execute(&stmt).await.map(|_| ())
+        self.execute(stmt)
     }
 
     pub fn get_database_backend(&self) -> DbBackend {
@@ -74,56 +73,103 @@ impl SchemaManager<'_> {
 
 /// Schema Creation
 impl SchemaManager<'_> {
-    pub async fn create_table(&self, stmt: TableCreateStatement) -> Result<(), DbErr> {
-        self.execute(stmt).await
+    pub fn create_table(
+        &self,
+        stmt: TableCreateStatement,
+    ) -> impl Future<Output = Result<(), DbErr>> {
+        self.execute(stmt)
     }
 
-    pub async fn create_index(&self, stmt: IndexCreateStatement) -> Result<(), DbErr> {
-        self.execute(stmt).await
+    pub fn create_index(
+        &self,
+        stmt: IndexCreateStatement,
+    ) -> impl Future<Output = Result<(), DbErr>> {
+        self.execute(stmt)
     }
 
-    pub async fn create_foreign_key(&self, stmt: ForeignKeyCreateStatement) -> Result<(), DbErr> {
-        self.execute(stmt).await
+    pub fn create_foreign_key(
+        &self,
+        stmt: ForeignKeyCreateStatement,
+    ) -> impl Future<Output = Result<(), DbErr>> {
+        self.execute(stmt)
     }
 
-    pub async fn create_type(&self, stmt: TypeCreateStatement) -> Result<(), DbErr> {
-        self.execute(stmt).await
+    pub fn create_type(
+        &self,
+        stmt: TypeCreateStatement,
+    ) -> impl Future<Output = Result<(), DbErr>> {
+        self.execute(stmt)
     }
 }
 
 /// Schema Mutation
 impl SchemaManager<'_> {
-    pub async fn alter_table(&self, stmt: TableAlterStatement) -> Result<(), DbErr> {
-        self.execute(stmt).await
+    pub fn alter_table(
+        &self,
+        stmt: TableAlterStatement,
+    ) -> impl Future<Output = Result<(), DbErr>> {
+        self.execute(stmt)
     }
 
-    pub async fn drop_table(&self, stmt: TableDropStatement) -> Result<(), DbErr> {
-        self.execute(stmt).await
+    pub fn drop_table(&self, stmt: TableDropStatement) -> impl Future<Output = Result<(), DbErr>> {
+        self.execute(stmt)
     }
 
-    pub async fn rename_table(&self, stmt: TableRenameStatement) -> Result<(), DbErr> {
-        self.execute(stmt).await
+    pub fn rename_table(
+        &self,
+        stmt: TableRenameStatement,
+    ) -> impl Future<Output = Result<(), DbErr>> {
+        self.execute(stmt)
     }
 
-    pub async fn truncate_table(&self, stmt: TableTruncateStatement) -> Result<(), DbErr> {
-        self.execute(stmt).await
+    pub fn truncate_table(
+        &self,
+        stmt: TableTruncateStatement,
+    ) -> impl Future<Output = Result<(), DbErr>> {
+        self.execute(stmt)
     }
 
-    pub async fn drop_index(&self, stmt: IndexDropStatement) -> Result<(), DbErr> {
-        self.execute(stmt).await
+    pub fn drop_index(&self, stmt: IndexDropStatement) -> impl Future<Output = Result<(), DbErr>> {
+        self.execute(stmt)
     }
 
-    pub async fn drop_foreign_key(&self, stmt: ForeignKeyDropStatement) -> Result<(), DbErr> {
-        self.execute(stmt).await
+    pub fn drop_foreign_key(
+        &self,
+        stmt: ForeignKeyDropStatement,
+    ) -> impl Future<Output = Result<(), DbErr>> {
+        self.execute(stmt)
     }
 
-    pub async fn alter_type(&self, stmt: TypeAlterStatement) -> Result<(), DbErr> {
-        self.execute(stmt).await
+    pub fn alter_type(&self, stmt: TypeAlterStatement) -> impl Future<Output = Result<(), DbErr>> {
+        self.execute(stmt)
     }
 
-    pub async fn drop_type(&self, stmt: TypeDropStatement) -> Result<(), DbErr> {
-        self.execute(stmt).await
+    pub fn drop_type(&self, stmt: TypeDropStatement) -> impl Future<Output = Result<(), DbErr>> {
+        self.execute(stmt)
     }
+}
+
+fn table_probe_query<T: AsRef<str>>(
+    backend: DbBackend,
+    table: T,
+) -> Result<SelectStatement, DbErr> {
+    match backend {
+        #[cfg(feature = "sqlx-mysql")]
+        DbBackend::MySql => Ok(sea_schema::mysql::MySql.has_table(table)),
+        #[cfg(feature = "sqlx-postgres")]
+        DbBackend::Postgres => Ok(sea_schema::postgres::Postgres.has_table(table)),
+        #[cfg(feature = "sqlx-sqlite")]
+        DbBackend::Sqlite => Ok(sea_schema::sqlite::Sqlite.has_table(table)),
+        other => Err(DbErr::BackendNotSupported {
+            db: other.as_str(),
+            ctx: "has_table",
+        }),
+    }
+}
+
+fn table_probe_result(row: Option<QueryResult>) -> Result<bool, DbErr> {
+    let row = row.ok_or_else(|| DbErr::Custom("Failed to check table exists".to_owned()))?;
+    row.try_get("", "has_table")
 }
 
 /// Schema Inspection.
@@ -132,65 +178,66 @@ impl SchemaManager<'_> {
     where
         T: AsRef<str>,
     {
-        has_table(&self.conn, table).await
+        let stmt = self
+            .conn
+            .build(&table_probe_query(self.get_database_backend(), table)?);
+        table_probe_result(self.conn.query_one_raw(stmt).await?)
     }
 
-    pub async fn has_column<T, C>(&self, _table: T, _column: C) -> Result<bool, DbErr>
+    pub async fn has_column<T, C>(&self, table: T, column: C) -> Result<bool, DbErr>
     where
         T: AsRef<str>,
         C: AsRef<str>,
     {
-        let _stmt: SelectStatement = match self.conn.get_database_backend() {
-            #[cfg(feature = "sqlx-mysql")]
-            DbBackend::MySql => sea_schema::mysql::MySql.has_column(_table, _column),
-            #[cfg(feature = "sqlx-postgres")]
-            DbBackend::Postgres => sea_schema::postgres::Postgres.has_column(_table, _column),
-            #[cfg(feature = "sqlx-sqlite")]
-            DbBackend::Sqlite => sea_schema::sqlite::Sqlite.has_column(_table, _column),
-            #[allow(unreachable_patterns)]
-            other => {
-                return Err(DbErr::BackendNotSupported {
+        let stmt = {
+            let query: SelectStatement = match self.conn.get_database_backend() {
+                #[cfg(feature = "sqlx-mysql")]
+                DbBackend::MySql => Ok(sea_schema::mysql::MySql.has_column(table, column)),
+                #[cfg(feature = "sqlx-postgres")]
+                DbBackend::Postgres => Ok(sea_schema::postgres::Postgres.has_column(table, column)),
+                #[cfg(feature = "sqlx-sqlite")]
+                DbBackend::Sqlite => Ok(sea_schema::sqlite::Sqlite.has_column(table, column)),
+                other => Err(DbErr::BackendNotSupported {
                     db: other.as_str(),
                     ctx: "has_column",
-                });
-            }
+                }),
+            }?;
+            self.conn.build(&query)
         };
 
-        #[allow(unreachable_code)]
         let res = self
             .conn
-            .query_one(&_stmt)
+            .query_one_raw(stmt)
             .await?
             .ok_or_else(|| DbErr::Custom("Failed to check column exists".to_owned()))?;
 
         res.try_get("", "has_column")
     }
 
-    pub async fn has_index<T, I>(&self, _table: T, _index: I) -> Result<bool, DbErr>
+    pub async fn has_index<T, I>(&self, table: T, index: I) -> Result<bool, DbErr>
     where
         T: AsRef<str>,
         I: AsRef<str>,
     {
-        let _stmt: SelectStatement = match self.conn.get_database_backend() {
-            #[cfg(feature = "sqlx-mysql")]
-            DbBackend::MySql => sea_schema::mysql::MySql.has_index(_table, _index),
-            #[cfg(feature = "sqlx-postgres")]
-            DbBackend::Postgres => sea_schema::postgres::Postgres.has_index(_table, _index),
-            #[cfg(feature = "sqlx-sqlite")]
-            DbBackend::Sqlite => sea_schema::sqlite::Sqlite.has_index(_table, _index),
-            #[allow(unreachable_patterns)]
-            other => {
-                return Err(DbErr::BackendNotSupported {
+        let stmt = {
+            let query: SelectStatement = match self.conn.get_database_backend() {
+                #[cfg(feature = "sqlx-mysql")]
+                DbBackend::MySql => Ok(sea_schema::mysql::MySql.has_index(table, index)),
+                #[cfg(feature = "sqlx-postgres")]
+                DbBackend::Postgres => Ok(sea_schema::postgres::Postgres.has_index(table, index)),
+                #[cfg(feature = "sqlx-sqlite")]
+                DbBackend::Sqlite => Ok(sea_schema::sqlite::Sqlite.has_index(table, index)),
+                other => Err(DbErr::BackendNotSupported {
                     db: other.as_str(),
                     ctx: "has_index",
-                });
-            }
+                }),
+            }?;
+            self.conn.build(&query)
         };
 
-        #[allow(unreachable_code)]
         let res = self
             .conn
-            .query_one(&_stmt)
+            .query_one_raw(stmt)
             .await?
             .ok_or_else(|| DbErr::Custom("Failed to check index exists".to_owned()))?;
 
@@ -198,32 +245,11 @@ impl SchemaManager<'_> {
     }
 }
 
-pub(crate) async fn has_table<C, T>(conn: &C, _table: T) -> Result<bool, DbErr>
+pub(crate) async fn has_table<C, T>(conn: &C, table: T) -> Result<bool, DbErr>
 where
     C: ConnectionTrait,
     T: AsRef<str>,
 {
-    let _stmt: SelectStatement = match conn.get_database_backend() {
-        #[cfg(feature = "sqlx-mysql")]
-        DbBackend::MySql => sea_schema::mysql::MySql.has_table(_table),
-        #[cfg(feature = "sqlx-postgres")]
-        DbBackend::Postgres => sea_schema::postgres::Postgres.has_table(_table),
-        #[cfg(feature = "sqlx-sqlite")]
-        DbBackend::Sqlite => sea_schema::sqlite::Sqlite.has_table(_table),
-        #[allow(unreachable_patterns)]
-        other => {
-            return Err(DbErr::BackendNotSupported {
-                db: other.as_str(),
-                ctx: "has_table",
-            });
-        }
-    };
-
-    #[allow(unreachable_code)]
-    let res = conn
-        .query_one(&_stmt)
-        .await?
-        .ok_or_else(|| DbErr::Custom("Failed to check table exists".to_owned()))?;
-
-    res.try_get("", "has_table")
+    let query = table_probe_query(conn.get_database_backend(), table)?;
+    table_probe_result(conn.query_one(&query).await?)
 }

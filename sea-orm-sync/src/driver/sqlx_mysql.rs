@@ -13,9 +13,12 @@ use sqlx::{
 use sea_query_sqlx::SqlxValues;
 use tracing::instrument;
 
+use crate::database::tracing_spans::in_span;
+
 use crate::{
     AccessMode, ConnectOptions, DatabaseConnection, DatabaseConnectionType, DatabaseTransaction,
-    DbBackend, IsolationLevel, Statement, TransactionError, debug_print, error::*, executor::*,
+    IsolationLevel, Statement, TransactionConnection, TransactionError, debug_print, error::*,
+    executor::*,
 };
 
 use super::sqlx_common::*;
@@ -64,64 +67,73 @@ impl SqlxMySqlConnector {
     }
 
     /// Add configuration options for the MySQL database
-    #[instrument(level = "trace", skip(options))]
     pub fn connect(options: ConnectOptions) -> Result<DatabaseConnection, DbErr> {
-        let record_stmt_in_spans = options.get_record_stmt_in_spans();
-        let mut sqlx_opts = options
-            .url
-            .parse::<MySqlConnectOptions>()
-            .map_err(sqlx_error_to_conn_err)?;
-        use sqlx::ConnectOptions;
-        if !options.sqlx_logging {
-            sqlx_opts = sqlx_opts.disable_statement_logging();
-        } else {
-            sqlx_opts = sqlx_opts.log_statements(options.sqlx_logging_level);
-            if options.sqlx_slow_statements_logging_level != LevelFilter::Off {
-                sqlx_opts = sqlx_opts.log_slow_statements(
-                    options.sqlx_slow_statements_logging_level,
-                    options.sqlx_slow_statements_logging_threshold,
-                );
+        let connect = |options: ConnectOptions| {
+            let record_stmt_in_spans = options.get_record_stmt_in_spans();
+            let mut sqlx_opts = options
+                .url
+                .parse::<MySqlConnectOptions>()
+                .map_err(sqlx_error_to_conn_err)?;
+            use sqlx::ConnectOptions as _;
+            if !options.sqlx_logging {
+                sqlx_opts = sqlx_opts.disable_statement_logging();
+            } else {
+                sqlx_opts = sqlx_opts.log_statements(options.sqlx_logging_level);
+                if options.sqlx_slow_statements_logging_level != LevelFilter::Off {
+                    sqlx_opts = sqlx_opts.log_slow_statements(
+                        options.sqlx_slow_statements_logging_level,
+                        options.sqlx_slow_statements_logging_threshold,
+                    );
+                }
             }
-        }
 
-        if let Some(f) = &options.mysql_opts_fn {
-            sqlx_opts = f(sqlx_opts);
-        }
-        let after_connect = options.after_connect.clone();
-        let connect_lazy = options.connect_lazy;
-        let mysql_pool_opts_fn = options.mysql_pool_opts_fn.clone();
-        let mysql_before_acquire = options.mysql_before_acquire_fn.clone();
-        let ping_after_idle = options.test_before_acquire_if_idle_for;
-        let mut pool_options = options.sqlx_pool_options();
-        pool_options = crate::ConnectOptions::apply_before_acquire::<sqlx::MySql>(
-            pool_options,
-            ping_after_idle,
-            mysql_before_acquire,
-        );
-        if let Some(f) = &mysql_pool_opts_fn {
-            pool_options = f(pool_options);
-        }
-        let pool = if connect_lazy {
-            pool_options.connect_lazy_with(sqlx_opts)
-        } else {
-            pool_options
-                .connect_with(sqlx_opts)
-                .map_err(sqlx_error_to_conn_err)?
+            if let Some(f) = &options.mysql_opts_fn {
+                sqlx_opts = f(sqlx_opts);
+            }
+            let after_connect = options.after_connect.clone();
+            let connect_lazy = options.connect_lazy;
+            let mysql_pool_opts_fn = options.mysql_pool_opts_fn.clone();
+            let mysql_before_acquire = options.mysql_before_acquire_fn.clone();
+            let ping_after_idle = options.test_before_acquire_if_idle_for;
+            let mut pool_options = options.sqlx_pool_options();
+            pool_options = ConnectOptions::apply_before_acquire::<MySql>(
+                pool_options,
+                ping_after_idle,
+                mysql_before_acquire,
+            );
+            if let Some(f) = &mysql_pool_opts_fn {
+                pool_options = f(pool_options);
+            }
+            #[cfg_attr(
+                not(feature = "sync"),
+                expect(
+                    clippy::large_futures,
+                    reason = "Await SQLx pool startup inline without a separate allocation"
+                )
+            )]
+            let pool = if connect_lazy {
+                pool_options.connect_lazy_with(sqlx_opts)
+            } else {
+                pool_options
+                    .connect_with(sqlx_opts)
+                    .map_err(sqlx_error_to_conn_err)?
+            };
+
+            let conn: DatabaseConnection =
+                DatabaseConnectionType::SqlxMySqlPoolConnection(SqlxMySqlPoolConnection {
+                    pool,
+                    metric_callback: None,
+                    record_stmt_in_spans,
+                })
+                .into();
+
+            if let Some(cb) = after_connect {
+                cb(conn.clone())?;
+            }
+
+            Ok(conn)
         };
-
-        let conn: DatabaseConnection =
-            DatabaseConnectionType::SqlxMySqlPoolConnection(SqlxMySqlPoolConnection {
-                pool,
-                metric_callback: None,
-                record_stmt_in_spans,
-            })
-            .into();
-
-        if let Some(cb) = after_connect {
-            cb(conn.clone())?;
-        }
-
-        Ok(conn)
+        in_span(options, |_| tracing::trace_span!("connect"), connect)
     }
 }
 
@@ -137,16 +149,17 @@ impl SqlxMySqlConnector {
     }
 }
 
+#[allow(clippy::large_futures)]
 impl SqlxMySqlPoolConnection {
     /// Execute a [Statement] on a MySQL backend
     #[instrument(level = "trace", skip(stmt))]
     pub fn execute(&self, stmt: Statement) -> Result<ExecResult, DbErr> {
         debug_print!("{}", stmt);
 
-        let query = sqlx_query(&stmt);
         let mut conn = self.pool.acquire().map_err(sqlx_conn_acquire_err)?;
+        let query = sqlx_query(&stmt);
         crate::metric::metric!(self.metric_callback, &stmt, {
-            match query.execute(&mut *conn) {
+            match collect_exec_results(Executor::fetch_many(&mut *conn, query)) {
                 Ok(res) => Ok(res.into()),
                 Err(err) => Err(sqlx_error_to_exec_err(err)),
             }
@@ -159,7 +172,10 @@ impl SqlxMySqlPoolConnection {
         debug_print!("{}", sql);
 
         let conn = &mut self.pool.acquire().map_err(sqlx_conn_acquire_err)?;
-        match conn.execute(sqlx::AssertSqlSafe(sql.to_owned())) {
+        match collect_exec_results(Executor::fetch_many(
+            &mut **conn,
+            sqlx::AssertSqlSafe(sql.to_owned()),
+        )) {
             Ok(res) => Ok(res.into()),
             Err(err) => Err(sqlx_error_to_exec_err(err)),
         }
@@ -170,16 +186,14 @@ impl SqlxMySqlPoolConnection {
     pub fn query_one(&self, stmt: Statement) -> Result<Option<QueryResult>, DbErr> {
         debug_print!("{}", stmt);
 
-        let query = sqlx_query(&stmt);
         let mut conn = self.pool.acquire().map_err(sqlx_conn_acquire_err)?;
+        let query = sqlx_query(&stmt);
         crate::metric::metric!(self.metric_callback, &stmt, {
-            match query.fetch_one(&mut *conn) {
-                Ok(row) => Ok(Some(row.into())),
-                Err(err) => match err {
-                    sqlx::Error::RowNotFound => Ok(None),
-                    _ => Err(sqlx_error_to_query_err(err)),
-                },
-            }
+            sqlx_optional_row_result(
+                (&mut *conn)
+                    .fetch_optional(query)
+                    .map(|row| row.map(Into::into)),
+            )
         })
     }
 
@@ -188,39 +202,14 @@ impl SqlxMySqlPoolConnection {
     pub fn query_all(&self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr> {
         debug_print!("{}", stmt);
 
-        let query = sqlx_query(&stmt);
         let mut conn = self.pool.acquire().map_err(sqlx_conn_acquire_err)?;
+        let query = sqlx_query(&stmt);
         crate::metric::metric!(self.metric_callback, &stmt, {
-            match query.fetch_all(&mut *conn) {
+            match query.fetch(&mut *conn).try_collect::<Vec<_>>() {
                 Ok(rows) => Ok(rows.into_iter().map(|r| r.into()).collect()),
                 Err(err) => Err(sqlx_error_to_query_err(err)),
             }
         })
-    }
-
-    pub(crate) fn query_rows(&self, stmt: Statement) -> crate::QueryRows<'static> {
-        let span = tracing::trace_span!("query_all", self = ?self);
-        let pool = self.pool.clone();
-        let metric_callback = self.metric_callback.clone();
-        let rows = async_stream::try_stream! {
-            debug_print!("{}", stmt);
-            let mut conn = pool.acquire().map_err(sqlx_conn_acquire_err)?;
-            let query = sqlx_query(&stmt);
-            let stream = query
-                .fetch(&mut *conn)
-                .map_ok(Into::into)
-                .map_err(sqlx_error_to_query_err);
-            let mut stream = crate::database::stream::metric::MetricStream::new(
-                &metric_callback,
-                &stmt,
-                Some(std::time::Duration::ZERO),
-                stream,
-            );
-            while let Some(row) = stream.try_next()? {
-                yield row;
-            }
-        };
-        crate::QueryRows::new(Box::new(rows)).with_span(span)
     }
 
     /// Stream the results of executing a SQL query
@@ -288,6 +277,13 @@ impl SqlxMySqlPoolConnection {
     /// Checks if a connection to the database is still valid.
     pub fn ping(&self) -> Result<(), DbErr> {
         let conn = &mut self.pool.acquire().map_err(sqlx_conn_acquire_err)?;
+        #[cfg_attr(
+            not(feature = "sync"),
+            expect(
+                clippy::large_futures,
+                reason = "Keep the SQLx ping future inline to avoid an extra allocation"
+            )
+        )]
         match conn.ping() {
             Ok(_) => Ok(()),
             Err(err) => Err(sqlx_error_to_conn_err(err)),
@@ -336,26 +332,26 @@ pub(crate) fn set_transaction_config(
     isolation_level: Option<IsolationLevel>,
     access_mode: Option<AccessMode>,
 ) -> Result<(), DbErr> {
-    let mut settings = Vec::new();
+    use futures_util::{FutureExt, future::OptionFuture};
 
-    if let Some(isolation_level) = isolation_level {
-        settings.push(format!("ISOLATION LEVEL {isolation_level}"));
-    }
-
-    if let Some(access_mode) = access_mode {
-        settings.push(access_mode.to_string());
-    }
-
-    if !settings.is_empty() {
-        let stmt = Statement {
-            sql: format!("SET TRANSACTION {}", settings.join(", ")),
-            values: None,
-            db_backend: DbBackend::MySql,
+    {
+        let sql = match (isolation_level, access_mode) {
+            (Some(level), Some(mode)) => format!("SET TRANSACTION ISOLATION LEVEL {level}, {mode}"),
+            (Some(level), None) => format!("SET TRANSACTION ISOLATION LEVEL {level}"),
+            (None, Some(mode)) => format!("SET TRANSACTION {mode}"),
+            (None, None) => return None,
         };
-        let query = sqlx_query(&stmt);
-        conn.execute(query).map_err(sqlx_error_to_exec_err)?;
+
+        let query = sqlx::query_with(sqlx::AssertSqlSafe(sql), SqlxValues(Values(Vec::new())));
+        Some(conn.execute(query))
     }
-    Ok(())
+    .then(OptionFuture::from)
+    .map(|result| {
+        result
+            .transpose()
+            .map(|_| ())
+            .map_err(sqlx_error_to_exec_err)
+    })
 }
 
 #[cfg(feature = "stream")]
@@ -386,7 +382,7 @@ impl crate::DatabaseTransaction {
         access_mode: Option<AccessMode>,
     ) -> Result<crate::DatabaseTransaction, DbErr> {
         Self::begin(
-            Arc::new(Mutex::new(crate::InnerConnection::MySql(inner))),
+            TransactionConnection::new(Mutex::new(crate::InnerConnection::MySql(inner))),
             crate::DbBackend::MySql,
             metric_callback,
             record_stmt_in_spans,

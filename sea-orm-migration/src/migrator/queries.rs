@@ -2,16 +2,12 @@ use sea_orm::sea_query::{self, Expr, ExprTrait, Query, SelectStatement, SimpleEx
 use sea_orm::{
     ActiveModelTrait, Condition, ConnectionTrait, DbErr, DeriveIden, DynIden, EntityTrait,
 };
-#[allow(unused_imports)]
-use sea_schema::probe::SchemaProbe;
+use {sea_orm::DbBackend, sea_schema::probe::SchemaProbe};
 
 pub fn query_tables<C>(db: &C) -> Result<SelectStatement, DbErr>
 where
     C: ConnectionTrait,
 {
-    #[allow(unused_imports)]
-    use sea_orm::DbBackend;
-
     match db.get_database_backend() {
         #[cfg(feature = "sqlx-mysql")]
         DbBackend::MySql => Ok(sea_schema::mysql::MySql.query_tables()),
@@ -19,7 +15,6 @@ where
         DbBackend::Postgres => Ok(sea_schema::postgres::Postgres.query_tables()),
         #[cfg(feature = "sqlx-sqlite")]
         DbBackend::Sqlite => Ok(sea_schema::sqlite::Sqlite.query_tables()),
-        #[allow(unreachable_patterns)]
         other => Err(DbErr::BackendNotSupported {
             db: other.as_str(),
             ctx: "query_tables",
@@ -32,9 +27,6 @@ pub fn get_current_schema<C>(db: &C) -> SimpleExpr
 where
     C: ConnectionTrait,
 {
-    #[allow(unused_imports)]
-    use sea_orm::DbBackend;
-
     match db.get_database_backend() {
         #[cfg(feature = "sqlx-mysql")]
         DbBackend::MySql => sea_schema::mysql::MySql::get_current_schema(),
@@ -42,7 +34,6 @@ where
         DbBackend::Postgres => sea_schema::postgres::Postgres::get_current_schema(),
         #[cfg(feature = "sqlx-sqlite")]
         DbBackend::Sqlite => sea_schema::sqlite::Sqlite::get_current_schema(),
-        #[allow(unreachable_patterns)]
         other => panic!("{other:?} feature is off"),
     }
 }

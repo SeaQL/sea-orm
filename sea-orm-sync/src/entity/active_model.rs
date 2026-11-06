@@ -219,7 +219,8 @@ pub trait ActiveModelTrait: Clone + Debug {
     /// # Ok(())
     /// # }
     /// ```
-    fn insert<'a, C>(self, db: &'a C) -> Result<<Self::Entity as EntityTrait>::Model, DbErr>
+    #[cfg_attr(not(feature = "sync"), expect(clippy::large_futures))]
+    fn insert<C>(self, db: &C) -> Result<<Self::Entity as EntityTrait>::Model, DbErr>
     where
         <Self::Entity as EntityTrait>::Model: IntoActiveModel<Self>,
         Self: ActiveModelBehavior,
@@ -337,7 +338,7 @@ pub trait ActiveModelTrait: Clone + Debug {
     /// # Ok(())
     /// # }
     /// ```
-    fn update<'a, C>(self, db: &'a C) -> Result<<Self::Entity as EntityTrait>::Model, DbErr>
+    fn update<C>(self, db: &C) -> Result<<Self::Entity as EntityTrait>::Model, DbErr>
     where
         <Self::Entity as EntityTrait>::Model: IntoActiveModel<Self>,
         Self: ActiveModelBehavior,
@@ -356,7 +357,8 @@ pub trait ActiveModelTrait: Clone + Debug {
     /// [`ActiveModelBehavior::before_save`] but does **not** run
     /// [`ActiveModelBehavior::after_save`] (there is no returned model to pass to
     /// it). Returns [`DbErr::RecordNotUpdated`] if no row matches.
-    fn update_without_returning<'a, C>(self, db: &'a C) -> Result<UpdateResult, DbErr>
+    #[cfg_attr(not(feature = "sync"), expect(clippy::large_futures))]
+    fn update_without_returning<C>(self, db: &C) -> Result<UpdateResult, DbErr>
     where
         Self: ActiveModelBehavior,
         C: ConnectionTrait,
@@ -367,16 +369,35 @@ pub trait ActiveModelTrait: Clone + Debug {
 
     /// Insert the model if primary key is `NotSet`, update otherwise.
     /// Only works if the entity has auto increment primary key.
-    fn save<'a, C>(self, db: &'a C) -> Result<Self, DbErr>
+    #[cfg(not(feature = "sync"))]
+    fn save<'life0, 'async_trait, C>(self, db: &'life0 C) -> Result<Self, DbErr>
+    where
+        <Self::Entity as EntityTrait>::Model: IntoActiveModel<Self>,
+        Self: ActiveModelBehavior + 'async_trait,
+        C: ConnectionTrait + 'async_trait,
+        'life0: 'async_trait,
+    {
+        let task = if self.is_update() {
+            self.update(db)
+        } else {
+            self.insert(db)
+        };
+        task.map_ok(IntoActiveModel::into_active_model).boxed()
+    }
+
+    /// Insert the model if primary key is `NotSet`, update otherwise.
+    /// Only works if the entity has auto increment primary key.
+    #[cfg(feature = "sync")]
+    fn save<C>(self, db: &C) -> Result<Self, DbErr>
     where
         <Self::Entity as EntityTrait>::Model: IntoActiveModel<Self>,
         Self: ActiveModelBehavior,
         C: ConnectionTrait,
     {
-        let res = if !self.is_update() {
-            self.insert(db)
-        } else {
+        let res = if self.is_update() {
             self.update(db)
+        } else {
+            self.insert(db)
         }?;
         Ok(res.into_active_model())
     }
@@ -437,7 +458,8 @@ pub trait ActiveModelTrait: Clone + Debug {
     /// # Ok(())
     /// # }
     /// ```
-    fn delete<'a, C>(self, db: &'a C) -> Result<DeleteResult, DbErr>
+    #[cfg_attr(not(feature = "sync"), expect(clippy::large_futures))]
+    fn delete<C>(self, db: &C) -> Result<DeleteResult, DbErr>
     where
         Self: ActiveModelBehavior,
         C: ConnectionTrait,
@@ -919,8 +941,7 @@ pub trait ActiveModelTrait: Clone + Debug {
     {
         let left = <J as Related<Self::Entity>>::to();
         let right = <J as Related<R>>::to();
-
-        establish_links::<_, J, _, C>(self, related_models, left, right, delete_leftover, db)
+        establish_links::<_, J, _, C>(self, related_models, delete_leftover, db, left, right)
     }
 
     /// Establish links for self-referencing many-to-many relation
@@ -942,8 +963,7 @@ pub trait ActiveModelTrait: Clone + Debug {
     {
         let left = <Self::Entity as RelatedSelfVia<J>>::via().rev();
         let right = <Self::Entity as RelatedSelfVia<J>>::to();
-
-        establish_links::<_, J, _, C>(self, related_models, left, right, delete_leftover, db)
+        establish_links::<_, J, _, C>(self, related_models, delete_leftover, db, left, right)
     }
 
     /// Establish links for self-referencing many-to-many relation, but left-right reversed
@@ -965,22 +985,22 @@ pub trait ActiveModelTrait: Clone + Debug {
     {
         let left = <Self::Entity as RelatedSelfVia<J>>::to();
         let right = <Self::Entity as RelatedSelfVia<J>>::via().rev();
-
-        establish_links::<_, J, _, C>(self, related_models, left, right, delete_leftover, db)
+        establish_links::<_, J, _, C>(self, related_models, delete_leftover, db, left, right)
     }
 
     /// Inverse of establish link, break links between two many-to-many models
     #[doc(hidden)]
+    #[cfg_attr(not(feature = "sync"), expect(clippy::large_futures))]
     fn delete_links<J, C>(&self, _: J, db: &C) -> Result<DeleteResult, DbErr>
     where
         J: EntityTrait + Related<Self::Entity>,
         C: ConnectionTrait,
     {
-        let rel_def = <J as Related<Self::Entity>>::to();
-        let id = get_key_from_active_model(&rel_def.to_col, self)?;
+        let query = {
+            let rel_def = <J as Related<Self::Entity>>::to();
+            let id = get_key_from_active_model(&rel_def.to_col, self)?;
 
-        J::delete_many()
-            .filter(
+            J::delete_many().filter(
                 column_tuple_in_condition(
                     &rel_def.from_tbl,
                     &rel_def.from_col,
@@ -989,28 +1009,29 @@ pub trait ActiveModelTrait: Clone + Debug {
                 )
                 .expect(""),
             )
-            .exec(db)
+        };
+        query.exec(db)
     }
 
     /// Like `delete_links` but for self-referencing relations
     #[doc(hidden)]
+    #[cfg_attr(not(feature = "sync"), expect(clippy::large_futures))]
     fn delete_links_self<J, C>(&self, _: J, db: &C) -> Result<DeleteResult, DbErr>
     where
         J: EntityTrait,
         C: ConnectionTrait,
         Self::Entity: RelatedSelfVia<J>,
     {
-        let left = <Self::Entity as RelatedSelfVia<J>>::via().rev();
-        let right = <Self::Entity as RelatedSelfVia<J>>::to();
+        let query = {
+            let left = <Self::Entity as RelatedSelfVia<J>>::via().rev();
+            let right = <Self::Entity as RelatedSelfVia<J>>::to();
+            let id = get_key_from_active_model(&left.to_col, self)?;
 
-        let id = get_key_from_active_model(&left.to_col, self)?;
+            if left.to_col != right.to_col {
+                return Err(DbErr::Type("Expect Self Referencing Relation".into()));
+            }
 
-        if left.to_col != right.to_col {
-            return Err(DbErr::Type("Expect Self Referencing Relation".into()));
-        }
-
-        J::delete_many()
-            .filter(
+            J::delete_many().filter(
                 Condition::any()
                     .add(
                         column_tuple_in_condition(
@@ -1031,7 +1052,8 @@ pub trait ActiveModelTrait: Clone + Debug {
                         .expect(""),
                     ),
             )
-            .exec(db)
+        };
+        query.exec(db)
     }
 }
 
@@ -1217,13 +1239,14 @@ where
     }
 }
 
+#[cfg_attr(not(feature = "sync"), expect(clippy::large_futures))]
 fn establish_links<EM, J, RM, C>(
     model: &EM,
     related_models: &[RM],
-    left: RelationDef,
-    right: RelationDef,
     delete_leftover: bool,
     db: &C,
+    left: RelationDef,
+    right: RelationDef,
 ) -> Result<(), DbErr>
 where
     EM: ActiveModelTrait,
@@ -1233,71 +1256,68 @@ where
     J::ActiveModel: ActiveModelBehavior,
     C: ConnectionTrait,
 {
-    let mut require_leftover = true;
+    let plan = {
+        let needs_conflict_check = {
+            let primary_key = J::primary_key_identity();
+            // if the primary key is a composite key of the two relations
+            // we can use on conflict no action safely
+            let covers_both_relations = primary_key.fully_contains(&left.from_col)
+                && primary_key.fully_contains(&right.from_col);
+            !related_models.is_empty() && !covers_both_relations
+        };
 
-    if related_models.is_empty() {
-        // if there are no related models, then there is no risk of insert conflict
-        require_leftover = false;
-    }
+        let leftover = if delete_leftover || needs_conflict_check {
+            J::ActiveModel::find_belongs_to_model(&left, model, db.get_database_backend())?
+                .all(db)?
+                .into_iter()
+                .map(|item| {
+                    let item = item.into_active_model();
+                    let key = get_key_from_active_model(&right.from_col, &item)?;
+                    Ok((item, key))
+                })
+                .collect::<Result<Vec<_>, DbErr>>()?
+        } else {
+            Vec::new()
+        };
 
-    let primary_key = J::primary_key_identity();
-    if require_leftover
-        && primary_key.fully_contains(&left.from_col)
-        && primary_key.fully_contains(&right.from_col)
-    {
-        // if the primary key is a composite key of the two relations
-        // we can use on conflict no action safely
-        require_leftover = false;
-    }
-
-    let mut leftover = Vec::new();
-    if delete_leftover || require_leftover {
-        for item in <J::ActiveModel as ActiveModelTrait>::find_belongs_to_model(
-            &left,
-            model,
-            db.get_database_backend(),
-        )?
-        .all(db)?
-        {
-            let item = item.into_active_model();
-            let key = get_key_from_active_model(&right.from_col, &item)?;
-            leftover.push((item, key));
-        }
-    }
-    let leftover = leftover; // un-mut
-    // a set, so checking each related model against the existing links stays O(1)
-    let existing_keys: std::collections::HashSet<_> = leftover.iter().map(|t| &t.1).collect();
-
-    let mut via_models = Vec::new();
-    let mut all_keys = std::collections::HashSet::new();
-
-    for related_model in related_models {
-        let mut via: J::ActiveModel = ActiveModelBehavior::new();
-        via.set_parent_key_for_def(model, &left)?;
-        via.set_parent_key_for_def(related_model, &right)?;
-        let via_key = get_key_from_active_model(&right.from_col, &via)?;
-        if !existing_keys.contains(&via_key) {
-            // if not already exist, save for insert
-            via_models.push(via);
-        }
-        if delete_leftover {
-            all_keys.insert(via_key);
-        }
-    }
-
-    if delete_leftover {
+        let mut via_models = Vec::new();
         let mut to_delete = Vec::new();
         let mut to_delete_am = Vec::new();
-        for (leftover, key) in leftover {
-            if !all_keys.contains(&key) {
-                to_delete.push(
-                    leftover
-                        .get_primary_key_value()
-                        .expect("item is a full model"),
-                );
-                to_delete_am.push(leftover);
+        // a set, so checking each related model against the existing links stays O(1)
+        let existing_keys: std::collections::HashSet<_> = leftover.iter().map(|t| &t.1).collect();
+        let mut all_keys = std::collections::HashSet::new();
+
+        for related_model in related_models {
+            let mut via: J::ActiveModel = ActiveModelBehavior::new();
+            via.set_parent_key_for_def(model, &left)?;
+            via.set_parent_key_for_def(related_model, &right)?;
+            let via_key = get_key_from_active_model(&right.from_col, &via)?;
+            if !existing_keys.contains(&via_key) {
+                // if not already exist, save for insert
+                via_models.push(via);
+            }
+            if delete_leftover {
+                all_keys.insert(via_key);
             }
         }
+
+        if delete_leftover {
+            for (leftover, key) in leftover {
+                if !all_keys.contains(&key) {
+                    to_delete.push(
+                        leftover
+                            .get_primary_key_value()
+                            .expect("item is a full model"),
+                    );
+                    to_delete_am.push(leftover);
+                }
+            }
+        }
+
+        Ok::<_, DbErr>((via_models, to_delete, to_delete_am))
+    };
+
+    plan.and_then(move |(via_models, to_delete, to_delete_am)| {
         if !to_delete.is_empty() {
             // run before_delete hooks
             for am in to_delete_am.clone() {
@@ -1322,9 +1342,11 @@ where
                 }
             }
         }
-    }
 
-    if !via_models.is_empty() {
+        if via_models.is_empty() {
+            return Ok(());
+        }
+
         // run the before_save hooks
         let mut via_models_res = Vec::with_capacity(via_models.len());
         for am in via_models {
@@ -1355,9 +1377,9 @@ where
                 }
             }
         }
-    }
 
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(test)]

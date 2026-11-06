@@ -1,14 +1,18 @@
+use super::BoxFuture;
 use super::transaction::run_async_transaction_callback;
-#[cfg(not(feature = "sync"))]
-use crate::StatementBuilder;
 use crate::{
     AccessMode, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr,
     ExecResult, IsolationLevel, QueryResult, Statement, TransactionError, TransactionOptions,
     TransactionTrait,
 };
 use crate::{Schema, SchemaBuilder};
+#[cfg(not(feature = "sync"))]
+use futures_util::Stream;
 use std::future::Future;
+#[cfg(not(feature = "sync"))]
 use std::pin::Pin;
+#[cfg(not(feature = "sync"))]
+use {sea_query::SelectStatement, std::borrow::Borrow};
 
 /// Either a borrowed [`DatabaseConnection`] / [`DatabaseTransaction`], or an
 /// owned [`DatabaseTransaction`].
@@ -40,8 +44,7 @@ impl<'c> From<&'c DatabaseTransaction> for DatabaseExecutor<'c> {
     }
 }
 
-#[async_trait::async_trait]
-impl ConnectionTrait for DatabaseExecutor<'_> {
+impl<'c> ConnectionTrait for DatabaseExecutor<'c> {
     fn get_database_backend(&self) -> DbBackend {
         match self {
             DatabaseExecutor::Connection(conn) => conn.get_database_backend(),
@@ -50,145 +53,317 @@ impl ConnectionTrait for DatabaseExecutor<'_> {
         }
     }
 
-    async fn execute_raw(&self, stmt: Statement) -> Result<ExecResult, DbErr> {
+    #[cfg(not(feature = "sync"))]
+    fn execute_raw<'conn, 'task>(
+        &'conn self,
+        stmt: Statement,
+    ) -> BoxFuture<'task, Result<ExecResult, DbErr>>
+    where
+        'conn: 'task,
+        Self: 'task,
+    {
         match self {
-            DatabaseExecutor::Connection(conn) => conn.execute_raw(stmt).await,
-            DatabaseExecutor::Transaction(trans) => trans.execute_raw(stmt).await,
-            DatabaseExecutor::OwnedTransaction(trans) => trans.execute_raw(stmt).await,
+            DatabaseExecutor::Connection(conn) => conn.execute_raw(stmt),
+            DatabaseExecutor::Transaction(trans) => trans.execute_raw(stmt),
+            DatabaseExecutor::OwnedTransaction(trans) => trans.execute_raw(stmt),
         }
     }
 
-    async fn execute_unprepared(&self, sql: &str) -> Result<ExecResult, DbErr> {
+    #[cfg(feature = "sync")]
+    fn execute_raw(&self, stmt: Statement) -> Result<ExecResult, DbErr> {
         match self {
-            DatabaseExecutor::Connection(conn) => conn.execute_unprepared(sql).await,
-            DatabaseExecutor::Transaction(trans) => trans.execute_unprepared(sql).await,
-            DatabaseExecutor::OwnedTransaction(trans) => trans.execute_unprepared(sql).await,
-        }
-    }
-
-    async fn query_one_raw(&self, stmt: Statement) -> Result<Option<QueryResult>, DbErr> {
-        match self {
-            DatabaseExecutor::Connection(conn) => conn.query_one_raw(stmt).await,
-            DatabaseExecutor::Transaction(trans) => trans.query_one_raw(stmt).await,
-            DatabaseExecutor::OwnedTransaction(trans) => trans.query_one_raw(stmt).await,
-        }
-    }
-
-    async fn query_all_raw(&self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr> {
-        match self {
-            DatabaseExecutor::Connection(conn) => conn.query_all_raw(stmt).await,
-            DatabaseExecutor::Transaction(trans) => trans.query_all_raw(stmt).await,
-            DatabaseExecutor::OwnedTransaction(trans) => trans.query_all_raw(stmt).await,
+            DatabaseExecutor::Connection(conn) => conn.execute_raw(stmt),
+            DatabaseExecutor::Transaction(trans) => trans.execute_raw(stmt),
+            DatabaseExecutor::OwnedTransaction(trans) => trans.execute_raw(stmt),
         }
     }
 
     #[cfg(not(feature = "sync"))]
-    async fn query_rows_raw(&self, stmt: Statement) -> Result<crate::QueryRows<'_>, DbErr> {
+    fn execute_unprepared<'conn, 'sql, 'task>(
+        &'conn self,
+        sql: &'sql str,
+    ) -> BoxFuture<'task, Result<ExecResult, DbErr>>
+    where
+        'conn: 'task,
+        'sql: 'task,
+        Self: 'task,
+    {
         match self {
-            DatabaseExecutor::Connection(conn) => conn.query_rows_raw(stmt).await,
-            DatabaseExecutor::Transaction(trans) => trans.query_rows_raw(stmt).await,
-            DatabaseExecutor::OwnedTransaction(trans) => trans.query_rows_raw(stmt).await,
+            DatabaseExecutor::Connection(conn) => conn.execute_unprepared(sql),
+            DatabaseExecutor::Transaction(trans) => trans.execute_unprepared(sql),
+            DatabaseExecutor::OwnedTransaction(trans) => trans.execute_unprepared(sql),
+        }
+    }
+
+    #[cfg(feature = "sync")]
+    fn execute_unprepared(&self, sql: &str) -> Result<ExecResult, DbErr> {
+        match self {
+            DatabaseExecutor::Connection(conn) => conn.execute_unprepared(sql),
+            DatabaseExecutor::Transaction(trans) => trans.execute_unprepared(sql),
+            DatabaseExecutor::OwnedTransaction(trans) => trans.execute_unprepared(sql),
         }
     }
 
     #[cfg(not(feature = "sync"))]
-    async fn query_rows<S: StatementBuilder>(
+    fn query_one_raw<'conn, 'task>(
+        &'conn self,
+        stmt: Statement,
+    ) -> BoxFuture<'task, Result<Option<QueryResult>, DbErr>>
+    where
+        'conn: 'task,
+        Self: 'task,
+    {
+        match self {
+            DatabaseExecutor::Connection(conn) => conn.query_one_raw(stmt),
+            DatabaseExecutor::Transaction(trans) => trans.query_one_raw(stmt),
+            DatabaseExecutor::OwnedTransaction(trans) => trans.query_one_raw(stmt),
+        }
+    }
+
+    #[cfg(feature = "sync")]
+    fn query_one_raw(&self, stmt: Statement) -> Result<Option<QueryResult>, DbErr> {
+        match self {
+            DatabaseExecutor::Connection(conn) => conn.query_one_raw(stmt),
+            DatabaseExecutor::Transaction(trans) => trans.query_one_raw(stmt),
+            DatabaseExecutor::OwnedTransaction(trans) => trans.query_one_raw(stmt),
+        }
+    }
+
+    #[cfg(not(feature = "sync"))]
+    fn query_all_raw<'conn, 'task>(
+        &'conn self,
+        stmt: Statement,
+    ) -> BoxFuture<'task, Result<Vec<QueryResult>, DbErr>>
+    where
+        'conn: 'task,
+        Self: 'task,
+    {
+        match self {
+            DatabaseExecutor::Connection(conn) => conn.query_all_raw(stmt),
+            DatabaseExecutor::Transaction(trans) => trans.query_all_raw(stmt),
+            DatabaseExecutor::OwnedTransaction(trans) => trans.query_all_raw(stmt),
+        }
+    }
+
+    #[cfg(feature = "sync")]
+    fn query_all_raw(&self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr> {
+        match self {
+            DatabaseExecutor::Connection(conn) => conn.query_all_raw(stmt),
+            DatabaseExecutor::Transaction(trans) => trans.query_all_raw(stmt),
+            DatabaseExecutor::OwnedTransaction(trans) => trans.query_all_raw(stmt),
+        }
+    }
+
+    #[cfg(not(feature = "sync"))]
+    fn query_stream_raw(
         &self,
-        stmt: &S,
-    ) -> Result<crate::QueryRows<'_>, DbErr> {
+        stmt: Statement,
+    ) -> impl Stream<Item = Result<QueryResult, DbErr>> + Send {
+        use futures_util::future::Either;
+
         match self {
-            DatabaseExecutor::Connection(conn) => conn.query_rows(stmt).await,
-            DatabaseExecutor::Transaction(trans) => trans.query_rows(stmt).await,
-            DatabaseExecutor::OwnedTransaction(trans) => trans.query_rows(stmt).await,
+            DatabaseExecutor::Connection(conn) => Either::Left(conn.query_stream_raw(stmt)),
+            DatabaseExecutor::Transaction(trans) => Either::Right(trans.query_stream_raw(stmt)),
+            DatabaseExecutor::OwnedTransaction(trans) => {
+                Either::Right(trans.query_stream_raw(stmt))
+            }
         }
+    }
+
+    #[cfg(not(feature = "sync"))]
+    fn query_stream<'a, Q>(
+        &'a self,
+        stmt: Q,
+    ) -> impl Stream<Item = Result<QueryResult, DbErr>> + Send + use<'a, 'c, Q>
+    where
+        Q: Borrow<SelectStatement> + Send,
+    {
+        self.query_stream_raw(self.build(stmt.borrow()))
     }
 }
 
-#[async_trait::async_trait]
 impl TransactionTrait for DatabaseExecutor<'_> {
     type Transaction = DatabaseTransaction;
 
-    async fn begin(&self) -> Result<DatabaseTransaction, DbErr> {
+    #[cfg(not(feature = "sync"))]
+    fn begin<'conn, 'task>(&'conn self) -> BoxFuture<'task, Result<DatabaseTransaction, DbErr>>
+    where
+        'conn: 'task,
+        Self: 'task,
+    {
         match self {
-            DatabaseExecutor::Connection(conn) => conn.begin().await,
-            DatabaseExecutor::Transaction(trans) => trans.begin().await,
-            DatabaseExecutor::OwnedTransaction(trans) => trans.begin().await,
+            DatabaseExecutor::Connection(conn) => conn.begin(),
+            DatabaseExecutor::Transaction(trans) => trans.begin(),
+            DatabaseExecutor::OwnedTransaction(trans) => trans.begin(),
         }
     }
 
-    async fn begin_with_config(
+    #[cfg(feature = "sync")]
+    fn begin(&self) -> Result<DatabaseTransaction, DbErr> {
+        match self {
+            DatabaseExecutor::Connection(conn) => conn.begin(),
+            DatabaseExecutor::Transaction(trans) => trans.begin(),
+            DatabaseExecutor::OwnedTransaction(trans) => trans.begin(),
+        }
+    }
+
+    #[cfg(not(feature = "sync"))]
+    fn begin_with_config<'conn, 'task>(
+        &'conn self,
+        isolation_level: Option<IsolationLevel>,
+        access_mode: Option<AccessMode>,
+    ) -> BoxFuture<'task, Result<DatabaseTransaction, DbErr>>
+    where
+        'conn: 'task,
+        Self: 'task,
+    {
+        match self {
+            DatabaseExecutor::Connection(conn) => {
+                conn.begin_with_config(isolation_level, access_mode)
+            }
+            DatabaseExecutor::Transaction(trans) => {
+                trans.begin_with_config(isolation_level, access_mode)
+            }
+            DatabaseExecutor::OwnedTransaction(trans) => {
+                trans.begin_with_config(isolation_level, access_mode)
+            }
+        }
+    }
+
+    #[cfg(feature = "sync")]
+    fn begin_with_config(
         &self,
         isolation_level: Option<IsolationLevel>,
         access_mode: Option<AccessMode>,
     ) -> Result<DatabaseTransaction, DbErr> {
         match self {
             DatabaseExecutor::Connection(conn) => {
-                conn.begin_with_config(isolation_level, access_mode).await
+                conn.begin_with_config(isolation_level, access_mode)
             }
             DatabaseExecutor::Transaction(trans) => {
-                trans.begin_with_config(isolation_level, access_mode).await
+                trans.begin_with_config(isolation_level, access_mode)
             }
             DatabaseExecutor::OwnedTransaction(trans) => {
-                trans.begin_with_config(isolation_level, access_mode).await
+                trans.begin_with_config(isolation_level, access_mode)
             }
         }
     }
 
-    async fn begin_with_options(
+    #[cfg(not(feature = "sync"))]
+    fn begin_with_options<'conn, 'task>(
+        &'conn self,
+        options: TransactionOptions,
+    ) -> BoxFuture<'task, Result<DatabaseTransaction, DbErr>>
+    where
+        'conn: 'task,
+        Self: 'task,
+    {
+        match self {
+            DatabaseExecutor::Connection(conn) => conn.begin_with_options(options),
+            DatabaseExecutor::Transaction(trans) => trans.begin_with_options(options),
+            DatabaseExecutor::OwnedTransaction(trans) => trans.begin_with_options(options),
+        }
+    }
+
+    #[cfg(feature = "sync")]
+    fn begin_with_options(
         &self,
         options: TransactionOptions,
     ) -> Result<DatabaseTransaction, DbErr> {
         match self {
-            DatabaseExecutor::Connection(conn) => conn.begin_with_options(options).await,
-            DatabaseExecutor::Transaction(trans) => trans.begin_with_options(options).await,
-            DatabaseExecutor::OwnedTransaction(trans) => trans.begin_with_options(options).await,
+            DatabaseExecutor::Connection(conn) => conn.begin_with_options(options),
+            DatabaseExecutor::Transaction(trans) => trans.begin_with_options(options),
+            DatabaseExecutor::OwnedTransaction(trans) => trans.begin_with_options(options),
         }
     }
 
-    async fn transaction<F, T, E>(&self, callback: F) -> Result<T, TransactionError<E>>
+    #[cfg(not(feature = "sync"))]
+    fn transaction<'conn, 'task, F, T, E>(
+        &'conn self,
+        callback: F,
+    ) -> BoxFuture<'task, Result<T, TransactionError<E>>>
     where
         F: for<'c> FnOnce(
                 &'c DatabaseTransaction,
             ) -> Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'c>>
-            + Send,
-        T: Send,
-        E: std::fmt::Display + std::fmt::Debug + Send,
+            + Send
+            + 'task,
+        T: Send + 'task,
+        E: std::fmt::Display + std::fmt::Debug + Send + 'task,
+        'conn: 'task,
+        Self: 'task,
     {
         match self {
-            DatabaseExecutor::Connection(conn) => conn.transaction(callback).await,
-            DatabaseExecutor::Transaction(trans) => trans.transaction(callback).await,
-            DatabaseExecutor::OwnedTransaction(trans) => trans.transaction(callback).await,
+            DatabaseExecutor::Connection(conn) => conn.transaction(callback),
+            DatabaseExecutor::Transaction(trans) => trans.transaction(callback),
+            DatabaseExecutor::OwnedTransaction(trans) => trans.transaction(callback),
         }
     }
 
-    async fn transaction_with_config<F, T, E>(
+    #[cfg(feature = "sync")]
+    fn transaction<F, T, E>(&self, callback: F) -> Result<T, TransactionError<E>>
+    where
+        F: for<'c> FnOnce(&'c DatabaseTransaction) -> Result<T, E>,
+        E: std::fmt::Display + std::fmt::Debug,
+    {
+        match self {
+            DatabaseExecutor::Connection(conn) => conn.transaction(callback),
+            DatabaseExecutor::Transaction(trans) => trans.transaction(callback),
+            DatabaseExecutor::OwnedTransaction(trans) => trans.transaction(callback),
+        }
+    }
+
+    #[cfg(not(feature = "sync"))]
+    fn transaction_with_config<'conn, 'task, F, T, E>(
+        &'conn self,
+        callback: F,
+        isolation_level: Option<IsolationLevel>,
+        access_mode: Option<AccessMode>,
+    ) -> BoxFuture<'task, Result<T, TransactionError<E>>>
+    where
+        F: for<'c> FnOnce(
+                &'c DatabaseTransaction,
+            ) -> Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'c>>
+            + Send
+            + 'task,
+        T: Send + 'task,
+        E: std::fmt::Display + std::fmt::Debug + Send + 'task,
+        'conn: 'task,
+        Self: 'task,
+    {
+        match self {
+            DatabaseExecutor::Connection(conn) => {
+                conn.transaction_with_config(callback, isolation_level, access_mode)
+            }
+            DatabaseExecutor::Transaction(trans) => {
+                trans.transaction_with_config(callback, isolation_level, access_mode)
+            }
+            DatabaseExecutor::OwnedTransaction(trans) => {
+                trans.transaction_with_config(callback, isolation_level, access_mode)
+            }
+        }
+    }
+
+    #[cfg(feature = "sync")]
+    fn transaction_with_config<F, T, E>(
         &self,
         callback: F,
         isolation_level: Option<IsolationLevel>,
         access_mode: Option<AccessMode>,
     ) -> Result<T, TransactionError<E>>
     where
-        F: for<'c> FnOnce(
-                &'c DatabaseTransaction,
-            ) -> Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'c>>
-            + Send,
-        T: Send,
-        E: std::fmt::Display + std::fmt::Debug + Send,
+        F: for<'c> FnOnce(&'c DatabaseTransaction) -> Result<T, E>,
+        E: std::fmt::Display + std::fmt::Debug,
     {
         match self {
             DatabaseExecutor::Connection(conn) => {
                 conn.transaction_with_config(callback, isolation_level, access_mode)
-                    .await
             }
             DatabaseExecutor::Transaction(trans) => {
-                trans
-                    .transaction_with_config(callback, isolation_level, access_mode)
-                    .await
+                trans.transaction_with_config(callback, isolation_level, access_mode)
             }
             DatabaseExecutor::OwnedTransaction(trans) => {
-                trans
-                    .transaction_with_config(callback, isolation_level, access_mode)
-                    .await
+                trans.transaction_with_config(callback, isolation_level, access_mode)
             }
         }
     }

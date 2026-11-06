@@ -1,3 +1,12 @@
+#![cfg_attr(
+    not(any(
+        feature = "sqlx-mysql",
+        feature = "sqlx-postgres",
+        feature = "sqlx-sqlite"
+    )),
+    allow(unused_imports, unused_variables)
+)]
+
 #[cfg(feature = "cli")]
 pub mod cli;
 pub mod connection;

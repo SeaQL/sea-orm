@@ -1,6 +1,6 @@
 //! 1. Async
 //!
-//!     Relying on [SQLx](https://github.com/launchbadge/sqlx), SeaORM is a new library with support from day 1.
+//!     Relying on [SQLx](https://github.com/launchbadge/sqlx), SeaORM is a new library with async support from day 1.
 //!
 //! ```
 //! # use sea_orm::{error::*, tests_cfg::*, *};

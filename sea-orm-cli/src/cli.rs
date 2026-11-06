@@ -426,22 +426,27 @@ fn is_deprecated_preserve_user_modifications_flag(arg: &OsStr) -> bool {
 pub async fn main() {
     dotenv().ok();
 
-    let mut args: Vec<_> = std::env::args_os().collect();
+    let (cli, deprecated_preserve_user_modifications_flag_used) = {
+        let mut args: Vec<_> = std::env::args_os().collect();
 
-    // Cargo injects `sea` as argv[1] when invoking `cargo-sea`.
-    if let [program, subcommand, ..] = args.as_slice()
-        && Path::new(program).file_stem() == Some(OsStr::new("cargo-sea"))
-        && subcommand == "sea"
-    {
-        args.remove(1);
-    }
+        // Cargo injects `sea` as argv[1] when invoking `cargo-sea`.
+        if let [program, subcommand, ..] = args.as_slice()
+            && Path::new(program).file_stem() == Some(OsStr::new("cargo-sea"))
+            && subcommand == "sea"
+        {
+            args.remove(1);
+        }
 
-    let deprecated_preserve_user_modifications_flag_used = args
-        .iter()
-        .skip(1)
-        .any(|arg| is_deprecated_preserve_user_modifications_flag(arg));
+        let deprecated_preserve_user_modifications_flag_used = args
+            .iter()
+            .skip(1)
+            .any(|arg| is_deprecated_preserve_user_modifications_flag(arg));
 
-    let cli = Cli::parse_from(&args);
+        (
+            Cli::parse_from(args),
+            deprecated_preserve_user_modifications_flag_used,
+        )
+    };
     if deprecated_preserve_user_modifications_flag_used {
         eprintln!(
             "warning: `--preserve-user-modifications` is deprecated; use `--experimental-preserve-user-modifications` instead."

@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::{fmt::Write, sync::Arc};
 
 use sqlx::{
-    Connection, Executor, PgPool, Postgres,
+    AssertSqlSafe, Connection, Executor, PgPool, Postgres,
     pool::PoolConnection,
     postgres::{PgConnectOptions, PgQueryResult, PgRow},
 };
@@ -13,9 +13,12 @@ use sqlx::{
 use sea_query_sqlx::SqlxValues;
 use tracing::instrument;
 
+use crate::database::tracing_spans::in_span;
+
 use crate::{
     AccessMode, ConnectOptions, DatabaseConnection, DatabaseConnectionType, DatabaseTransaction,
-    IsolationLevel, Statement, TransactionError, debug_print, error::*, executor::*,
+    IsolationLevel, Statement, TransactionConnection, TransactionError, debug_print, error::*,
+    executor::*,
 };
 
 use super::sqlx_common::*;
@@ -64,99 +67,109 @@ impl SqlxPostgresConnector {
     }
 
     /// Add configuration options for the PostgreSQL database
-    #[instrument(level = "trace", skip(options))]
     pub fn connect(options: ConnectOptions) -> Result<DatabaseConnection, DbErr> {
-        let record_stmt_in_spans = options.get_record_stmt_in_spans();
-        let mut sqlx_opts = options
-            .url
-            .parse::<PgConnectOptions>()
-            .map_err(sqlx_error_to_conn_err)?;
-        use sqlx::ConnectOptions;
-        if !options.sqlx_logging {
-            sqlx_opts = sqlx_opts.disable_statement_logging();
-        } else {
-            sqlx_opts = sqlx_opts.log_statements(options.sqlx_logging_level);
-            if options.sqlx_slow_statements_logging_level != LevelFilter::Off {
-                sqlx_opts = sqlx_opts.log_slow_statements(
-                    options.sqlx_slow_statements_logging_level,
-                    options.sqlx_slow_statements_logging_threshold,
-                );
-            }
-        }
-
-        if let Some(application_name) = &options.application_name {
-            sqlx_opts = sqlx_opts.application_name(application_name);
-        }
-
-        if let Some(timeout) = options.statement_timeout {
-            sqlx_opts = sqlx_opts.options([("statement_timeout", timeout.as_millis().to_string())]);
-        }
-
-        if let Some(f) = &options.pg_opts_fn {
-            sqlx_opts = f(sqlx_opts);
-        }
-
-        let set_search_path_sql = options.schema_search_path.as_ref().map(|schema| {
-            let mut string = "SET search_path = ".to_owned();
-            if schema.starts_with('"') {
-                write!(&mut string, "{schema}").expect("Infallible");
+        let connect = |options: ConnectOptions| {
+            let record_stmt_in_spans = options.get_record_stmt_in_spans();
+            let mut sqlx_opts = options
+                .url
+                .parse::<PgConnectOptions>()
+                .map_err(sqlx_error_to_conn_err)?;
+            use sqlx::ConnectOptions as _;
+            if !options.sqlx_logging {
+                sqlx_opts = sqlx_opts.disable_statement_logging();
             } else {
-                for (i, schema) in schema.split(',').enumerate() {
-                    if i > 0 {
-                        write!(&mut string, ",").expect("Infallible");
-                    }
-                    if schema.starts_with('"') {
-                        write!(&mut string, "{schema}").expect("Infallible");
-                    } else {
-                        write!(&mut string, "\"{schema}\"").expect("Infallible");
-                    }
+                sqlx_opts = sqlx_opts.log_statements(options.sqlx_logging_level);
+                if options.sqlx_slow_statements_logging_level != LevelFilter::Off {
+                    sqlx_opts = sqlx_opts.log_slow_statements(
+                        options.sqlx_slow_statements_logging_level,
+                        options.sqlx_slow_statements_logging_threshold,
+                    );
                 }
             }
-            string
-        });
 
-        let lazy = options.connect_lazy;
-        let after_connect = options.after_connect.clone();
-        let pg_pool_opts_fn = options.pg_pool_opts_fn.clone();
-        let pg_before_acquire = options.pg_before_acquire_fn.clone();
-        let ping_after_idle = options.test_before_acquire_if_idle_for;
-        let mut pool_options = options.sqlx_pool_options();
-        pool_options = crate::ConnectOptions::apply_before_acquire::<sqlx::Postgres>(
-            pool_options,
-            ping_after_idle,
-            pg_before_acquire,
-        );
+            if let Some(application_name) = &options.application_name {
+                sqlx_opts = sqlx_opts.application_name(application_name);
+            }
 
-        if let Some(sql) = set_search_path_sql {
-            pool_options = pool_options.after_connect(move |conn, _| {
-                let sql = sql.clone();
-                ({ sqlx::Executor::execute(conn, sqlx::AssertSqlSafe(sql)).map(|_| ()) })
+            if let Some(timeout) = options.statement_timeout {
+                sqlx_opts =
+                    sqlx_opts.options([("statement_timeout", timeout.as_millis().to_string())]);
+            }
+
+            if let Some(f) = &options.pg_opts_fn {
+                sqlx_opts = f(sqlx_opts);
+            }
+
+            let set_search_path_sql = options.schema_search_path.as_ref().map(|schema| {
+                let mut string = "SET search_path = ".to_owned();
+                if schema.starts_with('"') {
+                    write!(&mut string, "{schema}").expect("Infallible");
+                } else {
+                    for (i, schema) in schema.split(',').enumerate() {
+                        if i > 0 {
+                            write!(&mut string, ",").expect("Infallible");
+                        }
+                        if schema.starts_with('"') {
+                            write!(&mut string, "{schema}").expect("Infallible");
+                        } else {
+                            write!(&mut string, "\"{schema}\"").expect("Infallible");
+                        }
+                    }
+                }
+                string
             });
-        }
-        if let Some(f) = &pg_pool_opts_fn {
-            pool_options = f(pool_options);
-        }
-        let pool = if lazy {
-            pool_options.connect_lazy_with(sqlx_opts)
-        } else {
-            pool_options
-                .connect_with(sqlx_opts)
-                .map_err(sqlx_error_to_conn_err)?
+
+            let lazy = options.connect_lazy;
+            let after_connect = options.after_connect.clone();
+            let pg_pool_opts_fn = options.pg_pool_opts_fn.clone();
+            let pg_before_acquire = options.pg_before_acquire_fn.clone();
+            let ping_after_idle = options.test_before_acquire_if_idle_for;
+            let mut pool_options = options.sqlx_pool_options();
+            pool_options = ConnectOptions::apply_before_acquire::<Postgres>(
+                pool_options,
+                ping_after_idle,
+                pg_before_acquire,
+            );
+
+            if let Some(sql) = set_search_path_sql {
+                pool_options = pool_options.after_connect(move |conn, _| {
+                    let sql = sql.clone();
+                    ({ Executor::execute(conn, AssertSqlSafe(sql)).map(|_| ()) })
+                });
+            }
+            if let Some(f) = &pg_pool_opts_fn {
+                pool_options = f(pool_options);
+            }
+            #[cfg_attr(
+                not(feature = "sync"),
+                expect(
+                    clippy::large_futures,
+                    reason = "Await SQLx pool startup inline without a separate allocation"
+                )
+            )]
+            let pool = if lazy {
+                pool_options.connect_lazy_with(sqlx_opts)
+            } else {
+                pool_options
+                    .connect_with(sqlx_opts)
+                    .map_err(sqlx_error_to_conn_err)?
+            };
+
+            let conn: DatabaseConnection =
+                DatabaseConnectionType::SqlxPostgresPoolConnection(SqlxPostgresPoolConnection {
+                    pool,
+                    metric_callback: None,
+                    record_stmt_in_spans,
+                })
+                .into();
+
+            if let Some(cb) = after_connect {
+                cb(conn.clone())?;
+            }
+
+            Ok(conn)
         };
-
-        let conn: DatabaseConnection =
-            DatabaseConnectionType::SqlxPostgresPoolConnection(SqlxPostgresPoolConnection {
-                pool,
-                metric_callback: None,
-                record_stmt_in_spans,
-            })
-            .into();
-
-        if let Some(cb) = after_connect {
-            cb(conn.clone())?;
-        }
-
-        Ok(conn)
+        in_span(options, |_| tracing::trace_span!("connect"), connect)
     }
 }
 
@@ -172,16 +185,17 @@ impl SqlxPostgresConnector {
     }
 }
 
+#[allow(clippy::large_futures)]
 impl SqlxPostgresPoolConnection {
     /// Execute a [Statement] on a PostgreSQL backend
     #[instrument(level = "trace", skip(stmt))]
     pub fn execute(&self, stmt: Statement) -> Result<ExecResult, DbErr> {
         debug_print!("{}", stmt);
 
-        let query = sqlx_query(&stmt);
         let mut conn = self.pool.acquire().map_err(sqlx_conn_acquire_err)?;
+        let query = sqlx_query(&stmt);
         crate::metric::metric!(self.metric_callback, &stmt, {
-            match query.execute(&mut *conn) {
+            match collect_exec_results(Executor::fetch_many(&mut *conn, query)) {
                 Ok(res) => Ok(res.into()),
                 Err(err) => Err(sqlx_error_to_exec_err(err)),
             }
@@ -194,7 +208,10 @@ impl SqlxPostgresPoolConnection {
         debug_print!("{}", sql);
 
         let conn = &mut self.pool.acquire().map_err(sqlx_conn_acquire_err)?;
-        match conn.execute(sqlx::AssertSqlSafe(sql.to_owned())) {
+        match collect_exec_results(Executor::fetch_many(
+            &mut **conn,
+            AssertSqlSafe(sql.to_owned()),
+        )) {
             Ok(res) => Ok(res.into()),
             Err(err) => Err(sqlx_error_to_exec_err(err)),
         }
@@ -205,16 +222,14 @@ impl SqlxPostgresPoolConnection {
     pub fn query_one(&self, stmt: Statement) -> Result<Option<QueryResult>, DbErr> {
         debug_print!("{}", stmt);
 
-        let query = sqlx_query(&stmt);
         let mut conn = self.pool.acquire().map_err(sqlx_conn_acquire_err)?;
+        let query = sqlx_query(&stmt);
         crate::metric::metric!(self.metric_callback, &stmt, {
-            match query.fetch_one(&mut *conn) {
-                Ok(row) => Ok(Some(row.into())),
-                Err(err) => match err {
-                    sqlx::Error::RowNotFound => Ok(None),
-                    _ => Err(sqlx_error_to_query_err(err)),
-                },
-            }
+            sqlx_optional_row_result(
+                (&mut *conn)
+                    .fetch_optional(query)
+                    .map(|row| row.map(Into::into)),
+            )
         })
     }
 
@@ -223,39 +238,14 @@ impl SqlxPostgresPoolConnection {
     pub fn query_all(&self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr> {
         debug_print!("{}", stmt);
 
-        let query = sqlx_query(&stmt);
         let mut conn = self.pool.acquire().map_err(sqlx_conn_acquire_err)?;
+        let query = sqlx_query(&stmt);
         crate::metric::metric!(self.metric_callback, &stmt, {
-            match query.fetch_all(&mut *conn) {
+            match query.fetch(&mut *conn).try_collect::<Vec<_>>() {
                 Ok(rows) => Ok(rows.into_iter().map(|r| r.into()).collect()),
                 Err(err) => Err(sqlx_error_to_query_err(err)),
             }
         })
-    }
-
-    pub(crate) fn query_rows(&self, stmt: Statement) -> crate::QueryRows<'static> {
-        let span = tracing::trace_span!("query_all", self = ?self);
-        let pool = self.pool.clone();
-        let metric_callback = self.metric_callback.clone();
-        let rows = async_stream::try_stream! {
-            debug_print!("{}", stmt);
-            let mut conn = pool.acquire().map_err(sqlx_conn_acquire_err)?;
-            let query = sqlx_query(&stmt);
-            let stream = query
-                .fetch(&mut *conn)
-                .map_ok(Into::into)
-                .map_err(sqlx_error_to_query_err);
-            let mut stream = crate::database::stream::metric::MetricStream::new(
-                &metric_callback,
-                &stmt,
-                Some(std::time::Duration::ZERO),
-                stream,
-            );
-            while let Some(row) = stream.try_next()? {
-                yield row;
-            }
-        };
-        crate::QueryRows::new(Box::new(rows)).with_span(span)
     }
 
     /// Stream the results of executing a SQL query
@@ -363,7 +353,7 @@ pub(crate) fn sqlx_query(stmt: &Statement) -> sqlx::query::Query<'_, Postgres, S
         .values
         .as_ref()
         .map_or(Values(Vec::new()), |values| values.clone());
-    sqlx::query_with(sqlx::AssertSqlSafe(stmt.sql.as_str()), SqlxValues(values))
+    sqlx::query_with(AssertSqlSafe(stmt.sql.as_str()), SqlxValues(values))
 }
 
 pub(crate) fn set_transaction_config(
@@ -371,23 +361,28 @@ pub(crate) fn set_transaction_config(
     isolation_level: Option<IsolationLevel>,
     access_mode: Option<AccessMode>,
 ) -> Result<(), DbErr> {
-    let mut settings = Vec::new();
+    use futures_util::{FutureExt, future::OptionFuture};
 
-    if let Some(isolation_level) = isolation_level {
-        settings.push(format!("ISOLATION LEVEL {isolation_level}"));
-    }
+    {
+        let sql = match (isolation_level, access_mode) {
+            (Some(level), Some(mode)) => format!("SET TRANSACTION ISOLATION LEVEL {level} {mode}"),
+            (Some(level), None) => format!("SET TRANSACTION ISOLATION LEVEL {level}"),
+            (None, Some(mode)) => format!("SET TRANSACTION {mode}"),
+            (None, None) => return None,
+        };
 
-    if let Some(access_mode) = access_mode {
-        settings.push(access_mode.to_string());
+        Some(collect_exec_results(Executor::fetch_many(
+            &mut **conn,
+            sqlx::query(AssertSqlSafe(sql)),
+        )))
     }
-
-    if !settings.is_empty() {
-        let sql = format!("SET TRANSACTION {}", settings.join(" "));
-        sqlx::query(sqlx::AssertSqlSafe(sql))
-            .execute(&mut **conn)
-            .map_err(sqlx_error_to_exec_err)?;
-    }
-    Ok(())
+    .then(OptionFuture::from)
+    .map(|result| {
+        result
+            .transpose()
+            .map(|_| ())
+            .map_err(sqlx_error_to_exec_err)
+    })
 }
 
 #[cfg(feature = "stream")]
@@ -422,7 +417,7 @@ impl crate::DatabaseTransaction {
         access_mode: Option<AccessMode>,
     ) -> Result<crate::DatabaseTransaction, DbErr> {
         Self::begin(
-            Arc::new(Mutex::new(crate::InnerConnection::Postgres(inner))),
+            TransactionConnection::new(Mutex::new(crate::InnerConnection::Postgres(inner))),
             crate::DbBackend::Postgres,
             metric_callback,
             record_stmt_in_spans,

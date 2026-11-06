@@ -1,4 +1,4 @@
-use super::util::clone_with_mixed_site_span;
+use super::util::{async_body, async_return_type, await_token, clone_with_mixed_site_span};
 use proc_macro2::TokenStream;
 use quote::quote;
 use std::collections::{HashMap, HashSet};
@@ -273,8 +273,8 @@ impl EntityLoaderField {
 
         output.select_tuple_fields.push(quote!(#field_binding));
         output.fetch_select_impl.extend(quote! {
-            let select = if self.with.#field && self.nest.#field.is_empty() {
-                self.with.#field = false;
+            let select = if with.#field && nest.#field.is_empty() {
+                with.#field = false;
                 loaded.#field = true;
                 select.find_also(Entity, #entity)
             } else {
@@ -288,14 +288,26 @@ impl EntityLoaderField {
         });
     }
 
-    fn expand_load_one_into(&self, output: &mut EntityLoaderOutput) {
+    fn expand_load_one_into(
+        &self,
+        output: &mut EntityLoaderOutput,
+        relation_enum: Option<&syn::LitStr>,
+    ) {
         let field = &self.field;
         let field_binding = clone_with_mixed_site_span(field);
         let entity = &self.entity;
-        let await_ = if cfg!(feature = "async") {
-            quote!(.await)
+        let await_ = await_token();
+        let load = if let Some(relation_enum) = relation_enum {
+            let relation_enum = Ident::new(&relation_enum.value(), relation_enum.span());
+            quote! {
+                models.as_slice().load_one_ex_with_rel(
+                    #entity,
+                    sea_orm::RelationTrait::def(&Relation::#relation_enum),
+                    db,
+                )
+            }
         } else {
-            quote!()
+            quote!(models.as_slice().load_one_ex(#entity, db))
         };
         let mut entity_module = self.entity.path.clone();
         entity_module.segments.pop();
@@ -303,7 +315,7 @@ impl EntityLoaderField {
 
         output.load_one.extend(quote! {
             if with.#field {
-                let #field_binding = models.as_slice().load_one_ex(#entity, db)#await_?;
+                let #field_binding = #load #await_?;
                 let #field_binding = <#entity_module>::load_nest(#field_binding, &nest.#field, db)#await_?;
 
                 for (model, #field_binding) in models.iter_mut().zip(#field_binding) {
@@ -313,7 +325,7 @@ impl EntityLoaderField {
         });
         output.load_one_nest.extend(quote! {
             if with.#field {
-                let #field_binding = models.as_slice().load_one_ex(#entity, db)#await_?;
+                let #field_binding = #load #await_?;
 
                 for (model, #field_binding) in models.iter_mut().zip(#field_binding) {
                     if let Some(model) = model.as_mut() {
@@ -324,7 +336,7 @@ impl EntityLoaderField {
         });
         output.load_one_nest_nest.extend(quote! {
             if with.#field {
-                let #field_binding = models.as_slice().load_one_ex(#entity, db)#await_?;
+                let #field_binding = #load #await_?;
 
                 for (models, #field_binding) in models.iter_mut().zip(#field_binding) {
                     for (model, #field_binding) in models.iter_mut().zip(#field_binding) {
@@ -335,78 +347,26 @@ impl EntityLoaderField {
         });
     }
 
-    fn expand_load_one_with_rel_into(
+    fn expand_load_many_into(
         &self,
         output: &mut EntityLoaderOutput,
-        relation_enum: &syn::LitStr,
+        relation_enum: Option<&syn::LitStr>,
     ) {
         let field = &self.field;
         let field_binding = clone_with_mixed_site_span(field);
         let entity = &self.entity;
-        let relation_enum = Ident::new(&relation_enum.value(), relation_enum.span());
-        let await_ = if cfg!(feature = "async") {
-            quote!(.await)
+        let await_ = await_token();
+        let load = if let Some(relation_enum) = relation_enum {
+            let relation_enum = Ident::new(&relation_enum.value(), relation_enum.span());
+            quote! {
+                models.as_slice().load_many_ex_with_rel(
+                    #entity,
+                    sea_orm::RelationTrait::def(&Relation::#relation_enum),
+                    db,
+                )
+            }
         } else {
-            quote!()
-        };
-        let mut entity_module = self.entity.path.clone();
-        entity_module.segments.pop();
-        entity_module.segments.push(syn::parse_quote!(EntityLoader));
-
-        output.load_one.extend(quote! {
-            if with.#field {
-                let #field_binding = models.as_slice().load_one_ex_with_rel(
-                    #entity,
-                    sea_orm::RelationTrait::def(&Relation::#relation_enum),
-                    db,
-                )#await_?;
-                let #field_binding = <#entity_module>::load_nest(#field_binding, &nest.#field, db)#await_?;
-
-                for (model, #field_binding) in models.iter_mut().zip(#field_binding) {
-                    model.#field = #field_binding.map(Into::into).map(Box::new).into();
-                }
-            }
-        });
-        output.load_one_nest.extend(quote! {
-            if with.#field {
-                let #field_binding = models.as_slice().load_one_ex_with_rel(
-                    #entity,
-                    sea_orm::RelationTrait::def(&Relation::#relation_enum),
-                    db,
-                )#await_?;
-
-                for (model, #field_binding) in models.iter_mut().zip(#field_binding) {
-                    if let Some(model) = model.as_mut() {
-                        model.#field = #field_binding.map(Into::into).map(Box::new).into();
-                    }
-                }
-            }
-        });
-        output.load_one_nest_nest.extend(quote! {
-            if with.#field {
-                let #field_binding = models.as_slice().load_one_ex_with_rel(
-                    #entity,
-                    sea_orm::RelationTrait::def(&Relation::#relation_enum),
-                    db,
-                )#await_?;
-
-                for (models, #field_binding) in models.iter_mut().zip(#field_binding) {
-                    for (model, #field_binding) in models.iter_mut().zip(#field_binding) {
-                        model.#field = #field_binding.map(Into::into).map(Box::new).into();
-                    }
-                }
-            }
-        });
-    }
-
-    fn expand_load_many_into(&self, output: &mut EntityLoaderOutput) {
-        let field = &self.field;
-        let field_binding = clone_with_mixed_site_span(field);
-        let entity = &self.entity;
-        let await_ = if cfg!(feature = "async") {
-            quote!(.await)
-        } else {
-            quote!()
+            quote!(models.as_slice().load_many_ex(#entity, db))
         };
         let mut entity_module = self.entity.path.clone();
         entity_module.segments.pop();
@@ -414,7 +374,7 @@ impl EntityLoaderField {
 
         output.load_many.extend(quote! {
             if with.#field {
-                let #field_binding = models.as_slice().load_many_ex(#entity, db)#await_?;
+                let #field_binding = #load #await_?;
                 let #field_binding = <#entity_module>::load_nest_nest(#field_binding, &nest.#field, db)#await_?;
 
                 for (model, #field_binding) in models.iter_mut().zip(#field_binding) {
@@ -424,7 +384,7 @@ impl EntityLoaderField {
         });
         output.load_many_nest.extend(quote! {
             if with.#field {
-                let #field_binding = models.as_slice().load_many_ex(#entity, db)#await_?;
+                let #field_binding = #load #await_?;
 
                 for (model, #field_binding) in models.iter_mut().zip(#field_binding) {
                     if let Some(model) = model.as_mut() {
@@ -435,71 +395,7 @@ impl EntityLoaderField {
         });
         output.load_many_nest_nest.extend(quote! {
             if with.#field {
-                let #field_binding = models.as_slice().load_many_ex(#entity, db)#await_?;
-
-                for (models, #field_binding) in models.iter_mut().zip(#field_binding) {
-                    for (model, #field_binding) in models.iter_mut().zip(#field_binding) {
-                        model.#field = #field_binding.into();
-                    }
-                }
-            }
-        });
-    }
-
-    fn expand_load_many_with_rel_into(
-        &self,
-        output: &mut EntityLoaderOutput,
-        relation_enum: &syn::LitStr,
-    ) {
-        let field = &self.field;
-        let field_binding = clone_with_mixed_site_span(field);
-        let entity = &self.entity;
-        let relation_enum = Ident::new(&relation_enum.value(), relation_enum.span());
-        let await_ = if cfg!(feature = "async") {
-            quote!(.await)
-        } else {
-            quote!()
-        };
-        let mut entity_module = self.entity.path.clone();
-        entity_module.segments.pop();
-        entity_module.segments.push(syn::parse_quote!(EntityLoader));
-
-        output.load_many.extend(quote! {
-            if with.#field {
-                let #field_binding = models.as_slice().load_many_ex_with_rel(
-                    #entity,
-                    sea_orm::RelationTrait::def(&Relation::#relation_enum),
-                    db,
-                )#await_?;
-                let #field_binding = <#entity_module>::load_nest_nest(#field_binding, &nest.#field, db)#await_?;
-
-                for (model, #field_binding) in models.iter_mut().zip(#field_binding) {
-                    model.#field = #field_binding.into();
-                }
-            }
-        });
-        output.load_many_nest.extend(quote! {
-            if with.#field {
-                let #field_binding = models.as_slice().load_many_ex_with_rel(
-                    #entity,
-                    sea_orm::RelationTrait::def(&Relation::#relation_enum),
-                    db,
-                )#await_?;
-
-                for (model, #field_binding) in models.iter_mut().zip(#field_binding) {
-                    if let Some(model) = model.as_mut() {
-                        model.#field = #field_binding.into();
-                    }
-                }
-            }
-        });
-        output.load_many_nest_nest.extend(quote! {
-            if with.#field {
-                let #field_binding = models.as_slice().load_many_ex_with_rel(
-                    #entity,
-                    sea_orm::RelationTrait::def(&Relation::#relation_enum),
-                    db,
-                )#await_?;
+                let #field_binding = #load #await_?;
 
                 for (models, #field_binding) in models.iter_mut().zip(#field_binding) {
                     for (model, #field_binding) in models.iter_mut().zip(#field_binding) {
@@ -613,21 +509,21 @@ impl EntityLoaderField {
     fn expand_load_into(&self, output: &mut EntityLoaderOutput, duplicate_entity: bool) {
         match &self.kind {
             EntityLoaderFieldKind::HasOne if !duplicate_entity => {
-                self.expand_load_one_into(output);
+                self.expand_load_one_into(output, None);
             }
             EntityLoaderFieldKind::HasOne => {
                 if let Some(relation_enum) = &self.relation_enum {
-                    self.expand_load_one_with_rel_into(output, relation_enum);
+                    self.expand_load_one_into(output, Some(relation_enum));
                 }
             }
             EntityLoaderFieldKind::HasMany | EntityLoaderFieldKind::ManyToMany
                 if !duplicate_entity =>
             {
-                self.expand_load_many_into(output);
+                self.expand_load_many_into(output, None);
             }
             EntityLoaderFieldKind::HasMany => {
                 if let Some(relation_enum) = &self.relation_enum {
-                    self.expand_load_many_with_rel_into(output, relation_enum);
+                    self.expand_load_many_into(output, Some(relation_enum));
                 }
             }
             EntityLoaderFieldKind::ManyToMany => {}
@@ -730,17 +626,137 @@ pub fn expand_entity_loader(vis: &Visibility, schema: EntityLoaderSchema) -> Tok
         with_param_impls,
     } = EntityLoaderOutput::from_schema(&schema);
 
-    let (async_, await_) = if cfg!(feature = "async") {
-        (quote!(async), quote!(.await))
-    } else {
-        (quote!(), quote!())
-    };
+    let await_ = await_token();
 
+    let fetch_return =
+        async_return_type(quote!(Result<R, sea_orm::DbErr>), Some(quote!('a, C, R, M)));
+    let all_return = async_return_type(
+        quote!(Result<Vec<ModelEx>, sea_orm::DbErr>),
+        Some(quote!('a, C)),
+    );
+    let one_return = async_return_type(
+        quote!(Result<Option<ModelEx>, sea_orm::DbErr>),
+        Some(quote!('a, C)),
+    );
+
+    let fetch_query = quote! {
+        let mut loaded = EntityLoaderWith::default();
+
+        #fetch_select_impl
+
+        let select = if let Some((page, page_size)) = pagination {
+            let select = sea_orm::QuerySelect::limit(select, page_size);
+            sea_orm::QuerySelect::offset(select, page_size * page)
+        } else {
+            select
+        };
+        let query = select.all(db);
+    };
+    let fetch_models = quote! {
+        let models = query #await_?;
+
+        let models = models.into_iter().map(|(#select_tuple_fields)| {
+            let mut model = model.into_ex();
+            #assemble_one
+            model
+        }).collect::<Vec<_>>();
+
+        Self::load(models, &with, &nest, db)#await_.map(map)
+    };
+    let fetch_body = async_body(fetch_models);
     let async_trait = if cfg!(feature = "async") {
         quote!(#[async_trait::async_trait])
     } else {
         quote!()
     };
+
+    let load_return = async_return_type(
+        quote!(Result<Vec<ModelEx>, sea_orm::DbErr>),
+        Some(quote!('a, 'w, 'n, C)),
+    );
+    let load_nest_return = async_return_type(
+        quote!(Result<Vec<Option<ModelEx>>, sea_orm::DbErr>),
+        Some(quote!('a, 'w, C)),
+    );
+    let load_nest_nest_return = async_return_type(
+        quote!(Result<Vec<Vec<ModelEx>>, sea_orm::DbErr>),
+        Some(quote!('a, 'w, C)),
+    );
+    let load_body = async_body(quote! {
+        use sea_orm::LoaderTraitEx;
+        #load_one
+        #load_many
+        Ok(models)
+    });
+    let load_nest_body = async_body(quote! {
+        use sea_orm::LoaderTraitEx;
+        #load_one_nest
+        #load_many_nest
+        Ok(models)
+    });
+    let load_nest_nest_body = async_body(quote! {
+        use sea_orm::NestedLoaderTrait;
+        #load_one_nest_nest
+        #load_many_nest_nest
+        Ok(models)
+    });
+    let fetch_page = quote! {
+        self.fetch(
+            db,
+            (page_size != 0).then_some((page, page_size)),
+            ::std::convert::identity,
+        )
+    };
+    let fetch_page = if cfg!(feature = "async") {
+        quote!(::std::boxed::Box::pin(#fetch_page))
+    } else {
+        fetch_page
+    };
+    let invalid_page_size = {
+        let panic = quote!(panic!("page_size should not be zero"));
+        if cfg!(feature = "async") {
+            quote!(return ::std::boxed::Box::pin(async move { #panic }))
+        } else {
+            panic
+        }
+    };
+    let num_items = quote! {
+        if page_size == 0 {
+            #invalid_page_size
+        }
+        let mut select = self.select;
+        sea_orm::QueryTrait::query(&mut select).reset_limit().reset_offset();
+        sea_orm::PaginatorTrait::count(select, db)
+    };
+
+    let loader_signature = |name: TokenStream, args: TokenStream, output: TokenStream| {
+        let result = quote!(Result<#output, sea_orm::DbErr>);
+        if cfg!(feature = "async") {
+            quote! {
+                fn #name<'db, 'async_trait, C>(self, db: &'db C, #args)
+                    -> ::std::pin::Pin<::std::boxed::Box<
+                        dyn ::std::future::Future<Output = #result>
+                            + ::std::marker::Send
+                            + 'async_trait,
+                    >>
+                where
+                    'db: 'async_trait,
+                    C: sea_orm::ConnectionTrait + 'async_trait,
+                    Self: 'async_trait,
+            }
+        } else {
+            quote! {
+                fn #name<C: sea_orm::ConnectionTrait>(self, db: &C, #args) -> #result
+            }
+        }
+    };
+    let fetch_signature = loader_signature(
+        quote!(fetch),
+        quote!(page: u64, page_size: u64),
+        quote!(Vec<Self::ModelEx>),
+    );
+    let num_items_signature =
+        loader_signature(quote!(num_items), quote!(page_size: u64), quote!(u64));
 
     quote! {
 
@@ -923,12 +939,12 @@ pub fn expand_entity_loader(vis: &Visibility, schema: EntityLoaderSchema) -> Tok
     impl sea_orm::compound::EntityLoaderTrait<Entity> for EntityLoader {
         type ModelEx = ModelEx;
 
-        #async_ fn fetch<C: sea_orm::ConnectionTrait>(self, db: &C, page: u64, page_size: u64) -> Result<Vec<Self::ModelEx>, sea_orm::DbErr> {
-            self.fetch(db, page, page_size)#await_
+        #fetch_signature {
+            #fetch_page
         }
 
-        #async_ fn num_items<C: sea_orm::ConnectionTrait>(self, db: &C, page_size: u64) -> Result<u64, sea_orm::DbErr> {
-            self.select.paginate(db, page_size).num_items()#await_
+        #num_items_signature {
+            #num_items
         }
     }
 
@@ -945,16 +961,14 @@ pub fn expand_entity_loader(vis: &Visibility, schema: EntityLoaderSchema) -> Tok
 
     impl EntityLoader {
         #[doc = " Generated by sea-orm-macros"]
-        pub #async_ fn one<C: sea_orm::ConnectionTrait>(mut self, db: &C) -> Result<Option<ModelEx>, sea_orm::DbErr> {
-            use sea_orm::QuerySelect;
-
-            self.select = self.select.limit(1);
-            Ok(self.all(db)#await_?.into_iter().next())
+        pub fn one<'a, C: sea_orm::ConnectionTrait>(mut self, db: &'a C) -> #one_return {
+            self.select = sea_orm::QuerySelect::limit(self.select, 1);
+            self.fetch(db, None, |models| models.into_iter().next())
         }
 
         #[doc = " Generated by sea-orm-macros"]
-        pub #async_ fn all<C: sea_orm::ConnectionTrait>(self, db: &C) -> Result<Vec<ModelEx>, sea_orm::DbErr> {
-            self.fetch(db, 0, 0)#await_
+        pub fn all<'a, C: sea_orm::ConnectionTrait>(self, db: &'a C) -> #all_return {
+            self.fetch(db, None, ::std::convert::identity)
         }
 
         #[doc = " Generated by sea-orm-macros"]
@@ -976,54 +990,29 @@ pub fn expand_entity_loader(vis: &Visibility, schema: EntityLoaderSchema) -> Tok
         }
 
         #[doc = " Generated by sea-orm-macros"]
-        #async_ fn fetch<C: sea_orm::ConnectionTrait>(mut self, db: &C, page: u64, page_size: u64) -> Result<Vec<ModelEx>, sea_orm::DbErr> {
-            let select = self.select;
-            let mut loaded = EntityLoaderWith::default();
-
-            #fetch_select_impl
-
-            let models = if page_size != 0 {
-                select.paginate(db, page_size).fetch_page(page)#await_?
-            } else {
-                select.all(db)#await_?
-            };
-
-            let models = models.into_iter().map(|(#select_tuple_fields)| {
-                let mut model = model.into_ex();
-                #assemble_one
-                model
-            }).collect::<Vec<_>>();
-
-            let models = Self::load(models, &self.with, &self.nest, db)#await_?;
-
-            Ok(models)
+        fn fetch<'a, C, R, M>(self, db: &'a C, pagination: Option<(u64, u64)>, map: M) -> #fetch_return
+        where
+            C: sea_orm::ConnectionTrait,
+            M: ::std::ops::FnOnce(Vec<ModelEx>) -> R + ::std::marker::Send,
+        {
+            let Self { select, mut with, nest } = self;
+            #fetch_query
+            #fetch_body
         }
 
-        #[allow(unknown_lints, clippy::unused_async_trait_impl)]
         #[doc = " Generated by sea-orm-macros"]
-        pub #async_ fn load<C: sea_orm::ConnectionTrait>(mut models: Vec<ModelEx>, with: &EntityLoaderWith, nest: &EntityLoaderNest, db: &C) -> Result<Vec<ModelEx>, DbErr> {
-            use sea_orm::LoaderTraitEx;
-            #load_one
-            #load_many
-            Ok(models)
+        pub fn load<'a, 'w, 'n, C: sea_orm::ConnectionTrait>(mut models: Vec<ModelEx>, with: &'w EntityLoaderWith, nest: &'n EntityLoaderNest, db: &'a C) -> #load_return {
+            #load_body
         }
 
-        #[allow(unknown_lints, clippy::unused_async_trait_impl)]
         #[doc = " Generated by sea-orm-macros"]
-        pub #async_ fn load_nest<C: sea_orm::ConnectionTrait>(mut models: Vec<Option<ModelEx>>, with: &EntityLoaderWith, db: &C) -> Result<Vec<Option<ModelEx>>, DbErr> {
-            use sea_orm::LoaderTraitEx;
-            #load_one_nest
-            #load_many_nest
-            Ok(models)
+        pub fn load_nest<'a, 'w, C: sea_orm::ConnectionTrait>(mut models: Vec<Option<ModelEx>>, with: &'w EntityLoaderWith, db: &'a C) -> #load_nest_return {
+            #load_nest_body
         }
 
-        #[allow(unknown_lints, clippy::unused_async_trait_impl)]
         #[doc = " Generated by sea-orm-macros"]
-        pub #async_ fn load_nest_nest<C: sea_orm::ConnectionTrait>(mut models: Vec<Vec<ModelEx>>, with: &EntityLoaderWith, db: &C) -> Result<Vec<Vec<ModelEx>>, DbErr> {
-            use sea_orm::NestedLoaderTrait;
-            #load_one_nest_nest
-            #load_many_nest_nest
-            Ok(models)
+        pub fn load_nest_nest<'a, 'w, C: sea_orm::ConnectionTrait>(mut models: Vec<Vec<ModelEx>>, with: &'w EntityLoaderWith, db: &'a C) -> #load_nest_nest_return {
+            #load_nest_nest_body
         }
     }
 

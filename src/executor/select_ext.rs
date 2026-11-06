@@ -1,10 +1,13 @@
+#[cfg(not(feature = "sync"))]
+use crate::database::BoxFuture;
 use crate::{
     ConnectionTrait, DbErr, EntityTrait, Select, SelectFive, SelectFour, SelectSix, SelectThree,
     SelectTwo, Selector, SelectorRaw, SelectorTrait, Topology,
 };
+#[cfg(not(feature = "sync"))]
+use futures_util::FutureExt;
 use sea_query::{Expr, SelectStatement};
 
-#[async_trait::async_trait]
 /// Helper trait for selectors with convenient methods
 pub trait SelectExt {
     /// This method is unstable and is only used for internal testing.
@@ -12,13 +15,27 @@ pub trait SelectExt {
     #[doc(hidden)]
     fn exists_query(self) -> SelectStatement;
     /// Check if any records exist
-    async fn exists<C>(self, db: &C) -> Result<bool, DbErr>
+    #[cfg(not(feature = "sync"))]
+    fn exists<'conn, 'task, C>(self, db: &'conn C) -> BoxFuture<'task, Result<bool, DbErr>>
+    where
+        'conn: 'task,
+        C: ConnectionTrait + 'task,
+        Self: Send + Sized + 'task,
+    {
+        // TODO: Replace the boxed future with an opaque future in the next breaking release.
+        let stmt = self.exists_query();
+        async move { Ok(db.query_one(&stmt).await?.is_some()) }.boxed()
+    }
+
+    /// Check if any records exist
+    #[cfg(feature = "sync")]
+    fn exists<C>(self, db: &C) -> Result<bool, DbErr>
     where
         C: ConnectionTrait,
         Self: Send + Sized,
     {
         let stmt = self.exists_query();
-        Ok(db.query_one(&stmt).await?.is_some())
+        Ok(db.query_one(&stmt)?.is_some())
     }
 }
 
@@ -41,7 +58,6 @@ where
     }
 }
 
-#[async_trait::async_trait]
 impl<S> SelectExt for SelectorRaw<S>
 where
     S: SelectorTrait,

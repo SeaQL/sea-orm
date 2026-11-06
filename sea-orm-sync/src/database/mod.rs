@@ -1,6 +1,5 @@
 use std::{sync::Arc, time::Duration};
 
-#[cfg(not(feature = "sync"))]
 #[cfg(feature = "sqlx-mysql")]
 use sqlx::mysql::MySqlConnectOptions;
 #[cfg(feature = "sqlx-postgres")]
@@ -21,12 +20,12 @@ mod proxy;
 mod restricted_connection;
 #[cfg(all(feature = "schema-sync", feature = "rusqlite"))]
 mod sea_schema_rusqlite;
-#[cfg(all(feature = "schema-sync", feature = "sqlx-dep"))]
+#[cfg(all(feature = "schema-sync", feature = "sqlx-dep", not(feature = "sync")))]
 mod sea_schema_shim;
 mod statement;
 #[cfg(any(feature = "stream", not(feature = "sync")))]
 pub(crate) mod stream;
-mod tracing_spans;
+pub(crate) mod tracing_spans;
 mod transaction;
 
 pub use connection::*;
@@ -44,6 +43,7 @@ pub use statement::*;
 use std::borrow::Cow;
 #[cfg(feature = "stream")]
 pub use stream::{QueryStream, TransactionStream};
+#[cfg(feature = "proxy")]
 use tracing::instrument;
 pub use transaction::*;
 
@@ -52,9 +52,6 @@ use crate::error::*;
 /// Entry point for opening a [`DatabaseConnection`]; see [`Database::connect`].
 #[derive(Debug, Default)]
 pub struct Database;
-
-#[cfg(feature = "sync")]
-type BoxFuture<'a, T> = T;
 
 #[cfg(feature = "sqlx-mysql")]
 type MapMySqlPoolOptsFn =
@@ -69,8 +66,7 @@ type MapSqlitePoolOptsFn = Option<
     Arc<dyn Fn(sqlx::pool::PoolOptions<sqlx::Sqlite>) -> sqlx::pool::PoolOptions<sqlx::Sqlite>>,
 >;
 
-type AfterConnectCallback =
-    Option<Arc<dyn Fn(DatabaseConnection) -> BoxFuture<'static, Result<(), DbErr>> + 'static>>;
+type AfterConnectCallback = Option<Arc<dyn Fn(DatabaseConnection) -> Result<(), DbErr> + 'static>>;
 
 /// Configuration for opening a [`DatabaseConnection`]: connection URL, pool
 /// sizing, timeouts, logging, and backend-specific options.
@@ -185,45 +181,105 @@ fn redact_url_password(raw: &str) -> std::borrow::Cow<'_, str> {
 impl Database {
     /// Method to create a [DatabaseConnection] on a database. This method will return an error
     /// if the database is not available.
-    #[instrument(level = "trace", skip(opt))]
     pub fn connect<C>(opt: C) -> Result<DatabaseConnection, DbErr>
     where
         C: Into<ConnectOptions>,
     {
-        let opt: ConnectOptions = opt.into();
+        #[cfg(not(feature = "sync"))]
+        use std::future::ready;
 
-        if url::Url::parse(&opt.url).is_err() {
-            return Err(conn_err(format!(
-                "The connection string '{}' cannot be parsed.",
-                opt.url
-            )));
-        }
+        let prepare = |opt: C| {
+            let opt: ConnectOptions = opt.into();
 
-        #[cfg(feature = "sqlx-mysql")]
-        if DbBackend::MySql.is_prefix_of(&opt.url) {
-            return crate::SqlxMySqlConnector::connect(opt);
-        }
-        #[cfg(feature = "sqlx-postgres")]
-        if DbBackend::Postgres.is_prefix_of(&opt.url) {
-            return crate::SqlxPostgresConnector::connect(opt);
-        }
-        #[cfg(feature = "sqlx-sqlite")]
-        if DbBackend::Sqlite.is_prefix_of(&opt.url) {
-            return crate::SqlxSqliteConnector::connect(opt);
-        }
-        #[cfg(feature = "rusqlite")]
-        if DbBackend::Sqlite.is_prefix_of(&opt.url) {
-            return crate::driver::rusqlite::RusqliteConnector::connect(opt);
-        }
-        #[cfg(feature = "mock")]
-        if crate::MockDatabaseConnector::accepts(&opt.url) {
-            return crate::MockDatabaseConnector::connect(&opt.url);
-        }
+            if url::Url::parse(&opt.url).is_err() {
+                return Err(conn_err(format!(
+                    "The connection string '{}' cannot be parsed.",
+                    opt.url
+                )));
+            }
 
-        Err(conn_err(format!(
-            "The connection string '{}' has no supporting driver.",
-            opt.url
-        )))
+            // Each enabled driver takes precedence over the fallback defined above it.
+            let connect = |opt: ConnectOptions| {
+                let result = Err(conn_err(format!(
+                    "The connection string '{}' has no supporting driver.",
+                    opt.url
+                )));
+                #[cfg(not(feature = "sync"))]
+                let result = ready(result);
+                result
+            };
+            #[cfg(feature = "mock")]
+            let connect = |opt: ConnectOptions| {
+                use crate::MockDatabaseConnector;
+
+                if MockDatabaseConnector::accepts(&opt.url) {
+                    MockDatabaseConnector::connect(&opt.url)
+                } else {
+                    connect(opt)
+                }
+            };
+            #[cfg(feature = "rusqlite")]
+            let connect = |opt: ConnectOptions| {
+                use crate::driver::rusqlite::RusqliteConnector;
+
+                if DbBackend::Sqlite.is_prefix_of(&opt.url) {
+                    let result = RusqliteConnector::connect(opt);
+                    #[cfg(not(feature = "sync"))]
+                    let result = ready(result);
+                    result
+                } else {
+                    connect(opt)
+                }
+            };
+            #[cfg(feature = "sqlx-sqlite")]
+            let connect = |opt: ConnectOptions| {
+                use crate::SqlxSqliteConnector;
+
+                if DbBackend::Sqlite.is_prefix_of(&opt.url) {
+                    SqlxSqliteConnector::connect(opt)
+                } else {
+                    connect(opt)
+                }
+            };
+            #[cfg(feature = "sqlx-postgres")]
+            let connect = |opt: ConnectOptions| {
+                use crate::SqlxPostgresConnector;
+
+                if DbBackend::Postgres.is_prefix_of(&opt.url) {
+                    SqlxPostgresConnector::connect(opt)
+                } else {
+                    connect(opt)
+                }
+            };
+            #[cfg(feature = "sqlx-mysql")]
+            let connect = |opt: ConnectOptions| {
+                use crate::SqlxMySqlConnector;
+
+                if DbBackend::MySql.is_prefix_of(&opt.url) {
+                    SqlxMySqlConnector::connect(opt)
+                } else {
+                    connect(opt)
+                }
+            };
+
+            Ok(connect(opt))
+        };
+
+        tracing_spans::in_span(
+            opt,
+            |_| tracing::trace_span!("connect"),
+            move |opt| {
+                #[cfg(not(feature = "sync"))]
+                let connect = {
+                    use futures_util::future::lazy;
+
+                    lazy(move |_| prepare(opt)).try_flatten()
+                };
+                #[cfg(feature = "sync")]
+                let connect = prepare(opt)?;
+                connect
+            },
+        )
     }
 
     /// Method to create a [DatabaseConnection] on a proxy database
@@ -233,26 +289,7 @@ impl Database {
         db_type: DbBackend,
         proxy_func_arc: std::sync::Arc<Box<dyn ProxyDatabaseTrait>>,
     ) -> Result<DatabaseConnection, DbErr> {
-        match db_type {
-            DbBackend::MySql => {
-                return crate::ProxyDatabaseConnector::connect(
-                    DbBackend::MySql,
-                    proxy_func_arc.to_owned(),
-                );
-            }
-            DbBackend::Postgres => {
-                return crate::ProxyDatabaseConnector::connect(
-                    DbBackend::Postgres,
-                    proxy_func_arc.to_owned(),
-                );
-            }
-            DbBackend::Sqlite => {
-                return crate::ProxyDatabaseConnector::connect(
-                    DbBackend::Sqlite,
-                    proxy_func_arc.to_owned(),
-                );
-            }
-        }
+        crate::ProxyDatabaseConnector::connect(db_type, proxy_func_arc)
     }
 }
 
@@ -576,7 +613,7 @@ impl ConnectOptions {
     /// Set a callback function that will be called after a new connection is established.
     pub fn after_connect<F>(&mut self, f: F) -> &mut Self
     where
-        F: Fn(DatabaseConnection) -> BoxFuture<'static, Result<(), DbErr>> + 'static,
+        F: Fn(DatabaseConnection) -> Result<(), DbErr> + 'static,
     {
         self.after_connect = Some(Arc::new(f));
 
