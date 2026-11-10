@@ -2,7 +2,7 @@ use sea_query::{IntoTableRef, TableName, TableRef};
 
 //TODO: this exists because [`sea_query::TableRef`] is very inconvenient to work with
 
-/// A table's identity: its name plus the schema (namespace) it lives in.
+/// A table's identity: its name plus the namespace it lives in.
 ///
 /// Plain owned strings, so it can be compared, hashed, sorted and printed
 /// directly. [`sea_query::TableRef`] can hold a subquery or an alias, is
@@ -10,34 +10,33 @@ use sea_query::{IntoTableRef, TableName, TableRef};
 /// which schema diffing wants to carry around.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TableId {
-    /// The schema (namespace) the table lives in. `None` means the
-    /// connection's current/default schema.
-    pub schema: Option<String>,
+    /// Namespace (Postgres schema, MySQL database). `None` = connection's current one.
+    pub namespace: Option<String>,
     /// The bare table name, without any qualifier.
     pub name: String,
 }
 
 impl TableId {
-    /// A table in the connection's default schema.
+    /// A table in the connection's current namespace.
     pub fn new(name: impl Into<String>) -> Self {
         Self {
-            schema: None,
+            namespace: None,
             name: name.into(),
         }
     }
 
-    /// A table in a named schema (namespace).
-    pub fn qualified(schema: impl Into<String>, name: impl Into<String>) -> Self {
+    /// A table in a named namespace.
+    pub fn qualified(namespace: impl Into<String>, name: impl Into<String>) -> Self {
         Self {
-            schema: Some(schema.into()),
+            namespace: Some(namespace.into()),
             name: name.into(),
         }
     }
 
-    /// The same table under a different name, staying in its schema.
+    /// The same table under a different name, staying in its namespace.
     pub(crate) fn renamed(&self, name: &str) -> Self {
         Self {
-            schema: self.schema.clone(),
+            namespace: self.namespace.clone(),
             name: name.to_owned(),
         }
     }
@@ -58,27 +57,27 @@ impl TableId {
     /// qualifier, if any, is dropped — nothing here addresses tables across
     /// databases.
     pub(crate) fn from_table_name(table_name: &TableName) -> Self {
-        let TableName(schema, name) = table_name;
+        let TableName(namespace, name) = table_name;
         Self {
-            schema: schema.as_ref().map(|schema| schema.1.to_string()),
+            namespace: namespace.as_ref().map(|ns| ns.1.to_string()),
             name: name.to_string(),
         }
     }
 
     /// Rebuild a [`sea_query`] table reference, for statement building.
     pub(crate) fn to_table_ref(&self) -> TableRef {
-        match &self.schema {
-            Some(schema) => (schema.clone(), self.name.clone()).into_table_ref(),
+        match &self.namespace {
+            Some(ns) => (ns.clone(), self.name.clone()).into_table_ref(),
             None => self.name.clone().into_table_ref(),
         }
     }
 }
 
-/// Renders as `schema.table`, or just `table` when unqualified.
+/// Renders as `namespace.table`, or just `table` when unqualified.
 impl std::fmt::Display for TableId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.schema {
-            Some(schema) => write!(f, "{schema}.{}", self.name),
+        match &self.namespace {
+            Some(ns) => write!(f, "{ns}.{}", self.name),
             None => f.write_str(&self.name),
         }
     }
@@ -102,7 +101,7 @@ mod tests {
     }
 
     #[test]
-    fn display_qualifies_with_schema() {
+    fn display_qualifies_with_namespace() {
         assert_eq!(
             TableId::qualified("sys", "widget").to_string(),
             "sys.widget"

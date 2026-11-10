@@ -140,6 +140,26 @@ where
     vec
 }
 
+/// Postgres enum types used by entity columns: (name, variants).
+#[cfg(feature = "schema-sync")]
+pub(crate) fn enum_defs_from_entity<E>(_: E, backend: DbBackend) -> Vec<(String, Vec<String>)>
+where
+    E: EntityTrait,
+{
+    if backend != DbBackend::Postgres {
+        return Vec::new();
+    }
+    E::Column::iter()
+        .filter_map(|col| match col.def().get_column_type() {
+            ColumnType::Enum { name, variants } => Some((
+                name.to_string(),
+                variants.iter().map(|v| v.to_string()).collect(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
 pub(crate) fn create_index_from_entity<E>(
     entity: E,
     backend: DbBackend,

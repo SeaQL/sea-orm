@@ -30,6 +30,9 @@ pub struct EntitySchemaInfo {
     /// The schema name from the entity definition (e.g., `#[sea_orm(schema_name = "sys")]`).
     /// `None` means the entity uses the database's current/default schema.
     schema_name: Option<String>,
+    /// Postgres enum types used by columns: (name, variants).
+    #[cfg(feature = "schema-sync")]
+    enum_defs: Vec<(String, Vec<String>)>,
 }
 
 impl std::fmt::Debug for SchemaBuilder {
@@ -156,6 +159,26 @@ impl SchemaBuilder {
         .await
     }
 
+    #[cfg(feature = "schema-sync")]
+    pub(crate) fn backend(&self) -> DbBackend {
+        self.helper.backend
+    }
+
+    #[cfg(feature = "schema-sync")]
+    pub(crate) fn entities(&self) -> &[EntitySchemaInfo] {
+        &self.entities
+    }
+
+    /// Exclusions for [`scan_database`](crate::schema::scan_database).
+    #[cfg(feature = "schema-sync")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "schema-sync")))]
+    pub fn scan_options(&self) -> super::ScanOptions {
+        super::ScanOptions {
+            excluded_tables: self.excluded_tables.iter().map(TableId::new).collect(),
+            excluded_namespaces: self.excluded_schemas.clone(),
+        }
+    }
+
     /// Distinct, sorted `schema_name`s referenced by registered entities.
     fn distinct_schema_names(&self) -> Vec<&str> {
         let mut names: Vec<&str> = self
@@ -250,7 +273,15 @@ impl EntitySchemaInfo {
             enums: helper.create_enum_from_entity(entity),
             indexes: helper.create_index_from_entity(entity),
             schema_name: entity.schema_name().map(|s| s.to_string()),
+            #[cfg(feature = "schema-sync")]
+            enum_defs: super::entity::enum_defs_from_entity(entity, helper.backend),
         }
+    }
+
+    /// Postgres enum types used by columns: (name, variants).
+    #[cfg(feature = "schema-sync")]
+    pub(crate) fn enum_defs(&self) -> &[(String, Vec<String>)] {
+        &self.enum_defs
     }
 
     /// Returns a reference to the table create statement.
@@ -406,7 +437,7 @@ pub(crate) fn sorted_tables<'a>(
             break;
         }
         level.retain(|table| by_name.contains_key(table));
-        level.sort_by(|a, b| (&a.name, &a.schema).cmp(&(&b.name, &b.schema)));
+        level.sort_by(|a, b| (&a.name, &a.namespace).cmp(&(&b.name, &b.namespace)));
         sorted.extend(level);
     }
 

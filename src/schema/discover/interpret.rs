@@ -340,7 +340,7 @@ fn table_candidates(tables: &[TableChange], db_backend: DbBackend) -> Vec<Candid
                         columns: to_columns,
                         ..
                     } if resolver::signatures_match(db_backend, columns, to_columns)
-                        && (from.schema == to.schema || db_backend == DbBackend::Postgres) =>
+                        && (from.namespace == to.namespace || db_backend == DbBackend::Postgres) =>
                     {
                         Some((c.id, to.clone(), table_move_stmts(from, to, db_backend)))
                     }
@@ -415,8 +415,8 @@ fn table_move_stmts(from: &TableId, to: &TableId, db_backend: DbBackend) -> Vec<
         ));
         renamed = from.renamed(&to.name);
     }
-    if from.schema != to.schema {
-        stmts.push(postgres_set_schema_stmt(&renamed, to.schema.as_deref()));
+    if from.namespace != to.namespace {
+        stmts.push(postgres_set_schema_stmt(&renamed, to.namespace.as_deref()));
     }
     stmts
 }
@@ -429,7 +429,7 @@ fn quote_pg_ident(s: &str) -> String {
 /// Build `ALTER TABLE ... SET SCHEMA ...` — Postgres-only, no [`sea_query`]
 /// statement builder covers it. `None` means the default `public` schema.
 fn postgres_set_schema_stmt(table: &TableId, new_schema: Option<&str>) -> Statement {
-    let table_sql = match &table.schema {
+    let table_sql = match &table.namespace {
         Some(schema) => format!("{}.{}", quote_pg_ident(schema), quote_pg_ident(&table.name)),
         None => quote_pg_ident(&table.name),
     };

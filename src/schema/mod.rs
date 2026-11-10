@@ -15,6 +15,8 @@ pub(crate) mod discover;
 mod entity;
 #[cfg(feature = "serde_json")]
 mod json;
+#[cfg(feature = "schema-sync")]
+mod migrate;
 mod table_id;
 mod topology;
 
@@ -22,6 +24,8 @@ mod topology;
 pub use discover::resolver;
 
 pub use builder::*;
+#[cfg(feature = "schema-sync")]
+pub use migrate::*;
 pub use table_id::TableId;
 use topology::*;
 
