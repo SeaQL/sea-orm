@@ -2,11 +2,11 @@ use sea_orm::sea_query::{Alias, Condition, Expr, Query};
 use sea_orm::{DatabaseConnection, DbBackend, DbErr, query::*};
 
 #[cfg(all(feature = "schema-sync", feature = "sqlx-dep"))]
-use sea_orm::{InterpretConfig, InterpretResult, schema::SchemaBuilder};
+use sea_orm::{InterpretResult, schema::SchemaBuilder};
 
 /// Runs `discover` + `interpret_changes` + executes every emitted statement, then
 /// returns the [`InterpretResult`] so callers can make additional assertions on
-/// warnings / suggestions.
+/// warnings / unresolved changes.
 ///
 /// This is the "ground-truth" form of a sync round-trip: unlike tests that only
 /// inspect the generated SQL, this helper actually applies the statements to the
@@ -19,10 +19,10 @@ use sea_orm::{InterpretConfig, InterpretResult, schema::SchemaBuilder};
 pub async fn discover_interpret_and_apply(
     db: &DatabaseConnection,
     builder: SchemaBuilder,
-    config: InterpretConfig,
 ) -> Result<InterpretResult, DbErr> {
     let change_set = builder.discover(db).await?;
-    let result = sea_orm::interpret_changes(change_set, &config);
+    let result =
+        sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
     for planned in &result.statements {
         db.execute_raw(planned.stmt.clone()).await?;
     }

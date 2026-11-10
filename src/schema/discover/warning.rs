@@ -19,9 +19,6 @@ pub struct DiscoverWarning {
 }
 
 /// Categories of schema discovery warnings.
-///
-/// Warnings are always emitted regardless of the `assumptions` flag.
-/// They represent situations that cannot be automatically resolved.
 #[cfg_attr(docsrs, doc(cfg(feature = "schema-sync")))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WarningKind {
@@ -32,4 +29,6 @@ pub enum WarningKind {
     /// An existing column's type differs from the entity's declared type.
     /// Sync/discover leaves the column untouched — apply the change via a migration.
     ColumnTypeMismatch,
+    /// Enum type exists in both DB and entities with different variants — migrate by hand.
+    EnumVariantChange,
 }

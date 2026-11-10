@@ -95,19 +95,11 @@ pub struct DiffData {
     pub statements: Vec<String>,
     /// Always-on warnings requiring manual attention.
     pub warnings: Vec<WarningJson>,
-    /// Heuristic suggestions (renames etc.).
-    pub suggestions: Vec<SuggestionJson>,
-    /// Ambiguous renames that the caller must resolve before calling `generate`.
-    pub unresolved: Vec<UnresolvedRenameJson>,
-    /// Renames auto-applied as an obvious 1:1 match — candidates for interactive review.
-    /// `statement_index` is the position of the RENAME statement in `statements`/`changes`.
-    pub assumed: Vec<AssumedRenameJson>,
-    /// Table renames/schema-moves auto-applied because a dropped table and a
-    /// created table had an identical column signature — candidates for
-    /// interactive review.
-    pub table_moves: Vec<AssumedTableMoveJson>,
-    /// FNV64 hex digest of the discovered SQL — must be passed back to `generate`
-    /// unchanged so stale calls are rejected.
+    /// Possible renames; each needs `--resolve` in `generate`. Their statements
+    /// are not in `statements`.
+    pub unresolved: Vec<UnresolvedJson>,
+    /// FNV64 hex digest of `statements` and `unresolved` — must be passed back to
+    /// `generate` unchanged so stale calls are rejected.
     pub schema_hash: String,
 }
 
@@ -132,35 +124,15 @@ pub struct WarningJson {
     pub message: String,
 }
 
+/// Dropped object which may have been renamed to one of `candidates`.
 #[derive(Debug, Serialize, Deserialize)]
-pub struct SuggestionJson {
+pub struct UnresolvedJson {
+    /// `column`, `table` or `enum`.
     pub kind: String,
-    pub message: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct UnresolvedRenameJson {
-    pub table: String,
-    pub removed: String,
+    /// Qualified name of dropped object, e.g. `schema.table.column`.
+    pub from: String,
+    /// New names it may have been renamed to (bare column names for columns).
     pub candidates: Vec<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct AssumedRenameJson {
-    pub table: String,
-    pub from: String,
-    pub to: String,
-    pub statement_index: usize,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct AssumedTableMoveJson {
-    pub from: String,
-    pub to: String,
-    /// Positions in `statements`/`changes` of the statement(s) this move
-    /// produced (one if only the name or only the schema changed, two if
-    /// both did) — reviewed and accepted/rejected as a single unit.
-    pub statement_indices: Vec<usize>,
 }
 
 // ---------------------------------------------------------------------------

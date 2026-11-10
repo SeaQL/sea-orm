@@ -1,15 +1,19 @@
 use chrono::Utc;
 use clap::{Args, Parser, Subcommand};
 use dotenvy::dotenv;
-use sea_orm::{ConnectOptions, Database, DbBackend, InterpretConfig, Schema, interpret_changes};
+use sea_orm::{
+    ConnectOptions, Database, DbBackend, InterpretResult, Resolution, Schema, Unresolved,
+    interpret_changes,
+};
+use std::collections::{HashMap, HashSet};
 
 use crate::{
     EntitySet, MigratorTraitSelf,
     codegen::MigrationMetadata,
     fs::write_migration,
     response::{
-        ApiMeta, ApiResponse, AssumedRenameJson, AssumedTableMoveJson, DiffData, GenerateData,
-        SchemaData, SuggestionJson, UnresolvedRenameJson, WarningJson, fnv64_hex,
+        ApiMeta, ApiResponse, DiffData, GenerateData, SchemaData, UnresolvedJson, WarningJson,
+        fnv64_hex,
     },
     summary::summarize,
 };
@@ -51,8 +55,8 @@ struct Cli {
 enum Commands {
     /// Discover schema changes between entity definitions and the live database.
     ///
-    /// Returns JSON with discovered SQL statements, warnings, suggestions, and
-    /// any ambiguous renames that must be resolved before calling `generate`.
+    /// Returns JSON with discovered SQL statements, warnings, and possible
+    /// renames (`unresolved`) that must be resolved before calling `generate`.
     /// Never writes any files. Always includes dangerous operations (dropped
     /// tables/columns, etc.) — review the output before generating.
     Diff,
@@ -60,8 +64,8 @@ enum Commands {
     /// Generate a migration file from entity definitions.
     ///
     /// Requires that `diff` was run first. Pass the `schema_hash` from the diff
-    /// output via `--schema-hash` so stale calls are rejected. All ambiguous
-    /// renames reported by `diff` must be resolved via `--rename` flags.
+    /// output via `--schema-hash` so stale calls are rejected. Every unresolved
+    /// change reported by `diff` must be resolved via `--resolve`.
     Generate(GenerateArgs),
 
     /// Preview the schema as defined by the registered entities, as SQL DDL statements.
@@ -140,80 +144,27 @@ struct GenerateArgs {
     )]
     local_time: bool,
 
-    /// Resolve an ambiguous rename in the format TABLE.OLD_COL:NEW_COL
-    #[arg(long = "rename", value_name = "TABLE.OLD:NEW")]
-    renames: Vec<String>,
-
-    /// Reject an auto-applied rename reported by `diff` — replace it with a
-    /// separate DROP COLUMN + ADD COLUMN, in the format TABLE.OLD_COL
-    #[arg(long = "reject", value_name = "TABLE.OLD")]
-    rejects: Vec<String>,
+    /// Resolve `diff` `unresolved[N]`: rename to `candidates[K]`, or `drop`
+    /// for unrelated drop + create
+    #[arg(long = "resolve", value_name = "N:K|N:drop")]
+    resolves: Vec<String>,
 
     /// Exclude a statement reported by `diff` from the generated migration,
     /// identified by its position in the `diff` `statements`/`changes` array
     #[arg(long = "exclude", value_name = "INDEX")]
     excludes: Vec<usize>,
-
-    /// Reject an auto-applied table rename/schema-move reported by `diff`
-    /// — replace it with a separate CREATE TABLE + DROP TABLE, identified
-    /// by the table's old (schema-qualified) name
-    #[arg(long = "reject-table", value_name = "TABLE")]
-    reject_tables: Vec<String>,
 }
 
-/// A parsed `--rename TABLE.OLD:NEW` override.
-struct RenameArg {
-    /// The table the rename happens in, schema-qualified when the table is.
-    table: String,
-    /// The old (removed) column name.
-    old: String,
-    /// The new (added) column name.
-    new: String,
-}
-
-impl std::str::FromStr for RenameArg {
-    type Err = String;
-
-    /// `TABLE` may itself be schema-qualified (`schema.table`), so the old
-    /// column name is split off the *last* dot rather than the first.
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let invalid = || format!("invalid --rename value '{s}': expected TABLE.OLD:NEW");
-        let (table_old, new) = s.split_once(':').ok_or_else(invalid)?;
-        let (table, old) = table_old.rsplit_once('.').ok_or_else(invalid)?;
-        if table.is_empty() || old.is_empty() || new.is_empty() {
-            return Err(invalid());
-        }
-        Ok(Self {
-            table: table.to_owned(),
-            old: old.to_owned(),
-            new: new.to_owned(),
-        })
-    }
-}
-
-/// A parsed `--reject TABLE.COLUMN` override.
-struct RejectArg {
-    /// The table the rejected rename happens in, schema-qualified when the
-    /// table is.
-    table: String,
-    /// The old (removed) column name.
-    column: String,
-}
-
-impl std::str::FromStr for RejectArg {
-    type Err = String;
-
-    /// `rsplit` so a schema-qualified table (`schema.table.column`) still
-    /// isolates the column as the last segment.
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (table, column) = s
-            .rsplit_once('.')
-            .ok_or_else(|| format!("invalid --reject value '{s}': expected TABLE.COLUMN"))?;
-        Ok(Self {
-            table: table.to_owned(),
-            column: column.to_owned(),
-        })
-    }
+/// Parse `--resolve N:K|N:drop`.
+fn parse_resolve(s: &str) -> Result<(usize, Resolution), String> {
+    let invalid = || format!("invalid --resolve value '{s}': expected N:K or N:drop");
+    let (index, choice) = s.split_once(':').ok_or_else(invalid)?;
+    let index = index.parse().map_err(|_| invalid())?;
+    let resolution = match choice {
+        "drop" => Resolution::Unrelated,
+        k => Resolution::Rename(k.parse().map_err(|_| invalid())?),
+    };
+    Ok((index, resolution))
 }
 
 /// Run the entity-first CLI with the given entity set and migrator.
@@ -409,26 +360,24 @@ async fn run_diff<E: EntitySet>(
     protected_table: &str,
 ) -> Result<DiffData, Box<dyn std::error::Error>> {
     let backend = db.get_database_backend();
-    let schema = Schema::new(backend);
+
+    //TODO: in discover backend is only need for its type, which is a waste
+
+    // Get written schema
+    let schema = Schema::new(backend); // Doesn't need a connection
     let builder = entity_set
         .register(schema.builder())
         .exclude(protected_table);
 
+    // Discover changes from existing database
     let change_set = builder.discover(db).await?;
-    let result = interpret_changes(
-        change_set,
-        &InterpretConfig {
-            db_backend: backend,
-            assumptions: true,
-        },
-    );
+    let result = interpret_changes(&change_set, backend, &HashMap::new())?;
 
     let statements: Vec<String> = result
         .statements
         .iter()
         .map(|planned| planned.stmt.sql.clone())
         .collect();
-    let schema_hash = fnv64_hex(statements.iter().map(String::as_str));
     let changes = summarize(
         &result
             .statements
@@ -446,73 +395,46 @@ async fn run_diff<E: EntitySet>(
         })
         .collect();
 
-    let suggestions = result
-        .suggestions
-        .iter()
-        .map(|s| SuggestionJson {
-            kind: format!("{:?}", s.kind),
-            message: s.message.clone(),
-        })
-        .collect();
-
-    let unresolved = result
-        .unresolved
-        .iter()
-        .map(|u| UnresolvedRenameJson {
-            table: u.table_name(),
-            removed: u.removed.clone(),
-            candidates: u.candidates.iter().map(|c| c.added.clone()).collect(),
-        })
-        .collect();
-
-    let assumed = result
-        .assumed
-        .iter()
-        .map(|a| AssumedRenameJson {
-            table: a.table_name(),
-            from: a.from.clone(),
-            to: a.to.clone(),
-            statement_index: result
-                .statements
-                .iter()
-                .position(|planned| planned.id == a.id)
-                .expect("assumed rename must have a matching statement"),
-        })
-        .collect();
-
-    let table_moves = result
-        .table_moves
-        .iter()
-        .map(|m| {
-            let statement_indices = result
-                .statements
-                .iter()
-                .enumerate()
-                .filter(|(_, planned)| planned.id == m.id || planned.id == m.drop_id)
-                .map(|(idx, _)| idx)
-                .collect::<Vec<_>>();
-            assert!(
-                !statement_indices.is_empty(),
-                "assumed table move must have at least one matching statement"
-            );
-            AssumedTableMoveJson {
-                from: m.from_name(),
-                to: m.to_name(),
-                statement_indices,
-            }
-        })
-        .collect();
-
     Ok(DiffData {
         changes,
         statements,
         warnings,
-        suggestions,
-        unresolved,
-        assumed,
-        table_moves,
-        schema_hash,
+        unresolved: result.unresolved.iter().map(unresolved_json).collect(),
+        schema_hash: diff_hash(&result),
     })
+}
+
+/// Hash of everything `generate` relies on matching `diff`.
+fn diff_hash(result: &InterpretResult) -> String {
+    let unresolved: Vec<String> = result.unresolved.iter().map(|u| format!("{u:?}")).collect();
+    fnv64_hex(
+        result
+            .statements
+            .iter()
+            .map(|planned| planned.stmt.sql.as_str())
+            .chain(unresolved.iter().map(String::as_str)),
+    )
+}
+
+fn unresolved_json(unresolved: &Unresolved) -> UnresolvedJson {
+    let (kind, from, candidates) = match unresolved {
+        Unresolved::Column {
+            table,
+            from,
+            candidates,
+        } => ("column", format!("{table}.{from}"), candidates.clone()),
+        Unresolved::Table { from, candidates } => (
+            "table",
+            from.to_string(),
+            candidates.iter().map(ToString::to_string).collect(),
+        ),
+        Unresolved::Enum { from, candidates } => ("enum", from.clone(), candidates.clone()),
+    };
+    UnresolvedJson {
+        kind: kind.to_owned(),
+        from,
+        candidates,
+    }
 }
 
 /// Build the entity-defined schema as SQL DDL without connecting to a database.
@@ -554,10 +476,8 @@ async fn run_generate<E: EntitySet>(
         schema_hash: expected_schema_hash,
         local_time,
         universal_time: _,
-        renames,
-        rejects,
+        resolves,
         excludes,
-        reject_tables,
     } = args;
 
     if name.contains('-') {
@@ -571,21 +491,9 @@ async fn run_generate<E: EntitySet>(
         .exclude(protected_table);
 
     let change_set = builder.discover(db).await?;
-    let mut result = interpret_changes(
-        change_set,
-        &InterpretConfig {
-            db_backend: backend,
-            assumptions: true,
-        },
-    );
+    let diff = interpret_changes(&change_set, backend, &HashMap::new())?;
 
-    // Validate schema hash before proceeding
-    let current_stmts: Vec<String> = result
-        .statements
-        .iter()
-        .map(|planned| planned.stmt.sql.clone())
-        .collect();
-    let current_hash = fnv64_hex(current_stmts.iter().map(String::as_str));
+    let current_hash = diff_hash(&diff);
     if &current_hash != expected_schema_hash {
         return Err(format!(
             "Schema hash mismatch: expected {expected_schema_hash}, got {current_hash}. \
@@ -594,90 +502,51 @@ async fn run_generate<E: EntitySet>(
         .into());
     }
 
-    // --exclude indices refer to positions in the `diff`-reported statement list,
-    // before any --reject/--exclude modifications shift the vec around.
-    let original_ids: Vec<sea_orm::SchemaChangeId> =
-        result.statements.iter().map(|planned| planned.id).collect();
-
-    // Reject auto-applied renames — replace each with a separate DROP + ADD.
-    for reject in rejects {
-        let reject: RejectArg = reject.parse()?;
-        let assumed = result
-            .assumed
-            .iter()
-            .find(|a| a.table_name() == reject.table && a.from == reject.column)
-            .ok_or_else(|| {
-                format!(
-                    "--reject {}.{} does not match any auto-applied rename",
-                    reject.table, reject.column
-                )
-            })?;
-        result.reject_assumed(assumed.id);
-    }
-
-    // Reject auto-applied table renames/schema-moves — replace each with a
-    // separate CREATE TABLE + DROP TABLE.
-    for reject in reject_tables {
-        let table_move = result
-            .table_moves
-            .iter()
-            .find(|m| m.from_name() == *reject)
-            .ok_or_else(|| {
-                format!("--reject-table {reject} does not match any auto-applied table move")
-            })?;
-        result.reject_table_move(table_move.id);
-    }
-
-    // Exclude statements by the index `diff` reported them at.
-    if !excludes.is_empty() {
-        let mut exclude_ids = std::collections::HashSet::new();
-        for &idx in excludes {
-            let id = original_ids.get(idx).ok_or_else(|| {
-                format!(
-                    "--exclude {idx} is out of range (diff reported {} statements)",
-                    original_ids.len()
-                )
-            })?;
-            exclude_ids.insert(*id);
+    let mut resolutions = HashMap::new();
+    for resolve in resolves {
+        let (index, resolution) = parse_resolve(resolve)?;
+        if resolutions.insert(index, resolution).is_some() {
+            return Err(format!("--resolve given twice for unresolved change {index}").into());
         }
-        result.exclude(&exclude_ids);
     }
 
-    // A malformed --rename is an error in its own right: swallowing it here
-    // would surface later as a misleading "ambiguous renames need --rename".
-    let cli_renames: Vec<RenameArg> = renames
+    let missing: Vec<String> = diff
+        .unresolved
         .iter()
-        .map(|s| s.parse())
-        .collect::<Result<_, _>>()?;
-
-    // Error if there are still unresolved renames
-    if !result.unresolved.is_empty() {
-        let decisions = resolve_renames(&result.unresolved, &cli_renames)?;
-        result.apply_rename_decisions(&decisions, backend);
-    }
-    // --rename flags with nothing to resolve are harmless, ignore them.
-
-    // After applying decisions, check if any unresolved remain
-    if !result.unresolved.is_empty() {
-        let remaining: Vec<String> = result
-            .unresolved
-            .iter()
-            .map(|u| {
-                let candidates = u
-                    .candidates
-                    .iter()
-                    .map(|c| c.added.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("{}.{} -> [{}]", u.table_name(), u.removed, candidates)
-            })
-            .collect();
+        .enumerate()
+        .filter(|(i, _)| !resolutions.contains_key(i))
+        .map(|(i, u)| {
+            let u = unresolved_json(u);
+            format!(
+                "[{i}] {} {} -> [{}]",
+                u.kind,
+                u.from,
+                u.candidates.join(", ")
+            )
+        })
+        .collect();
+    if !missing.is_empty() {
         return Err(format!(
-            "Unresolved ambiguous renames remain. Provide --rename for each:\n  {}",
-            remaining.join("\n  ")
+            "Unresolved changes remain. Provide --resolve for each:\n  {}",
+            missing.join("\n  ")
         )
         .into());
     }
+
+    let mut result = interpret_changes(&change_set, backend, &resolutions)?;
+
+    // --exclude indices are positions in the `diff`-reported statement list
+    let mut exclude_ids = HashSet::new();
+    for &idx in excludes {
+        let planned = diff.statements.get(idx).ok_or_else(|| {
+            format!(
+                "--exclude {idx} is out of range (diff reported {} statements)",
+                diff.statements.len()
+            )
+        })?;
+        exclude_ids.insert(planned.id);
+    }
+    result.exclude(&exclude_ids);
 
     let stmts: Vec<_> = result
         .statements
@@ -727,65 +596,6 @@ async fn run_generate<E: EntitySet>(
         filepath: filepath.display().to_string(),
         changes,
     })
-}
-
-/// Apply `--rename` CLI overrides to the unresolved list, returning decisions.
-/// Errors if any ambiguity is left unresolved.
-fn resolve_renames(
-    unresolved: &[sea_orm::schema::resolver::AmbiguousRename],
-    cli_renames: &[RenameArg],
-) -> Result<Vec<sea_orm::schema::RenameDecision>, Box<dyn std::error::Error>> {
-    use sea_orm::schema::RenameDecision;
-
-    let mut decisions = Vec::new();
-    let mut missing = Vec::new();
-
-    for ambiguous in unresolved {
-        let table_name = ambiguous.table_name();
-        let candidates = candidate_names(ambiguous);
-        let Some(rename) = cli_renames
-            .iter()
-            .find(|r| r.table == table_name && r.old == ambiguous.removed)
-        else {
-            missing.push(format!(
-                "{table_name}.{} (candidates: {candidates})",
-                ambiguous.removed,
-            ));
-            continue;
-        };
-
-        if !ambiguous.candidates.iter().any(|c| c.added == rename.new) {
-            return Err(format!(
-                "--rename {table_name}.{}:{} is invalid: '{}' is not among candidates [{candidates}]",
-                ambiguous.removed, rename.new, rename.new,
-            )
-            .into());
-        }
-        decisions.push(RenameDecision::Rename {
-            from: ambiguous.removed.clone(),
-            to: rename.new.clone(),
-        });
-    }
-
-    if !missing.is_empty() {
-        return Err(format!(
-            "Ambiguous renames require --rename flags:\n  {}",
-            missing.join("\n  ")
-        )
-        .into());
-    }
-
-    Ok(decisions)
-}
-
-/// The added column names an ambiguous rename could resolve to, comma-separated.
-fn candidate_names(ambiguous: &sea_orm::schema::resolver::AmbiguousRename) -> String {
-    ambiguous
-        .candidates
-        .iter()
-        .map(|c| c.added.as_str())
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 fn build_meta<M: MigratorTraitSelf>(migrator: &M, schema_hash: Option<String>) -> ApiMeta {

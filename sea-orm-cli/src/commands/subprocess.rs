@@ -37,10 +37,7 @@ pub struct DiffData {
     pub changes: Vec<String>,
     pub statements: Vec<String>,
     pub warnings: Vec<WarningJson>,
-    pub suggestions: Vec<SuggestionJson>,
-    pub unresolved: Vec<UnresolvedRenameJson>,
-    pub assumed: Vec<AssumedRenameJson>,
-    pub table_moves: Vec<AssumedTableMoveJson>,
+    pub unresolved: Vec<UnresolvedJson>,
     pub schema_hash: String,
 }
 
@@ -58,31 +55,10 @@ pub struct WarningJson {
 }
 
 #[derive(Debug, Deserialize, Clone)]
-pub struct SuggestionJson {
+pub struct UnresolvedJson {
     pub kind: String,
-    pub message: String,
-}
-
-#[derive(Debug, Deserialize, Clone)]
-pub struct UnresolvedRenameJson {
-    pub table: String,
-    pub removed: String,
+    pub from: String,
     pub candidates: Vec<String>,
-}
-
-#[derive(Debug, Deserialize, Clone)]
-pub struct AssumedRenameJson {
-    pub table: String,
-    pub from: String,
-    pub to: String,
-    pub statement_index: usize,
-}
-
-#[derive(Debug, Deserialize, Clone)]
-pub struct AssumedTableMoveJson {
-    pub from: String,
-    pub to: String,
-    pub statement_indices: Vec<usize>,
 }
 
 /// Output of `schema` — entity-defined schema as SQL DDL, no DB connection needed.

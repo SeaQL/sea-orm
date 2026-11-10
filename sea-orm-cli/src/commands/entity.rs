@@ -7,8 +7,7 @@ use colored::Colorize;
 
 use crate::cli::EntitySyncArgs;
 use crate::commands::subprocess::{
-    AssumedRenameJson, AssumedTableMoveJson, DiffData, GenerateData, SchemaData, manifest_path,
-    run_subprocess_json,
+    DiffData, GenerateData, SchemaData, manifest_path, run_subprocess_json,
 };
 
 pub fn run_entity_sync(args: &EntitySyncArgs) -> Result<(), Box<dyn Error>> {
@@ -37,17 +36,12 @@ pub fn run_entity_sync(args: &EntitySyncArgs) -> Result<(), Box<dyn Error>> {
         format!("--migration-dir={migration_dir}"),
         format!("--schema-hash={}", plan.schema_hash),
     ];
-    for rename in &plan.renames {
-        gen_args.push(format!("--rename={}:{}", rename.column, rename.new_name));
-    }
-    for column in &plan.rejected_renames {
-        gen_args.push(format!("--reject={column}"));
+    for (idx, choice) in &plan.resolutions {
+        let choice = choice.map_or("drop".to_owned(), |k| k.to_string());
+        gen_args.push(format!("--resolve={idx}:{choice}"));
     }
     for idx in &plan.excluded_statements {
         gen_args.push(format!("--exclude={idx}"));
-    }
-    for table in &plan.rejected_table_moves {
-        gen_args.push(format!("--reject-table={table}"));
     }
 
     let gen_args_ref: Vec<&str> = gen_args.iter().map(String::as_str).collect();
@@ -82,75 +76,14 @@ pub fn run_entity_init(_dir: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// A column, addressed as `table.column`. The table is schema-qualified
-/// (`schema.table.column`) whenever the entity carries a `schema_name`, which
-/// is why every parse of this form splits on the *last* dot.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ColumnRef {
-    table: String,
-    column: String,
-}
-
-impl std::fmt::Display for ColumnRef {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}.{}", self.table, self.column)
-    }
-}
-
-/// A rename settled during sync — either from a `--rename` flag or answered
-/// at the prompt.
-#[derive(Debug, Clone)]
-struct ResolvedRename {
-    /// The removed column.
-    column: ColumnRef,
-    /// The added column it was renamed to.
-    new_name: String,
-}
-
-impl std::str::FromStr for ResolvedRename {
-    type Err = String;
-
-    /// Parses the `--rename TABLE.OLD:NEW` flag format.
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let invalid = || format!("invalid --rename value '{s}': expected table.old:new");
-        let (table_old, new_name) = s.split_once(':').ok_or_else(invalid)?;
-        let (table, column) = table_old.rsplit_once('.').ok_or_else(invalid)?;
-        if table.is_empty() || column.is_empty() || new_name.is_empty() {
-            return Err(invalid());
-        }
-        Ok(Self {
-            column: ColumnRef {
-                table: table.to_owned(),
-                column: column.to_owned(),
-            },
-            new_name: new_name.to_owned(),
-        })
-    }
-}
-
-/// What the interactive review decided to reject, addressed the way the
-/// `generate` subcommand expects it back.
-#[derive(Debug, Default)]
-struct ReviewOutcome {
-    /// Assumed column renames the user rejected — each becomes a plain
-    /// DROP + ADD instead.
-    rejected_renames: Vec<ColumnRef>,
-    /// Positions in the diff's statement list to leave out entirely.
-    excluded_statements: Vec<usize>,
-    /// Old (schema-qualified) names of table moves the user rejected — each
-    /// becomes a plain CREATE + DROP instead.
-    rejected_table_moves: Vec<String>,
-}
-
 /// Everything `generate` needs once the user has settled every open question.
 #[derive(Debug)]
 struct GeneratePlan {
     schema_hash: String,
     migration_name: String,
-    renames: Vec<ResolvedRename>,
-    rejected_renames: Vec<ColumnRef>,
+    /// Per `diff.unresolved` index: chosen candidate, `None` for drop.
+    resolutions: Vec<(usize, Option<usize>)>,
     excluded_statements: Vec<usize>,
-    rejected_table_moves: Vec<String>,
 }
 
 enum SyncDecision {
@@ -159,7 +92,7 @@ enum SyncDecision {
 }
 
 fn run_sync(diff: DiffData, args: &EntitySyncArgs) -> Result<SyncDecision, Box<dyn Error>> {
-    if diff.statements.is_empty() {
+    if diff.statements.is_empty() && diff.unresolved.is_empty() {
         println!(
             "{}",
             "No schema changes detected. Nothing to migrate.".green()
@@ -194,92 +127,76 @@ fn run_sync(diff: DiffData, args: &EntitySyncArgs) -> Result<SyncDecision, Box<d
         }
     }
 
-    if !diff.suggestions.is_empty() {
-        println!();
-        println!(
-            "{}",
-            format!("Suggestions ({}):", diff.suggestions.len())
-                .blue()
-                .bold()
-        );
-        for s in &diff.suggestions {
-            println!("  {} {}", format!("[{}]", s.kind).blue(), s.message);
-        }
-    }
-
-    let mut rename_map: std::collections::HashMap<ColumnRef, String> =
-        std::collections::HashMap::new();
+    let mut rename_map = std::collections::HashMap::new();
     for flag in &args.renames {
-        let rename: ResolvedRename = flag.parse()?;
-        rename_map.insert(rename.column, rename.new_name);
+        let (from, to) = flag
+            .split_once(':')
+            .filter(|(from, to)| !from.is_empty() && !to.is_empty())
+            .ok_or_else(|| format!("invalid --rename value '{flag}': expected from:to"))?;
+        rename_map.insert(from, to);
     }
-
-    let has_rename_flags = !args.renames.is_empty();
-    let schema_hash = diff.schema_hash.clone();
-    let mut resolved_renames: Vec<ResolvedRename> = Vec::new();
 
     if !diff.unresolved.is_empty() {
         println!();
         println!(
             "{}",
-            format!("Unresolved renames ({}):", diff.unresolved.len())
+            format!("Possible renames ({}):", diff.unresolved.len())
                 .yellow()
                 .bold()
         );
     }
 
-    for unresolved in &diff.unresolved {
-        let column = ColumnRef {
-            table: unresolved.table.clone(),
-            column: unresolved.removed.clone(),
-        };
-
-        if let Some(new_name) = rename_map.get(&column) {
-            if !unresolved.candidates.contains(new_name) {
-                return Err(format!(
-                    "--rename {column}:{new_name} is invalid: '{new_name}' is not among the candidates: {}",
-                    unresolved.candidates.join(", ")
-                )
-                .into());
-            }
-            resolved_renames.push(ResolvedRename {
-                column: column.clone(),
-                new_name: new_name.clone(),
-            });
-        } else if has_rename_flags {
+    let mut resolutions = Vec::new();
+    for (idx, unresolved) in diff.unresolved.iter().enumerate() {
+        let choice = if let Some(&to) = rename_map.get(unresolved.from.as_str()) {
+            let k = unresolved
+                .candidates
+                .iter()
+                .position(|c| c == to)
+                .ok_or_else(|| {
+                    format!(
+                        "--rename {}:{to} is invalid: '{to}' is not among the candidates: {}",
+                        unresolved.from,
+                        unresolved.candidates.join(", ")
+                    )
+                })?;
+            Some(k)
+        } else if !args.renames.is_empty() {
             return Err(format!(
-                "unresolved rename for {column} (candidates: {}): provide --rename={column}:<new_col>",
+                "unresolved {} {} (candidates: {}): provide --rename={}:<new>",
+                unresolved.kind,
+                unresolved.from,
                 unresolved.candidates.join(", "),
+                unresolved.from,
             )
             .into());
         } else {
             println!(
-                "  Table {}: column {} was removed.",
-                format!("'{}'", unresolved.table).bold(),
-                format!("'{}'", unresolved.removed).yellow()
+                "  {} {} was removed.",
+                unresolved.kind,
+                format!("'{}'", unresolved.from).yellow()
             );
-            println!("  {}", "Candidates for rename:".bold());
+            println!("  {}", "Renamed to:".bold());
             for (i, c) in unresolved.candidates.iter().enumerate() {
                 println!("    {}) {}", i + 1, c.cyan());
             }
             println!(
                 "    {}) {}",
                 (unresolved.candidates.len() + 1).to_string().red(),
-                "drop (treat as a plain column drop)".red()
+                "none (drop it, create candidates)".red()
             );
-
-            let choice = prompt_rename_choice(&unresolved.candidates)?;
-            if let Some(new_name) = choice {
-                resolved_renames.push(ResolvedRename {
-                    column: column.clone(),
-                    new_name,
-                });
-            }
-        }
+            prompt_rename_choice(unresolved.candidates.len())?
+        };
+        resolutions.push((idx, choice));
     }
 
-    let Some(review) = run_change_review(&diff, args.review_all)? else {
-        return Ok(SyncDecision::Quit);
+    let excluded_statements = if args.review_all {
+        let Some(excluded) = run_change_review(&diff)? else {
+            return Ok(SyncDecision::Quit);
+        };
+        excluded
+    } else {
+        Vec::new()
     };
 
     let migration_name = match args.name.as_deref() {
@@ -312,122 +229,41 @@ fn run_sync(diff: DiffData, args: &EntitySyncArgs) -> Result<SyncDecision, Box<d
     }
 
     Ok(SyncDecision::Generate(GeneratePlan {
-        schema_hash,
+        schema_hash: diff.schema_hash,
         migration_name,
-        renames: resolved_renames,
-        rejected_renames: review.rejected_renames,
-        excluded_statements: review.excluded_statements,
-        rejected_table_moves: review.rejected_table_moves,
+        resolutions,
+        excluded_statements,
     }))
 }
 
-/// Walk the reviewable changes one at a time, prompting `[y/n/b/q]` for each.
-/// By default only assumed (auto-applied) changes — column renames and table
-/// renames/schema-moves — are reviewed; with `review_all`, every change in
-/// `diff.changes` is. A table move may span two statements (rename + schema
-/// move); both are reviewed together as one item, keyed by the first index.
-/// Returns `None` when the user quits.
-fn run_change_review(
-    diff: &DiffData,
-    review_all: bool,
-) -> Result<Option<ReviewOutcome>, Box<dyn Error>> {
-    let assumed_by_index: std::collections::HashMap<usize, &AssumedRenameJson> = diff
-        .assumed
-        .iter()
-        .map(|a| (a.statement_index, a))
-        .collect();
-
-    // Table moves may produce a second statement (rename + schema move).
-    // That second index is never independently reviewable — it's folded
-    // into the decision made at the move's first (primary) index.
-    let table_move_by_primary_index: std::collections::HashMap<usize, &AssumedTableMoveJson> = diff
-        .table_moves
-        .iter()
-        .filter_map(|m| m.statement_indices.first().map(|&idx| (idx, m)))
-        .collect();
-    let secondary_table_move_indices: std::collections::HashSet<usize> = diff
-        .table_moves
-        .iter()
-        .flat_map(|m| m.statement_indices.iter().skip(1).copied())
-        .collect();
-
-    let queue: Vec<usize> = if review_all {
-        (0..diff.changes.len())
-            .filter(|idx| !secondary_table_move_indices.contains(idx))
-            .collect()
-    } else {
-        let mut idxs: Vec<usize> = assumed_by_index
-            .keys()
-            .chain(table_move_by_primary_index.keys())
-            .copied()
-            .collect();
-        idxs.sort_unstable();
-        idxs
-    };
-
-    if queue.is_empty() {
-        return Ok(Some(ReviewOutcome::default()));
+/// Walk every change, prompting `[y/n/b/q]` for each.
+/// Returns indices of rejected changes, `None` when the user quits.
+fn run_change_review(diff: &DiffData) -> Result<Option<Vec<usize>>, Box<dyn Error>> {
+    if diff.changes.is_empty() {
+        return Ok(Some(Vec::new()));
     }
 
     println!();
     println!("{}", "Review changes:".bold());
 
-    let mut decisions: Vec<(usize, bool)> = Vec::new();
-    let mut pos = 0;
-    while pos < queue.len() {
-        let idx = queue[pos];
-        let assumed = assumed_by_index.get(&idx);
-        let table_move = table_move_by_primary_index.get(&idx);
-
+    let mut decisions: Vec<bool> = Vec::new();
+    while decisions.len() < diff.changes.len() {
+        let idx = decisions.len();
         println!();
-        if let Some(a) = assumed {
-            println!(
-                "  {} rename {}.{} {} {}",
-                "[assumed]".yellow(),
-                a.table,
-                a.from,
-                "->".dimmed(),
-                a.to
-            );
-        }
-        if let Some(m) = table_move {
-            println!(
-                "  {} table move {} {} {}",
-                "[assumed]".yellow(),
-                m.from,
-                "->".dimmed(),
-                m.to
-            );
-        }
         println!("  {}", diff.changes[idx]);
         println!("    {}", diff.statements[idx].dimmed());
-        if let Some(m) = table_move {
-            for &extra_idx in m.statement_indices.iter().skip(1) {
-                println!("    {}", diff.statements[extra_idx].dimmed());
-            }
-        }
 
         print!("{}", "  [y]es/[n]o/[b]ack/[q]uit: ".bold());
         io::Write::flush(&mut io::stdout())?;
         let mut input = String::new();
         io::BufRead::read_line(&mut io::stdin().lock(), &mut input)?;
-        let input = input.trim().to_lowercase();
 
-        match input.as_str() {
-            "y" | "yes" => {
-                decisions.push((idx, true));
-                pos += 1;
-            }
-            "n" | "no" => {
-                decisions.push((idx, false));
-                pos += 1;
-            }
+        match input.trim().to_lowercase().as_str() {
+            "y" | "yes" => decisions.push(true),
+            "n" | "no" => decisions.push(false),
             "b" | "back" => {
-                if decisions.is_empty() {
+                if decisions.pop().is_none() {
                     println!("  {}", "Nothing to go back to.".yellow());
-                } else {
-                    decisions.pop();
-                    pos -= 1;
                 }
             }
             "q" | "quit" => return Ok(None),
@@ -435,41 +271,27 @@ fn run_change_review(
         }
     }
 
-    let mut outcome = ReviewOutcome::default();
-    for (idx, accepted) in decisions {
-        if accepted {
-            continue;
-        }
-        if let Some(a) = assumed_by_index.get(&idx) {
-            outcome.rejected_renames.push(ColumnRef {
-                table: a.table.clone(),
-                column: a.from.clone(),
-            });
-        } else if let Some(m) = table_move_by_primary_index.get(&idx) {
-            outcome.rejected_table_moves.push(m.from.clone());
-        } else {
-            outcome.excluded_statements.push(idx);
-        }
-    }
-
-    Ok(Some(outcome))
+    Ok(Some(
+        decisions
+            .iter()
+            .enumerate()
+            .filter(|(_, accepted)| !**accepted)
+            .map(|(idx, _)| idx)
+            .collect(),
+    ))
 }
 
-fn prompt_rename_choice(candidates: &[String]) -> Result<Option<String>, Box<dyn Error>> {
-    let drop_option = candidates.len() + 1;
+/// Candidate index, or `None` for drop
+fn prompt_rename_choice(candidates: usize) -> Result<Option<usize>, Box<dyn Error>> {
+    let drop_option = candidates + 1;
     loop {
         print!("{}", format!("  Choice [1-{drop_option}]: ").bold());
         io::Write::flush(&mut io::stdout())?;
         let mut input = String::new();
         io::BufRead::read_line(&mut io::stdin().lock(), &mut input)?;
-        let input = input.trim();
-        match input.parse::<usize>() {
-            Ok(n) if n >= 1 && n <= candidates.len() => {
-                return Ok(Some(candidates[n - 1].clone()));
-            }
-            Ok(n) if n == drop_option => {
-                return Ok(None);
-            }
+        match input.trim().parse::<usize>() {
+            Ok(n) if n >= 1 && n <= candidates => return Ok(Some(n - 1)),
+            Ok(n) if n == drop_option => return Ok(None),
             _ => {
                 println!(
                     "  {}",

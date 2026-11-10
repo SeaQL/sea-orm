@@ -460,13 +460,7 @@ async fn test_discover_dangerous_drops_orphaned_tables_but_not_tracker() -> Resu
 
     let builder = CakeV1Only.register(Schema::new(db.get_database_backend()).builder());
     let change_set = builder.discover(&db).await?;
-    let result = sea_orm::interpret_changes(
-        change_set,
-        &sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: false,
-        },
-    );
+    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
     let stmts: Vec<_> = result
         .statements
         .iter()
@@ -625,76 +619,58 @@ async fn test_generate_pipeline_for_full_schema() -> Result<(), DbErr> {
 // Safety & correctness tests
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn test_discover_warns_on_possible_column_rename() -> Result<(), DbErr> {
-    use sea_orm::schema::SuggestionKind;
-    let db = connect().await?;
+fn sql_upper(result: &sea_orm::InterpretResult) -> String {
+    result
+        .statements
+        .iter()
+        .map(|planned| planned.stmt.sql.to_uppercase())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
-    sea_orm::Schema::new(db.get_database_backend())
+/// Obvious column rename is reported, never applied, until resolved.
+#[tokio::test]
+async fn test_discover_reports_possible_column_rename() -> Result<(), DbErr> {
+    use sea_orm::{Resolution, Unresolved};
+    let db = connect().await?;
+    let backend = db.get_database_backend();
+
+    sea_orm::Schema::new(backend)
         .builder()
         .register(common::entity_common::cake_v1::Entity)
         .sync(&db)
         .await?;
 
-    let builder = CakeRenamedOnly.register(Schema::new(db.get_database_backend()).builder());
+    let builder = CakeRenamedOnly.register(Schema::new(backend).builder());
     let change_set = builder.discover(&db).await?;
-    let result = sea_orm::interpret_changes(
-        change_set,
-        &sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: true,
-        },
-    );
+    let result = sea_orm::interpret_changes(&change_set, backend, &Default::default())?;
 
     assert!(
-        result
-            .suggestions
-            .iter()
-            .any(|s| s.kind == SuggestionKind::PossibleRename),
-        "should emit PossibleRename suggestion, got suggestions: {:?}",
-        result.suggestions
+        matches!(&result.unresolved[..], [Unresolved::Column { from, candidates, .. }]
+            if from == "name" && candidates == &["title"]),
+        "expected unresolved name -> title, got: {:?}",
+        result.unresolved
+    );
+    let sql_all = sql_upper(&result);
+    assert!(
+        !sql_all.contains("RENAME") && !sql_all.contains("DROP COLUMN") && !sql_all.contains("ADD COLUMN"),
+        "unresolved rename must withhold its statements; got: {sql_all}"
     );
 
-    let rename_suggestion = result
-        .suggestions
-        .iter()
-        .find(|s| s.kind == SuggestionKind::PossibleRename)
-        .unwrap();
+    let resolved =
+        sea_orm::interpret_changes(&change_set, backend, &[(0, Resolution::Rename(0))].into())?;
+    let sql_all = sql_upper(&resolved);
+    assert!(sql_all.contains("RENAME COLUMN"), "got: {sql_all}");
     assert!(
-        rename_suggestion.message.contains("name") && rename_suggestion.message.contains("title"),
-        "suggestion should mention old and new column names, got: {}",
-        rename_suggestion.message
-    );
-
-    let sql_all: String = result
-        .statements
-        .iter()
-        .map(|planned| planned.stmt.sql.to_uppercase())
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(
-        sql_all.contains("RENAME COLUMN"),
-        "should produce RENAME COLUMN for auto-assumed rename; got: {sql_all}"
-    );
-
-    let has_drop_name = sql_all.contains("DROP COLUMN");
-    let has_add_title = sql_all.contains("ADD COLUMN");
-    assert!(
-        !has_drop_name && !has_add_title,
-        "should not produce DROP or ADD when rename is auto-assumed; got: {sql_all}"
-    );
-
-    assert!(
-        result.unresolved.is_empty(),
-        "single obvious rename should not be ambiguous"
+        !sql_all.contains("DROP COLUMN") && !sql_all.contains("ADD COLUMN"),
+        "got: {sql_all}"
     );
 
     Ok(())
 }
 
 #[tokio::test]
-async fn test_discover_no_rename_warning_when_types_differ() -> Result<(), DbErr> {
-    use sea_orm::schema::SuggestionKind;
+async fn test_discover_no_rename_candidate_when_types_differ() -> Result<(), DbErr> {
     let db = connect().await?;
 
     sea_orm::Schema::new(db.get_database_backend())
@@ -705,21 +681,12 @@ async fn test_discover_no_rename_warning_when_types_differ() -> Result<(), DbErr
 
     let builder = CakeTypeChangeOnly.register(Schema::new(db.get_database_backend()).builder());
     let change_set = builder.discover(&db).await?;
-    let result = sea_orm::interpret_changes(
-        change_set,
-        &sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: true,
-        },
-    );
+    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
 
     assert!(
-        !result
-            .suggestions
-            .iter()
-            .any(|s| s.kind == SuggestionKind::PossibleRename),
-        "should not emit PossibleRename when types differ, got suggestions: {:?}",
-        result.suggestions
+        result.unresolved.is_empty(),
+        "should not report rename when types differ, got: {:?}",
+        result.unresolved
     );
 
     let sql_all: String = result
@@ -738,6 +705,7 @@ async fn test_discover_no_rename_warning_when_types_differ() -> Result<(), DbErr
 
 #[tokio::test]
 async fn test_ambiguous_rename_in_unresolved() -> Result<(), DbErr> {
+    use sea_orm::Unresolved;
     let db = connect().await?;
 
     sea_orm::Schema::new(db.get_database_backend())
@@ -748,48 +716,17 @@ async fn test_ambiguous_rename_in_unresolved() -> Result<(), DbErr> {
 
     let builder = CakeAmbiguousOnly.register(Schema::new(db.get_database_backend()).builder());
     let change_set = builder.discover(&db).await?;
-    let result = sea_orm::interpret_changes(
-        change_set,
-        &sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: true,
-        },
-    );
+    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
 
     assert!(
-        !result.unresolved.is_empty(),
-        "expected unresolved ambiguous renames, got none; warnings: {:?}, statements: {:?}",
-        result.warnings,
-        result
-            .statements
-            .iter()
-            .map(|planned| &planned.stmt.sql)
-            .collect::<Vec<_>>()
+        matches!(&result.unresolved[..], [Unresolved::Column { from, candidates, .. }]
+            if from == "name" && candidates.len() >= 2),
+        "expected name with multiple candidates, got: {:?}",
+        result.unresolved
     );
-
-    let ambiguous = &result.unresolved[0];
-    assert_eq!(ambiguous.removed, "name");
     assert!(
-        ambiguous.candidates.len() >= 2,
-        "should have multiple candidates, got: {:?}",
-        ambiguous.candidates
-    );
-
-    let has_rename = result
-        .statements
-        .iter()
-        .any(|planned| planned.stmt.sql.to_uppercase().contains("RENAME COLUMN"));
-    assert!(
-        !has_rename,
-        "should not generate RENAME COLUMN for ambiguous rename"
-    );
-
-    assert!(
-        !result
-            .suggestions
-            .iter()
-            .any(|s| s.kind == sea_orm::schema::SuggestionKind::PossibleRename),
-        "ambiguous renames should not produce PossibleRename suggestions"
+        !sql_upper(&result).contains("RENAME COLUMN"),
+        "should not generate RENAME COLUMN for unresolved rename"
     );
 
     Ok(())
@@ -800,47 +737,49 @@ async fn test_ambiguous_rename_in_unresolved() -> Result<(), DbErr> {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn test_table_rename_detected_via_full_pipeline() -> Result<(), DbErr> {
+async fn test_table_rename_unresolved_via_full_pipeline() -> Result<(), DbErr> {
+    use sea_orm::{Resolution, Unresolved};
     let db = connect().await?;
+    let backend = db.get_database_backend();
 
-    sea_orm::Schema::new(db.get_database_backend())
+    sea_orm::Schema::new(backend)
         .builder()
         .register(common::entity_common::cake_v1::Entity)
         .sync(&db)
         .await?;
 
-    let builder = PastryRenamedOnly.register(Schema::new(db.get_database_backend()).builder());
+    let builder = PastryRenamedOnly.register(Schema::new(backend).builder());
     let change_set = builder.discover(&db).await?;
-    let result = sea_orm::interpret_changes(
-        change_set,
-        &sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: true,
-        },
-    );
+    let result = sea_orm::interpret_changes(&change_set, backend, &Default::default())?;
 
-    assert_eq!(
-        result.table_moves.len(),
-        1,
-        "should detect exactly one table move, got: {:?}",
-        result.table_moves
-    );
-    assert_eq!(result.table_moves[0].from_name(), "cake");
-    assert_eq!(result.table_moves[0].to_name(), "pastry");
-
-    let sql_all: String = result
-        .statements
-        .iter()
-        .map(|planned| planned.stmt.sql.to_uppercase())
-        .collect::<Vec<_>>()
-        .join(" ");
     assert!(
-        sql_all.contains("RENAME"),
-        "should produce a RENAME statement, got: {sql_all}"
+        matches!(&result.unresolved[..], [Unresolved::Table { from, candidates }]
+            if from.name == "cake" && candidates.len() == 1 && candidates[0].name == "pastry"),
+        "expected unresolved cake -> pastry, got: {:?}",
+        result.unresolved
     );
+    let sql_all = sql_upper(&result);
+    assert!(
+        !sql_all.contains("TABLE \"CAKE\"") && !sql_all.contains("TABLE \"PASTRY\""),
+        "unresolved table move must withhold CREATE/DROP; got: {sql_all}"
+    );
+
+    let renamed =
+        sea_orm::interpret_changes(&change_set, backend, &[(0, Resolution::Rename(0))].into())?;
+    let sql_all = sql_upper(&renamed);
+    assert!(sql_all.contains("RENAME"), "got: {sql_all}");
     assert!(
         !sql_all.contains("DROP TABLE") && !sql_all.contains("CREATE TABLE"),
-        "should not fall back to CREATE+DROP when a table rename is auto-assumed; got: {sql_all}"
+        "got: {sql_all}"
+    );
+
+    let unrelated =
+        sea_orm::interpret_changes(&change_set, backend, &[(0, Resolution::Unrelated)].into())?;
+    let sql_all = sql_upper(&unrelated);
+    assert!(!sql_all.contains("RENAME"), "got: {sql_all}");
+    assert!(
+        sql_all.contains("CREATE TABLE") && sql_all.contains("DROP TABLE"),
+        "got: {sql_all}"
     );
 
     Ok(())
@@ -858,83 +797,55 @@ async fn test_table_rename_not_detected_when_columns_differ() -> Result<(), DbEr
 
     let builder = PastryDiffColumnsOnly.register(Schema::new(db.get_database_backend()).builder());
     let change_set = builder.discover(&db).await?;
-    let result = sea_orm::interpret_changes(
-        change_set,
-        &sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: true,
-        },
-    );
+    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
 
     assert!(
-        result.table_moves.is_empty(),
-        "a differing column set must not be treated as a rename, got: {:?}",
-        result.table_moves
+        result.unresolved.is_empty(),
+        "a differing column set must not be reported as rename, got: {:?}",
+        result.unresolved
     );
-
-    let sql_all: String = result
-        .statements
-        .iter()
-        .map(|planned| planned.stmt.sql.to_uppercase())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let sql_all = sql_upper(&result);
     assert!(
         sql_all.contains("CREATE TABLE") && sql_all.contains("DROP TABLE"),
-        "should fall back to plain CREATE+DROP, got: {sql_all}"
+        "should be plain CREATE+DROP, got: {sql_all}"
     );
 
     Ok(())
 }
 
 #[tokio::test]
-async fn test_table_rename_not_detected_when_ambiguous() -> Result<(), DbErr> {
+async fn test_table_rename_with_multiple_candidates() -> Result<(), DbErr> {
+    use sea_orm::{Resolution, Unresolved};
     let db = connect().await?;
+    let backend = db.get_database_backend();
 
-    sea_orm::Schema::new(db.get_database_backend())
+    sea_orm::Schema::new(backend)
         .builder()
         .register(common::entity_common::cake_v1::Entity)
         .sync(&db)
         .await?;
 
-    let builder = PastryAmbiguousSet.register(Schema::new(db.get_database_backend()).builder());
+    let builder = PastryAmbiguousSet.register(Schema::new(backend).builder());
     let change_set = builder.discover(&db).await?;
-    let result = sea_orm::interpret_changes(
-        change_set,
-        &sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: true,
-        },
-    );
+    let result = sea_orm::interpret_changes(&change_set, backend, &Default::default())?;
 
     assert!(
-        result.table_moves.is_empty(),
-        "a dropped table matching two created tables must not auto-apply either, got: {:?}",
-        result.table_moves
-    );
-    use sea_orm::schema::SuggestionKind;
-    assert!(
-        !result
-            .suggestions
-            .iter()
-            .any(|s| s.kind == SuggestionKind::PossibleRename),
-        "an ambiguous table match should not suggest a specific rename either, got: {:?}",
-        result.suggestions
+        matches!(&result.unresolved[..], [Unresolved::Table { candidates, .. }] if candidates.len() == 2),
+        "expected cake with two candidates, got: {:?}",
+        result.unresolved
     );
 
-    let sql_all: String = result
-        .statements
-        .iter()
-        .map(|planned| planned.stmt.sql.to_uppercase())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let unrelated =
+        sea_orm::interpret_changes(&change_set, backend, &[(0, Resolution::Unrelated)].into())?;
+    let sql_all = sql_upper(&unrelated);
     assert!(
         sql_all.contains("CREATE TABLE \"PASTRY_A\"")
             && sql_all.contains("CREATE TABLE \"PASTRY_B\""),
-        "both ambiguous candidates should be created plainly, got: {sql_all}"
+        "both candidates should be created plainly, got: {sql_all}"
     );
     assert!(
         sql_all.contains("DROP TABLE"),
-        "the orphaned cake table should be dropped plainly, got: {sql_all}"
+        "cake should be dropped plainly, got: {sql_all}"
     );
 
     Ok(())
@@ -969,108 +880,6 @@ async fn test_table_rename_requires_dangerous_discover() -> Result<(), DbErr> {
     assert!(
         !sql_all.contains("DROP") && !sql_all.contains("RENAME"),
         "safe discover must never drop or rename cake, got: {sql_all}"
-    );
-
-    Ok(())
-}
-
-/// Without `assumptions`, a detected table move must surface only as a
-/// suggestion — the actual statements still fall back to CREATE+DROP so
-/// nothing destructive happens without explicit opt-in.
-#[tokio::test]
-async fn test_table_rename_requires_assumptions_to_auto_apply() -> Result<(), DbErr> {
-    use sea_orm::schema::SuggestionKind;
-    let db = connect().await?;
-
-    sea_orm::Schema::new(db.get_database_backend())
-        .builder()
-        .register(common::entity_common::cake_v1::Entity)
-        .sync(&db)
-        .await?;
-
-    let builder = PastryRenamedOnly.register(Schema::new(db.get_database_backend()).builder());
-    let change_set = builder.discover(&db).await?;
-    let result = sea_orm::interpret_changes(
-        change_set,
-        &sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: false,
-        },
-    );
-
-    assert!(
-        result.table_moves.is_empty(),
-        "must not auto-apply without assumptions, got: {:?}",
-        result.table_moves
-    );
-    let rename_suggestion = result
-        .suggestions
-        .iter()
-        .find(|s| s.kind == SuggestionKind::PossibleRename)
-        .expect("should suggest the possible rename");
-    assert!(
-        rename_suggestion.message.contains("cake") && rename_suggestion.message.contains("pastry"),
-        "suggestion should mention both table names, got: {}",
-        rename_suggestion.message
-    );
-
-    let sql_all: String = result
-        .statements
-        .iter()
-        .map(|planned| planned.stmt.sql.to_uppercase())
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(
-        sql_all.contains("CREATE TABLE") && sql_all.contains("DROP TABLE"),
-        "statements should still be plain CREATE+DROP, got: {sql_all}"
-    );
-
-    Ok(())
-}
-
-/// Rejecting an auto-applied table move must fall back to the pre-built
-/// CREATE+DROP statements, exactly like rejecting an assumed column rename.
-#[tokio::test]
-async fn test_reject_table_move_falls_back_to_create_and_drop() -> Result<(), DbErr> {
-    let db = connect().await?;
-
-    sea_orm::Schema::new(db.get_database_backend())
-        .builder()
-        .register(common::entity_common::cake_v1::Entity)
-        .sync(&db)
-        .await?;
-
-    let builder = PastryRenamedOnly.register(Schema::new(db.get_database_backend()).builder());
-    let change_set = builder.discover(&db).await?;
-    let mut result = sea_orm::interpret_changes(
-        change_set,
-        &sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: true,
-        },
-    );
-
-    let move_id = result.table_moves.first().expect("should detect a move").id;
-    result.reject_table_move(move_id);
-
-    assert!(
-        result.table_moves.is_empty(),
-        "the rejected move should be removed from table_moves"
-    );
-
-    let sql_all: String = result
-        .statements
-        .iter()
-        .map(|planned| planned.stmt.sql.to_uppercase())
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(
-        !sql_all.contains("RENAME"),
-        "should no longer produce a RENAME statement after rejection, got: {sql_all}"
-    );
-    assert!(
-        sql_all.contains("CREATE TABLE") && sql_all.contains("DROP TABLE"),
-        "should fall back to CREATE+DROP after rejection, got: {sql_all}"
     );
 
     Ok(())
@@ -1135,7 +944,7 @@ mod safety_summary_tests {
 
 #[cfg(test)]
 mod warning_type_tests {
-    use sea_orm::schema::{DiscoverSuggestion, DiscoverWarning, SuggestionKind, WarningKind};
+    use sea_orm::schema::{DiscoverWarning, WarningKind};
 
     #[test]
     fn test_warning_kinds_are_eq() {
@@ -1150,22 +959,6 @@ mod warning_type_tests {
     }
 
     #[test]
-    fn test_suggestion_kinds_are_eq() {
-        assert_eq!(
-            SuggestionKind::PossibleRename,
-            SuggestionKind::PossibleRename
-        );
-        assert_ne!(
-            SuggestionKind::PossibleRename,
-            SuggestionKind::EnumVariantChange
-        );
-        assert_ne!(
-            SuggestionKind::EnumRename,
-            SuggestionKind::EnumVariantChange
-        );
-    }
-
-    #[test]
     fn test_warning_debug_format() {
         let w = DiscoverWarning {
             kind: WarningKind::CheckConstraintDiff,
@@ -1174,17 +967,5 @@ mod warning_type_tests {
         };
         let debug = format!("{w:?}");
         assert!(debug.contains("CheckConstraintDiff"));
-    }
-
-    #[test]
-    fn test_suggestion_debug_format() {
-        let s = DiscoverSuggestion {
-            kind: SuggestionKind::PossibleRename,
-            message: "Column 'name' may have been renamed to 'title'".to_string(),
-            related_changes: vec![],
-        };
-        let debug = format!("{s:?}");
-        assert!(debug.contains("PossibleRename"));
-        assert!(debug.contains("name"));
     }
 }

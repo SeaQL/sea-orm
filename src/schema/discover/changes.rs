@@ -6,11 +6,10 @@ use sea_query::ColumnType;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ChangeId(pub usize);
 
-/// A column's name and declared type, in table definition order.
+/// Column name and declared type, in table definition order.
 ///
-/// A table's full list of these is its signature: comparing the signature of a
-/// dropped table against a created one is how a rename/schema-move is told
-/// apart from a genuine create + drop.
+/// Table's full list is its signature: dropped and created tables with matching
+/// signatures are reported as possible rename/schema-move.
 #[cfg_attr(docsrs, doc(cfg(feature = "schema-sync")))]
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnSignature {
@@ -47,16 +46,12 @@ pub struct TableChange {
 #[derive(Debug, Clone)]
 pub enum TableChangeKind {
     /// Table exists in entities but not in the database.
-    /// Carries the pre-built CREATE TABLE statement, plus the table's column
-    /// signature — used by interpretation to detect this as a rename/schema-move
-    /// of a dropped table rather than a genuine create.
     Create {
         table: TableId,
         stmt: Statement,
         columns: Vec<ColumnSignature>,
     },
-    /// Table exists in the database but not in entities. Carries the table's
-    /// column signature — see [`TableChangeKind::Create`].
+    /// Table exists in the database but not in entities.
     Drop {
         table: TableId,
         columns: Vec<ColumnSignature>,
@@ -136,8 +131,11 @@ pub enum ConstraintChangeKind {
     AddForeignKey { stmt: Statement },
     /// Pre-built ALTER TABLE DROP FOREIGN KEY statement.
     DropForeignKey { name: String, stmt: Statement },
-    /// Pre-built CREATE INDEX statement.
-    AddIndex { stmt: Statement },
+    /// Pre-built CREATE INDEX statement. `table_create` set when index belongs to newly created table.
+    AddIndex {
+        stmt: Statement,
+        table_create: Option<ChangeId>,
+    },
     /// Pre-built CREATE UNIQUE INDEX statement.
     AddUniqueConstraint { column: String, stmt: Statement },
     /// Pre-built DROP INDEX / DROP CONSTRAINT statement.
@@ -158,22 +156,23 @@ pub struct EnumChange {
 #[derive(Debug, Clone)]
 pub enum EnumChangeKind {
     /// Enum type exists in entities but not in the database.
-    /// Carries the pre-built CREATE TYPE statement.
-    Create { stmt: Statement },
+    Create {
+        name: String,
+        variants: Vec<String>,
+        stmt: Statement,
+    },
     /// Same enum name, different variants.
     VariantChange {
         name: String,
         existing_sql: String,
         new_sql: String,
     },
-    /// Same variants, different name — enum was renamed.
-    Rename {
-        existing_name: String,
-        new_name: String,
-    },
     /// Enum type exists in the database but not in any registered entity.
-    /// Carries the pre-built DROP TYPE statement.
-    Drop { name: String, stmt: Statement },
+    Drop {
+        name: String,
+        variants: Vec<String>,
+        stmt: Statement,
+    },
 }
 
 // ── Grouped change set ───────────────────────────────────────────────────
@@ -195,7 +194,7 @@ pub struct ChangeSet {
     pub columns: Vec<ColumnChange>,
     /// Constraint/index-level changes: foreign keys, indexes, and unique constraints.
     pub constraints: Vec<ConstraintChange>,
-    /// Enum type changes: creates, variant diffs, and renames.
+    /// Enum type changes: creates, variant diffs, and drops.
     pub enums: Vec<EnumChange>,
     /// SQL strings of already-recorded enum CREATE statements, used for deduplication.
     created_enum_sqls: Vec<String>,
@@ -241,12 +240,21 @@ impl ChangeSet {
 
     /// Record a new enum CREATE, deduplicating by SQL string.
     /// Returns `Some(ChangeId)` if recorded, `None` if already seen.
-    pub fn record_enum_create(&mut self, sql: &str, stmt: Statement) -> Option<ChangeId> {
-        if self.created_enum_sqls.iter().any(|s| s == sql) {
+    pub fn record_enum_create(
+        &mut self,
+        name: String,
+        variants: Vec<String>,
+        stmt: Statement,
+    ) -> Option<ChangeId> {
+        if self.created_enum_sqls.contains(&stmt.sql) {
             return None;
         }
-        self.created_enum_sqls.push(sql.to_owned());
-        Some(self.record_enum(EnumChangeKind::Create { stmt }))
+        self.created_enum_sqls.push(stmt.sql.clone());
+        Some(self.record_enum(EnumChangeKind::Create {
+            name,
+            variants,
+            stmt,
+        }))
     }
 
     pub fn record_enum(&mut self, kind: EnumChangeKind) -> ChangeId {
@@ -265,10 +273,8 @@ impl ChangeSet {
         }
         for ec in self.enums {
             match ec.kind {
-                EnumChangeKind::Create { stmt } => stmts.push(stmt),
-                EnumChangeKind::Drop { .. }
-                | EnumChangeKind::VariantChange { .. }
-                | EnumChangeKind::Rename { .. } => {} // sync never drops or modifies enums
+                EnumChangeKind::Create { stmt, .. } => stmts.push(stmt),
+                EnumChangeKind::Drop { .. } | EnumChangeKind::VariantChange { .. } => {} // sync never drops or modifies enums
             }
         }
         for tc in self.tables {
@@ -290,7 +296,7 @@ impl ChangeSet {
             //TODO: Unify stmt get into, also review if "name" parameter is even needed.
             match cc.kind {
                 ConstraintChangeKind::AddForeignKey { stmt }
-                | ConstraintChangeKind::AddIndex { stmt }
+                | ConstraintChangeKind::AddIndex { stmt, .. }
                 | ConstraintChangeKind::AddUniqueConstraint { stmt, .. }
                 | ConstraintChangeKind::DropForeignKey { stmt, .. }
                 | ConstraintChangeKind::DropUniqueConstraint { stmt, .. } => stmts.push(stmt),

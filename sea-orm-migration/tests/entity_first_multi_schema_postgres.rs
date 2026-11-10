@@ -463,20 +463,14 @@ async fn test_discover_and_sync_create_missing_schema_from_scratch() -> Result<(
 #[tokio::test]
 #[cfg(feature = "sqlx-postgres")]
 async fn test_interpret_changes_includes_missing_schema() -> Result<(), DbErr> {
-    use sea_orm::{InterpretConfig, interpret_changes};
+    use sea_orm::interpret_changes;
     use sea_orm_migration::summary::summarize;
 
     let db = fresh_db_no_schemas("entity_first_multi_schema_interpret").await?;
 
     let builder = FullSet.register(Schema::new(db.get_database_backend()).builder());
     let change_set = builder.discover(&db).await?;
-    let result = interpret_changes(
-        change_set,
-        &InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: true,
-        },
-    );
+    let result = interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
 
     let stmts: Vec<sea_orm::Statement> = result
         .statements
@@ -525,7 +519,7 @@ async fn test_interpret_changes_includes_missing_schema() -> Result<(), DbErr> {
 #[tokio::test]
 #[cfg(feature = "sqlx-postgres")]
 async fn test_discover_dangerous_detects_orphan_after_schema_rename() -> Result<(), DbErr> {
-    use sea_orm::{InterpretConfig, interpret_changes};
+    use sea_orm::interpret_changes;
 
     let db = fresh_multi_schema_db("entity_first_multi_schema_rename").await?;
 
@@ -544,13 +538,7 @@ async fn test_discover_dangerous_detects_orphan_after_schema_rename() -> Result<
         .builder()
         .register(widget_in_schema_b::Entity);
     let change_set = builder.discover(&db).await?;
-    let result = interpret_changes(
-        change_set,
-        &InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: true,
-        },
-    );
+    let result = interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
     let sql_all: String = result
         .statements
         .iter()
@@ -574,7 +562,7 @@ async fn test_discover_dangerous_detects_orphan_after_schema_rename() -> Result<
 #[tokio::test]
 #[cfg(feature = "sqlx-postgres")]
 async fn test_table_schema_move_detected() -> Result<(), DbErr> {
-    use sea_orm::{InterpretConfig, interpret_changes};
+    use sea_orm::{Resolution, Unresolved, interpret_changes};
 
     let db = fresh_multi_schema_db("entity_first_multi_schema_move").await?;
 
@@ -589,28 +577,19 @@ async fn test_table_schema_move_detected() -> Result<(), DbErr> {
         .builder()
         .register(widget_moved::Entity);
     let change_set = builder.discover(&db).await?;
-    let result = interpret_changes(
-        change_set,
-        &InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: true,
-        },
-    );
+    let result = interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
 
-    assert_eq!(
-        result.table_moves.len(),
-        1,
-        "should detect exactly one schema move, got: {:?}",
-        result.table_moves
+    assert!(
+        matches!(&result.unresolved[..], [Unresolved::Table { from, candidates }]
+            if from.to_string() == "entity_first_schema_a.widget" && candidates.len() == 1 && candidates[0].to_string() == "entity_first_schema_b.widget"),
+        "expected unresolved entity_first_schema_a.widget -> entity_first_schema_b.widget, got: {:?}",
+        result.unresolved
     );
-    assert_eq!(
-        result.table_moves[0].from_name(),
-        "entity_first_schema_a.widget"
-    );
-    assert_eq!(
-        result.table_moves[0].to_name(),
-        "entity_first_schema_b.widget"
-    );
+    let result = interpret_changes(
+        &change_set,
+        db.get_database_backend(),
+        &[(0, Resolution::Rename(0))].into(),
+    )?;
 
     let sql_all: String = result
         .statements
@@ -640,7 +619,7 @@ async fn test_table_schema_move_detected() -> Result<(), DbErr> {
 #[tokio::test]
 #[cfg(feature = "sqlx-postgres")]
 async fn test_table_rename_and_schema_move_detected() -> Result<(), DbErr> {
-    use sea_orm::{InterpretConfig, interpret_changes};
+    use sea_orm::{Resolution, Unresolved, interpret_changes};
 
     let db = fresh_multi_schema_db("entity_first_multi_schema_rename_move").await?;
 
@@ -655,28 +634,19 @@ async fn test_table_rename_and_schema_move_detected() -> Result<(), DbErr> {
         .builder()
         .register(sprocket_renamed_and_moved::Entity);
     let change_set = builder.discover(&db).await?;
-    let result = interpret_changes(
-        change_set,
-        &InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: true,
-        },
-    );
+    let result = interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
 
-    assert_eq!(
-        result.table_moves.len(),
-        1,
-        "should detect exactly one combined move, got: {:?}",
-        result.table_moves
+    assert!(
+        matches!(&result.unresolved[..], [Unresolved::Table { from, candidates }]
+            if from.to_string() == "entity_first_schema_a.widget" && candidates.len() == 1 && candidates[0].to_string() == "entity_first_schema_b.sprocket"),
+        "expected unresolved entity_first_schema_a.widget -> entity_first_schema_b.sprocket, got: {:?}",
+        result.unresolved
     );
-    assert_eq!(
-        result.table_moves[0].from_name(),
-        "entity_first_schema_a.widget"
-    );
-    assert_eq!(
-        result.table_moves[0].to_name(),
-        "entity_first_schema_b.sprocket"
-    );
+    let result = interpret_changes(
+        &change_set,
+        db.get_database_backend(),
+        &[(0, Resolution::Rename(0))].into(),
+    )?;
 
     let sql_all: String = result
         .statements

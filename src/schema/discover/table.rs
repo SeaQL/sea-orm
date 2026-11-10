@@ -24,7 +24,7 @@ pub(crate) fn record_table_changes(
         record_unique_constraint_changes(entity, existing_table, &table, changes, db_backend);
         record_unique_constraint_drops(entity, existing_table, &table, changes, db_backend);
     } else {
-        changes.record_table(TableChangeKind::Create {
+        let create_id = changes.record_table(TableChangeKind::Create {
             table: table.clone(),
             columns: column_signature(entity.table()),
             stmt: db_backend.build(entity.table()),
@@ -38,6 +38,7 @@ pub(crate) fn record_table_changes(
                 table.name.clone(),
                 ConstraintChangeKind::AddIndex {
                     stmt: db_backend.build(&idx_stmt),
+                    table_create: Some(create_id),
                 },
             );
         }
@@ -70,8 +71,7 @@ pub(crate) fn record_orphan_tables(
     }
 }
 
-/// The table's columns in definition order — used to detect a dropped table
-/// and a created table as the same table renamed/schema-moved.
+/// Table's columns in definition order, for rename/schema-move candidate matching.
 fn column_signature(tbl: &TableCreateStatement) -> Vec<ColumnSignature> {
     tbl.get_columns()
         .iter()
@@ -89,15 +89,19 @@ fn record_column_changes(
     db_backend: DbBackend,
 ) {
     let table = table_id(entity.table());
+    let existing_col = |name: &str| {
+        existing_table
+            .get_columns()
+            .iter()
+            .find(|c| c.get_column_name() == name)
+    };
+    // DB columns consumed by `renamed_from`, so not dropped
+    let mut renamed_sources = Vec::new();
 
     for (idx, column_def) in entity.table().get_columns().iter().enumerate() {
         let col_name = column_def.get_column_name();
-        let exists_in_db = existing_table
-            .get_columns()
-            .iter()
-            .any(|c| c.get_column_name() == col_name);
 
-        if exists_in_db {
+        if let Some(existing_col) = existing_col(&col_name) {
             if column_def.get_column_spec().check.is_some() {
                 changes.record_column(
                     table.clone(),
@@ -106,12 +110,7 @@ fn record_column_changes(
                     },
                 );
             }
-            if let Some(existing_col) = existing_table
-                .get_columns()
-                .iter()
-                .find(|c| c.get_column_name() == col_name)
-                && existing_col.get_column_type() != column_def.get_column_type()
-            {
+            if existing_col.get_column_type() != column_def.get_column_type() {
                 changes.record_column(
                     table.clone(),
                     ColumnChangeKind::TypeMismatch {
@@ -124,16 +123,18 @@ fn record_column_changes(
             continue;
         }
 
-        // Check for explicit renamed_from annotation
-        let mut renamed_from = "";
-        if let Some(comment) = &column_def.get_column_spec().comment
-            && let Some((_, suffix)) = comment.rsplit_once("renamed_from \"")
-            && let Some((prefix, _)) = suffix.split_once('"')
-        {
-            renamed_from = prefix;
-        }
+        // Explicit `renamed_from` annotation, honoured only while source column exists
+        let renamed_from = column_def
+            .get_column_spec()
+            .comment
+            .as_deref()
+            .and_then(|c| c.rsplit_once("renamed_from \""))
+            .and_then(|(_, suffix)| suffix.split_once('"'))
+            .map(|(from, _)| from)
+            .filter(|from| existing_col(from).is_some());
 
-        if !renamed_from.is_empty() {
+        if let Some(renamed_from) = renamed_from {
+            renamed_sources.push(renamed_from.to_owned());
             changes.record_column(
                 table.clone(),
                 ColumnChangeKind::ExplicitRename {
@@ -175,7 +176,7 @@ fn record_column_changes(
             .get_columns()
             .iter()
             .any(|ec| ec.get_column_name() == col_name);
-        if !in_entity {
+        if !in_entity && !renamed_sources.contains(&col_name) {
             changes.record_column(
                 table.clone(),
                 ColumnChangeKind::Drop {
@@ -277,6 +278,7 @@ fn record_index_changes(
                 table.name.clone(),
                 ConstraintChangeKind::AddIndex {
                     stmt: db_backend.build(&idx_stmt),
+                    table_create: None,
                 },
             );
         }

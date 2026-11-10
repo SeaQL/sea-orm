@@ -367,7 +367,7 @@ async fn test_discover_detects_added_column_in_non_default_schema() -> Result<()
 #[tokio::test]
 #[cfg(feature = "sqlx-mysql")]
 async fn test_discover_dangerous_ignores_orphan_after_schema_rename() -> Result<(), DbErr> {
-    use sea_orm::{InterpretConfig, interpret_changes};
+    use sea_orm::interpret_changes;
 
     let _guard = SCHEMA_LOCK.lock().await;
     let db = fresh_multi_schema_db("entity_first_mysql_multi_schema_rename").await?;
@@ -387,13 +387,7 @@ async fn test_discover_dangerous_ignores_orphan_after_schema_rename() -> Result<
         .builder()
         .register(widget_in_schema_b::Entity);
     let change_set = builder.discover(&db).await?;
-    let result = interpret_changes(
-        change_set,
-        &InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: true,
-        },
-    );
+    let result = interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
     let sql_all: String = result
         .statements
         .iter()
@@ -417,7 +411,7 @@ async fn test_discover_dangerous_ignores_orphan_after_schema_rename() -> Result<
 #[tokio::test]
 #[cfg(feature = "sqlx-mysql")]
 async fn test_table_rename_detected_same_database() -> Result<(), DbErr> {
-    use sea_orm::{InterpretConfig, interpret_changes};
+    use sea_orm::{Resolution, Unresolved, interpret_changes};
 
     let _guard = SCHEMA_LOCK.lock().await;
     let db = fresh_multi_schema_db("entity_first_mysql_rename").await?;
@@ -432,22 +426,19 @@ async fn test_table_rename_detected_same_database() -> Result<(), DbErr> {
         .builder()
         .register(destination::Entity);
     let change_set = builder.discover(&db).await?;
-    let result = interpret_changes(
-        change_set,
-        &InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: true,
-        },
-    );
+    let result = interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
 
-    assert_eq!(
-        result.table_moves.len(),
-        1,
-        "should detect exactly one table rename, got: {:?}",
-        result.table_moves
+    assert!(
+        matches!(&result.unresolved[..], [Unresolved::Table { from, candidates }]
+            if from.to_string() == "origin" && candidates.len() == 1 && candidates[0].to_string() == "destination"),
+        "expected unresolved origin -> destination, got: {:?}",
+        result.unresolved
     );
-    assert_eq!(result.table_moves[0].from_name(), "origin");
-    assert_eq!(result.table_moves[0].to_name(), "destination");
+    let result = interpret_changes(
+        &change_set,
+        db.get_database_backend(),
+        &[(0, Resolution::Rename(0))].into(),
+    )?;
 
     let sql_all: String = result
         .statements

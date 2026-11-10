@@ -1,76 +1,13 @@
-//! Heuristic rename detection and enum change resolution for schema discovery.
+//! Heuristics deciding which dropped/created pairs are reported as possible renames.
 //!
-//! This module contains pure functions that take raw added/removed column lists
-//! and produce structured rename decisions. No I/O or user interaction happens here.
+//! Pure predicates; nothing here decides anything is a rename.
 
-use crate::TableId;
+use super::changes::ColumnSignature;
+use crate::DbBackend;
 use sea_query::ColumnType;
 
-/// A column that exists in the entity but not in the database.
-#[derive(Debug, Clone)]
-pub struct AddedColumn {
-    /// Position index in the entity's column list.
-    pub index: usize,
-    /// Column name.
-    pub name: String,
-    /// Column type (if available from the entity definition).
-    pub column_type: Option<ColumnType>,
-}
-
-/// A column that exists in the database but not in the entity.
-#[derive(Debug, Clone)]
-pub struct RemovedColumn {
-    /// Position index in the database table's column list.
-    pub index: usize,
-    /// Column name.
-    pub name: String,
-    /// Column type (if available from schema discovery).
-    pub column_type: Option<ColumnType>,
-}
-
-/// A single rename candidate pairing a removed column with an added column.
-#[derive(Debug, Clone)]
-pub struct RenameCandidate {
-    /// The name of the removed (old) column.
-    pub removed: String,
-    /// The name of the added (new) column.
-    pub added: String,
-    /// Positional distance between the two columns.
-    pub proximity: usize,
-}
-
-/// An ambiguous rename where multiple candidates exist for a removed column.
-#[derive(Debug, Clone)]
-pub struct AmbiguousRename {
-    /// The table this rename occurs in, so the eventual rename/drop statement
-    /// can be built without losing the schema.
-    pub table: TableId,
-    /// The name of the removed column.
-    pub removed: String,
-    /// All possible added columns it could be renamed to.
-    pub candidates: Vec<RenameCandidate>,
-}
-
-impl AmbiguousRename {
-    /// The table this rename occurs in, qualified by schema when the table has one
-    /// (e.g. `"my_schema.person"`).
-    pub fn table_name(&self) -> String {
-        self.table.to_string()
-    }
-}
-
-/// The result of rename resolution.
-#[derive(Debug, Clone, Default)]
-pub struct RenameResolution {
-    /// Obvious renames (1:1 mapping, same type, close proximity) — auto-decided.
-    pub assumed: Vec<RenameCandidate>,
-    /// Ambiguous renames (multiple candidates) — need user input.
-    pub ambiguous: Vec<AmbiguousRename>,
-    /// Genuinely new columns (no rename match).
-    pub remaining_added: Vec<AddedColumn>,
-    /// Genuinely removed columns (no rename match).
-    pub remaining_removed: Vec<RemovedColumn>,
-}
+/// Max position distance between dropped and added column to pair them.
+const MAX_COLUMN_PROXIMITY: usize = 2;
 
 /// Check if two column types are compatible for rename detection.
 /// Treats String variants (String, Text) as equivalent.
@@ -93,125 +30,60 @@ pub fn types_compatible(a: Option<&ColumnType>, b: Option<&ColumnType>) -> bool 
     }
 }
 
-/// Resolve renames from lists of added and removed columns.
-///
-/// For each removed column, find added columns with compatible types and proximity ≤ 2.
-/// - If exactly one match for both sides (1:1, neither claimed elsewhere) → assumed rename.
-/// - If multiple candidates → ambiguous rename.
-/// - Unmatched columns go to remaining_added / remaining_removed.
-pub fn resolve_renames(
-    table: &TableId,
-    added: Vec<AddedColumn>,
-    removed: Vec<RemovedColumn>,
-) -> RenameResolution {
-    let mut resolution = RenameResolution::default();
+/// Dropped column at `dropped_index` may be renamed to added one at `added_index`.
+pub(crate) fn column_candidate(
+    dropped_index: usize,
+    dropped_type: Option<&ColumnType>,
+    added_index: usize,
+    added_type: Option<&ColumnType>,
+) -> bool {
+    dropped_index.abs_diff(added_index) <= MAX_COLUMN_PROXIMITY
+        && types_compatible(dropped_type, added_type)
+}
 
-    // For each removed column, collect all compatible added candidates within proximity
-    let mut removed_candidates: Vec<(usize, Vec<(usize, RenameCandidate)>)> = Vec::new();
+/// Column type equivalence for table signature matching
+fn column_types_equivalent(
+    db_backend: DbBackend,
+    a: &Option<ColumnType>,
+    b: &Option<ColumnType>,
+) -> bool {
+    use sea_query::ColumnType::{
+        BigInteger, BigUnsigned, Integer, SmallUnsigned, String, TinyUnsigned, Unsigned, VarBinary,
+    };
+    use sea_query::StringLen;
 
-    for (ri, rem) in removed.iter().enumerate() {
-        let mut candidates = Vec::new();
-        for (ai, add) in added.iter().enumerate() {
-            let proximity = (rem.index as isize - add.index as isize).unsigned_abs();
-            if proximity <= 2
-                && types_compatible(rem.column_type.as_ref(), add.column_type.as_ref())
-            {
-                candidates.push((
-                    ai,
-                    RenameCandidate {
-                        removed: rem.name.clone(),
-                        added: add.name.clone(),
-                        proximity,
-                    },
-                ));
-            }
-        }
-        removed_candidates.push((ri, candidates));
+    match (a, b) {
+        // SQLite has one integer storage class; discovery can't distinguish
+        // width or signedness after the fact, so only apply this on SQLite.
+        (
+            Some(Integer | BigInteger | TinyUnsigned | SmallUnsigned | Unsigned | BigUnsigned),
+            Some(BigInteger),
+        )
+        | (
+            Some(BigInteger),
+            Some(Integer | BigInteger | TinyUnsigned | SmallUnsigned | Unsigned | BigUnsigned),
+        ) if db_backend == DbBackend::Sqlite => true,
+
+        (Some(String(StringLen::None)), Some(String(_)))
+        | (Some(String(_)), Some(String(StringLen::None))) => true,
+
+        (Some(VarBinary(StringLen::None)), Some(VarBinary(_)))
+        | (Some(VarBinary(_)), Some(VarBinary(StringLen::None))) => true,
+
+        _ => a == b,
     }
+}
 
-    // First pass: identify obvious 1:1 renames
-    let mut claimed_added: Vec<usize> = Vec::new();
-    let mut claimed_removed: Vec<usize> = Vec::new();
-
-    // Sort by number of candidates (fewest first) to greedily resolve unambiguous ones
-    let mut sorted_by_candidates: Vec<_> = removed_candidates.iter().collect();
-    sorted_by_candidates.sort_by_key(|(_, cands)| cands.len());
-
-    for (ri, candidates) in &sorted_by_candidates {
-        if claimed_removed.contains(ri) {
-            continue;
-        }
-        // Filter out already-claimed added columns
-        let available: Vec<_> = candidates
-            .iter()
-            .filter(|(ai, _)| !claimed_added.contains(ai))
-            .collect();
-
-        if available.len() == 1 {
-            // Check the reverse: is this added column also only matched by one removed column?
-            let ai = available[0].0;
-            let reverse_count = removed_candidates
-                .iter()
-                .filter(|(other_ri, other_cands)| {
-                    !claimed_removed.contains(other_ri)
-                        && other_cands.iter().any(|(other_ai, _)| {
-                            *other_ai == ai && !claimed_added.contains(other_ai)
-                        })
-                })
-                .count();
-
-            if reverse_count == 1 {
-                // Unique 1:1 mapping → assumed rename
-                resolution.assumed.push(available[0].1.clone());
-                claimed_added.push(ai);
-                claimed_removed.push(*ri);
-            }
-        }
-    }
-
-    // Second pass: collect ambiguous renames from unclaimed removed columns with candidates
-    for (ri, candidates) in &removed_candidates {
-        if claimed_removed.contains(ri) {
-            continue;
-        }
-        let available: Vec<_> = candidates
-            .iter()
-            .filter(|(ai, _)| !claimed_added.contains(ai))
-            .map(|(_, c)| c.clone())
-            .collect();
-
-        if available.len() > 1 {
-            resolution.ambiguous.push(AmbiguousRename {
-                table: table.clone(),
-                removed: removed[*ri].name.clone(),
-                candidates: available,
-            });
-            claimed_removed.push(*ri);
-            // Don't claim the added columns — the user will decide
-        }
-    }
-
-    // Remaining: unclaimed added and removed columns
-    for (ai, add) in added.iter().enumerate() {
-        if !claimed_added.contains(&ai) {
-            // Check if this added column is referenced in an ambiguous rename
-            let in_ambiguous = resolution
-                .ambiguous
-                .iter()
-                .any(|a| a.candidates.iter().any(|c| c.added == add.name));
-            if !in_ambiguous {
-                resolution.remaining_added.push(add.clone());
-            }
-        }
-    }
-
-    for (ri, rem) in removed.iter().enumerate() {
-        if !claimed_removed.contains(&ri) {
-            resolution.remaining_removed.push(rem.clone());
-        }
-    }
-
-    resolution
+/// Dropped and created tables have same columns, tolerant of entity-vs-introspected type quirks.
+pub(crate) fn signatures_match(
+    db_backend: DbBackend,
+    a: &[ColumnSignature],
+    b: &[ColumnSignature],
+) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(a, b)| {
+            a.name == b.name && column_types_equivalent(db_backend, &a.column_type, &b.column_type)
+        })
 }
 
 /// Extract the type name from a `CREATE TYPE "name" AS ENUM (...)` SQL string.
@@ -259,240 +131,47 @@ pub(crate) fn extract_enum_variants(sql: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
-    fn added(index: usize, name: &str, col_type: Option<ColumnType>) -> AddedColumn {
-        AddedColumn {
-            index,
-            name: name.to_string(),
-            column_type: col_type,
-        }
-    }
-
-    fn removed(index: usize, name: &str, col_type: Option<ColumnType>) -> RemovedColumn {
-        RemovedColumn {
-            index,
-            name: name.to_string(),
-            column_type: col_type,
-        }
-    }
-
-    fn tref(name: &str) -> TableId {
-        TableId::new(name)
+    fn string() -> Option<ColumnType> {
+        Some(ColumnType::String(sea_query::StringLen::None))
     }
 
     #[test]
-    fn test_single_obvious_rename() {
-        let added_cols = vec![added(
+    fn test_column_candidate_proximity_boundary() {
+        assert!(column_candidate(1, string().as_ref(), 3, string().as_ref()));
+        assert!(!column_candidate(
             1,
-            "title",
-            Some(ColumnType::String(sea_query::StringLen::None)),
-        )];
-        let removed_cols = vec![removed(
-            1,
-            "name",
-            Some(ColumnType::String(sea_query::StringLen::None)),
-        )];
-
-        let result = resolve_renames(&tref("cake"), added_cols, removed_cols);
-
-        assert_eq!(result.assumed.len(), 1);
-        assert_eq!(result.assumed[0].removed, "name");
-        assert_eq!(result.assumed[0].added, "title");
-        assert_eq!(result.assumed[0].proximity, 0);
-        assert!(result.ambiguous.is_empty());
-        assert!(result.remaining_added.is_empty());
-        assert!(result.remaining_removed.is_empty());
-    }
-
-    #[test]
-    fn test_no_rename_type_mismatch() {
-        let added_cols = vec![added(1, "count", Some(ColumnType::Integer))];
-        let removed_cols = vec![removed(
-            1,
-            "name",
-            Some(ColumnType::String(sea_query::StringLen::None)),
-        )];
-
-        let result = resolve_renames(&tref("cake"), added_cols, removed_cols);
-
-        assert!(result.assumed.is_empty());
-        assert!(result.ambiguous.is_empty());
-        assert_eq!(result.remaining_added.len(), 1);
-        assert_eq!(result.remaining_removed.len(), 1);
-    }
-
-    #[test]
-    fn test_no_rename_too_far() {
-        let added_cols = vec![added(
-            5,
-            "title",
-            Some(ColumnType::String(sea_query::StringLen::None)),
-        )];
-        let removed_cols = vec![removed(
-            1,
-            "name",
-            Some(ColumnType::String(sea_query::StringLen::None)),
-        )];
-
-        let result = resolve_renames(&tref("cake"), added_cols, removed_cols);
-
-        assert!(result.assumed.is_empty());
-        assert!(result.ambiguous.is_empty());
-        assert_eq!(result.remaining_added.len(), 1);
-        assert_eq!(result.remaining_removed.len(), 1);
-    }
-
-    #[test]
-    fn test_ambiguous_multiple_candidates() {
-        // One removed column, two added columns with same type and close proximity
-        let added_cols = vec![
-            added(
-                1,
-                "title",
-                Some(ColumnType::String(sea_query::StringLen::None)),
-            ),
-            added(
-                2,
-                "label",
-                Some(ColumnType::String(sea_query::StringLen::None)),
-            ),
-        ];
-        let removed_cols = vec![removed(
-            1,
-            "name",
-            Some(ColumnType::String(sea_query::StringLen::None)),
-        )];
-
-        let result = resolve_renames(&tref("cake"), added_cols, removed_cols);
-
-        assert!(result.assumed.is_empty());
-        assert_eq!(result.ambiguous.len(), 1);
-        assert_eq!(result.ambiguous[0].table_name(), "cake");
-        assert_eq!(result.ambiguous[0].removed, "name");
-        assert_eq!(result.ambiguous[0].candidates.len(), 2);
-    }
-
-    #[test]
-    fn test_multiple_independent_renames() {
-        // Two removed + two added, each pair is uniquely matched
-        let added_cols = vec![
-            added(
-                1,
-                "title",
-                Some(ColumnType::String(sea_query::StringLen::None)),
-            ),
-            added(3, "weight_kg", Some(ColumnType::Integer)),
-        ];
-        let removed_cols = vec![
-            removed(
-                1,
-                "name",
-                Some(ColumnType::String(sea_query::StringLen::None)),
-            ),
-            removed(3, "weight", Some(ColumnType::Integer)),
-        ];
-
-        let result = resolve_renames(&tref("product"), added_cols, removed_cols);
-
-        assert_eq!(result.assumed.len(), 2);
-        assert!(result.ambiguous.is_empty());
-        assert!(result.remaining_added.is_empty());
-        assert!(result.remaining_removed.is_empty());
-
-        let names: Vec<_> = result.assumed.iter().map(|r| r.removed.as_str()).collect();
-        assert!(names.contains(&"name"));
-        assert!(names.contains(&"weight"));
-    }
-
-    #[test]
-    fn test_string_text_type_compatibility() {
-        let added_cols = vec![added(1, "description", Some(ColumnType::Text))];
-        let removed_cols = vec![removed(
-            1,
-            "desc",
-            Some(ColumnType::String(sea_query::StringLen::None)),
-        )];
-
-        let result = resolve_renames(&tref("item"), added_cols, removed_cols);
-
-        assert_eq!(result.assumed.len(), 1);
-        assert_eq!(result.assumed[0].removed, "desc");
-        assert_eq!(result.assumed[0].added, "description");
-    }
-
-    #[test]
-    fn test_proximity_at_boundary() {
-        // Proximity exactly 2 — should still match
-        let added_cols = vec![added(
-            3,
-            "title",
-            Some(ColumnType::String(sea_query::StringLen::None)),
-        )];
-        let removed_cols = vec![removed(
-            1,
-            "name",
-            Some(ColumnType::String(sea_query::StringLen::None)),
-        )];
-
-        let result = resolve_renames(&tref("cake"), added_cols, removed_cols);
-        assert_eq!(result.assumed.len(), 1);
-        assert_eq!(result.assumed[0].proximity, 2);
-
-        // Proximity 3 — should NOT match
-        let added_cols = vec![added(
+            string().as_ref(),
             4,
-            "title",
-            Some(ColumnType::String(sea_query::StringLen::None)),
-        )];
-        let removed_cols = vec![removed(
+            string().as_ref()
+        ));
+    }
+
+    #[test]
+    fn test_column_candidate_type_mismatch() {
+        assert!(!column_candidate(
             1,
-            "name",
-            Some(ColumnType::String(sea_query::StringLen::None)),
-        )];
-
-        let result = resolve_renames(&tref("cake"), added_cols, removed_cols);
-        assert!(result.assumed.is_empty());
-    }
-
-    #[test]
-    fn test_no_columns_produces_empty_resolution() {
-        let result = resolve_renames(&tref("empty"), vec![], vec![]);
-        assert!(result.assumed.is_empty());
-        assert!(result.ambiguous.is_empty());
-        assert!(result.remaining_added.is_empty());
-        assert!(result.remaining_removed.is_empty());
-    }
-
-    #[test]
-    fn test_only_added_columns() {
-        let added_cols = vec![
-            added(
-                1,
-                "new_col",
-                Some(ColumnType::String(sea_query::StringLen::None)),
-            ),
-            added(2, "another", Some(ColumnType::Integer)),
-        ];
-
-        let result = resolve_renames(&tref("t"), added_cols, vec![]);
-        assert!(result.assumed.is_empty());
-        assert!(result.ambiguous.is_empty());
-        assert_eq!(result.remaining_added.len(), 2);
-        assert!(result.remaining_removed.is_empty());
-    }
-
-    #[test]
-    fn test_only_removed_columns() {
-        let removed_cols = vec![removed(
+            string().as_ref(),
             1,
-            "old_col",
-            Some(ColumnType::String(sea_query::StringLen::None)),
-        )];
+            Some(&ColumnType::Integer)
+        ));
+    }
 
-        let result = resolve_renames(&tref("t"), vec![], removed_cols);
-        assert!(result.assumed.is_empty());
-        assert!(result.ambiguous.is_empty());
-        assert!(result.remaining_added.is_empty());
-        assert_eq!(result.remaining_removed.len(), 1);
+    /// MySQL reads plain `String` back as `varchar(255)`.
+    #[test]
+    fn test_signatures_match_backend_resolved_string_length() {
+        let sig = |len| {
+            vec![ColumnSignature {
+                name: "name".to_string(),
+                column_type: Some(ColumnType::String(len)),
+            }]
+        };
+        use sea_query::StringLen::{N, None};
+        assert!(signatures_match(DbBackend::MySql, &sig(N(255)), &sig(None)));
+        assert!(!signatures_match(
+            DbBackend::MySql,
+            &sig(N(64)),
+            &sig(N(255))
+        ));
     }
 
     #[test]

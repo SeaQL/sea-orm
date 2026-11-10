@@ -3,7 +3,6 @@ mod enum_;
 pub mod interpret;
 pub mod resolver;
 pub(crate) mod schema;
-pub mod suggestion;
 mod table;
 pub mod warning;
 
@@ -13,11 +12,8 @@ use changes::ChangeSet;
 
 pub use changes::ChangeId as SchemaChangeId;
 pub use changes::ColumnSignature;
-pub use interpret::{
-    AssumedRename, AssumedTableMove, InterpretConfig, InterpretResult, RenameDecision,
-};
+pub use interpret::{InterpretResult, PlannedStatement, Resolution, Unresolved};
 use sea_query::TableCreateStatement;
-pub use suggestion::{DiscoverSuggestion, SuggestionKind};
 pub use warning::{DiscoverWarning, WarningKind};
 
 //TODO: honestly, I think whole scheam module should be moved to a separate crate

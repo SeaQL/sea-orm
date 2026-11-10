@@ -27,13 +27,7 @@ async fn test_discover_creates_enum_type() -> Result<(), DbErr> {
 
     let builder = db.get_schema_builder().register(enum_v1::Entity);
     let change_set = builder.discover(db).await?;
-    let result = sea_orm::interpret_changes(
-        change_set,
-        &sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: false,
-        },
-    );
+    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
 
     let has_create_type = result
         .statements
@@ -93,13 +87,7 @@ async fn test_discover_skips_existing_enum() -> Result<(), DbErr> {
         .register(enum_v1::Entity)
         .discover(db)
         .await?;
-    let result = sea_orm::interpret_changes(
-        change_set,
-        &sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: false,
-        },
-    );
+    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
 
     assert!(
         result
@@ -119,7 +107,7 @@ async fn test_discover_skips_existing_enum() -> Result<(), DbErr> {
     Ok(())
 }
 
-/// When an enum's variants change, dangerous discover must emit an EnumVariantChange warning.
+/// Changed enum variants must be reported as warning, never as CREATE TYPE.
 #[sea_orm_macros::test]
 #[cfg(feature = "sqlx-postgres")]
 #[cfg(feature = "schema-sync")]
@@ -137,21 +125,15 @@ async fn test_discover_enum_variant_change_warning() -> Result<(), DbErr> {
         .register(enum_v2::Entity)
         .discover(db)
         .await?;
-    let result = sea_orm::interpret_changes(
-        change_set,
-        &sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: true,
-        },
-    );
+    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
 
     assert!(
         result
-            .suggestions
+            .warnings
             .iter()
-            .any(|s| s.kind == sea_orm::schema::SuggestionKind::EnumVariantChange),
-        "expected EnumVariantChange suggestion when enum gains a variant; got: {:?}",
-        result.suggestions
+            .any(|w| w.kind == sea_orm::schema::WarningKind::EnumVariantChange),
+        "expected EnumVariantChange warning when enum gains a variant; got: {:?}",
+        result.warnings
     );
     assert!(
         result
@@ -166,13 +148,16 @@ async fn test_discover_enum_variant_change_warning() -> Result<(), DbErr> {
     Ok(())
 }
 
-/// When an enum type name changes (same variants), dangerous discover must emit a warning.
+/// Enum with same variants under new name is unresolved until caller decides.
 #[sea_orm_macros::test]
 #[cfg(feature = "sqlx-postgres")]
 #[cfg(feature = "schema-sync")]
-async fn test_discover_enum_rename_warning() -> Result<(), DbErr> {
-    let ctx = TestContext::new("test_discover_enum_rename_warning").await;
+async fn test_discover_enum_rename_unresolved() -> Result<(), DbErr> {
+    use sea_orm::{Resolution, Unresolved};
+
+    let ctx = TestContext::new("test_discover_enum_rename_unresolved").await;
     let db = &ctx.db;
+    let backend = db.get_database_backend();
 
     db.get_schema_builder()
         .register(enum_v1::Entity)
@@ -184,75 +169,40 @@ async fn test_discover_enum_rename_warning() -> Result<(), DbErr> {
         .register(enum_renamed::Entity)
         .discover(db)
         .await?;
-    let result = sea_orm::interpret_changes(
-        change_set,
-        &sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: true,
-        },
-    );
+    let result = sea_orm::interpret_changes(&change_set, backend, &Default::default())?;
 
     assert!(
+        matches!(&result.unresolved[..], [Unresolved::Enum { .. }]),
+        "expected unresolved enum rename; got: {:?}",
+        result.unresolved
+    );
+    assert!(
         result
-            .suggestions
+            .statements
             .iter()
-            .any(|s| s.kind == sea_orm::schema::SuggestionKind::EnumRename),
-        "expected EnumRename suggestion when enum type is renamed; got: {:?}",
-        result.suggestions
+            .all(|s| !s.stmt.sql.to_uppercase().contains(" TYPE ")),
+        "unresolved enum must withhold CREATE/DROP TYPE; got: {:?}",
+        result.statements
+    );
+
+    let resolved = sea_orm::interpret_changes(
+        &change_set,
+        backend,
+        &[(0, Resolution::Rename(0))].into(),
+    )?;
+    assert!(
+        resolved
+            .statements
+            .iter()
+            .any(|s| s.stmt.sql.to_uppercase().contains("RENAME TO")),
+        "resolved enum rename should produce ALTER TYPE ... RENAME TO; got: {:?}",
+        resolved.statements
     );
 
     ctx.delete().await;
     Ok(())
 }
 
-/// An enum variant change can never be auto-applied — it always needs a
-/// hand-written migration — so the notice must not be gated on `assumptions`.
-/// Turning assumptions off must never silently drop it from the report.
-#[sea_orm_macros::test]
-#[cfg(feature = "sqlx-postgres")]
-#[cfg(feature = "schema-sync")]
-async fn test_discover_enum_variant_change_reported_without_assumptions() -> Result<(), DbErr> {
-    let ctx =
-        TestContext::new("test_discover_enum_variant_change_reported_without_assumptions").await;
-    let db = &ctx.db;
-
-    db.get_schema_builder()
-        .register(enum_v1::Entity)
-        .sync(db)
-        .await?;
-
-    let change_set = db
-        .get_schema_builder()
-        .register(enum_v2::Entity)
-        .discover(db)
-        .await?;
-    let result = sea_orm::interpret_changes(
-        change_set,
-        &sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: false,
-        },
-    );
-
-    assert!(
-        result
-            .suggestions
-            .iter()
-            .any(|s| s.kind == sea_orm::schema::SuggestionKind::EnumVariantChange),
-        "enum variant change must be reported even with assumptions off; got: {:?}",
-        result.suggestions
-    );
-
-    ctx.delete().await;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Column drop / safe tests
-// ---------------------------------------------------------------------------
-
-/// discover() must include a DROP COLUMN for removed columns.
-/// Changes must NOT be applied until the caller executes them.
 #[sea_orm_macros::test]
 #[cfg(not(any(feature = "sqlx-sqlite", feature = "rusqlite")))]
 #[cfg(feature = "schema-sync")]
@@ -270,13 +220,7 @@ async fn test_discover_drop_column() -> Result<(), DbErr> {
         .register(widget_v2::Entity)
         .discover(db)
         .await?;
-    let result = sea_orm::interpret_changes(
-        change_set,
-        &sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: false,
-        },
-    );
+    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
 
     assert!(
         result
@@ -311,11 +255,7 @@ async fn test_sync_dangerous_drops_column() -> Result<(), DbErr> {
 
     discover_interpret_and_apply(
         db,
-        db.get_schema_builder().register(widget_v2::Entity),
-        sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: false,
-        },
+        db.get_schema_builder().register(widget_v2::Entity)
     )
     .await?;
 
@@ -348,13 +288,7 @@ async fn test_discover_drop_table() -> Result<(), DbErr> {
         .register(widget_v1::Entity)
         .discover(db)
         .await?;
-    let result = sea_orm::interpret_changes(
-        change_set,
-        &sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: false,
-        },
-    );
+    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
 
     assert!(
         result
@@ -389,11 +323,7 @@ async fn test_sync_dangerous_drops_table() -> Result<(), DbErr> {
 
     discover_interpret_and_apply(
         db,
-        db.get_schema_builder().register(widget_v1::Entity),
-        sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: false,
-        },
+        db.get_schema_builder().register(widget_v1::Entity)
     )
     .await?;
 
@@ -426,11 +356,7 @@ async fn test_sync_dangerous_drops_orphan_table_fk_order() -> Result<(), DbErr> 
     // Discover with no registered entities → both tables are orphans; apply in one shot.
     let result = discover_interpret_and_apply(
         db,
-        db.get_schema_builder(),
-        sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: false,
-        },
+        db.get_schema_builder()
     )
     .await?;
 
@@ -478,13 +404,7 @@ async fn test_discover_drop_foreign_key() -> Result<(), DbErr> {
         .register(article_v2::Entity)
         .discover(db)
         .await?;
-    let result = sea_orm::interpret_changes(
-        change_set,
-        &sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: false,
-        },
-    );
+    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
 
     let has_drop_fk = result.statements.iter().any(|s| {
         let sql = s.stmt.sql.to_uppercase();
@@ -518,11 +438,7 @@ async fn test_sync_dangerous_drops_foreign_key() -> Result<(), DbErr> {
         db,
         db.get_schema_builder()
             .register(category_v1::Entity)
-            .register(article_v2::Entity),
-        sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: false,
-        },
+            .register(article_v2::Entity)
     )
     .await?;
 
@@ -553,13 +469,7 @@ async fn test_discover_no_changes_when_synced() -> Result<(), DbErr> {
         .register(widget_v1::Entity)
         .discover(db)
         .await?;
-    let result = sea_orm::interpret_changes(
-        change_set,
-        &sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: false,
-        },
-    );
+    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
     assert!(
         result.statements.is_empty(),
         "discover() must return no changes when schema is up-to-date; got: {:?}",
@@ -570,13 +480,16 @@ async fn test_discover_no_changes_when_synced() -> Result<(), DbErr> {
     Ok(())
 }
 
-/// Dangerous sync with assumptions=true auto-assumes obvious rename and generates RENAME COLUMN.
+/// Obvious column rename is unresolved; RENAME COLUMN only once caller decides.
 #[sea_orm_macros::test]
 #[cfg(not(any(feature = "sqlx-sqlite", feature = "rusqlite")))]
 #[cfg(feature = "schema-sync")]
 async fn test_sync_dangerous_add_and_drop_column() -> Result<(), DbErr> {
+    use sea_orm::{Resolution, Unresolved};
+
     let ctx = TestContext::new("test_sync_dangerous_add_and_drop_column").await;
     let db = &ctx.db;
+    let backend = db.get_database_backend();
 
     db.get_schema_builder()
         .register(combo_v1::Entity)
@@ -591,38 +504,35 @@ async fn test_sync_dangerous_add_and_drop_column() -> Result<(), DbErr> {
         .register(combo_v2::Entity)
         .discover(db)
         .await?;
-    let result = sea_orm::interpret_changes(
-        change_set,
-        &sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: true,
-        },
-    );
+    let result = sea_orm::interpret_changes(&change_set, backend, &Default::default())?;
 
     assert!(
-        result
-            .suggestions
-            .iter()
-            .any(|s| s.kind == sea_orm::schema::SuggestionKind::PossibleRename),
-        "expected PossibleRename suggestion; got: {:?}",
-        result.suggestions
+        matches!(&result.unresolved[..], [Unresolved::Column { from, candidates, .. }]
+            if from == "old_field" && candidates.contains(&"new_field".to_string())),
+        "expected unresolved old_field rename; got: {:?}",
+        result.unresolved
     );
     assert!(
-        result
+        result.statements.iter().all(|s| {
+            let sql = s.stmt.sql.to_uppercase();
+            !sql.contains("ADD COLUMN") && !sql.contains("DROP COLUMN") && !sql.contains("RENAME")
+        }),
+        "unresolved pair must withhold ADD/DROP/RENAME; got: {:?}",
+        result.statements
+    );
+
+    let resolved = sea_orm::interpret_changes(
+        &change_set,
+        backend,
+        &[(0, Resolution::Rename(0))].into(),
+    )?;
+    assert!(
+        resolved
             .statements
             .iter()
             .any(|s| s.stmt.sql.to_uppercase().contains("RENAME COLUMN")),
-        "auto-assumed rename should produce RENAME COLUMN; got: {:?}",
-        result.statements
-    );
-    assert!(
-        result
-            .statements
-            .iter()
-            .all(|s| !s.stmt.sql.to_uppercase().contains("ADD COLUMN")
-                && !s.stmt.sql.to_uppercase().contains("DROP COLUMN")),
-        "rename-detected pair should not produce ADD/DROP; got: {:?}",
-        result.statements
+        "resolved rename should produce RENAME COLUMN; got: {:?}",
+        resolved.statements
     );
 
     ctx.delete().await;
@@ -651,13 +561,7 @@ async fn test_discover_add_nullable_column() -> Result<(), DbErr> {
         .register(coltest_v2_nullable::Entity)
         .discover(db)
         .await?;
-    let result = sea_orm::interpret_changes(
-        change_set,
-        &sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: false,
-        },
-    );
+    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
 
     assert!(
         result.statements.iter().any(|s| {
@@ -698,13 +602,7 @@ async fn test_discover_add_notnull_column_warns() -> Result<(), DbErr> {
         .register(coltest_v2_notnull::Entity)
         .discover(db)
         .await?;
-    let result = sea_orm::interpret_changes(
-        change_set,
-        &sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: false,
-        },
-    );
+    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
 
     assert!(
         result.statements.iter().any(|s| {
@@ -744,13 +642,7 @@ async fn test_discover_add_notnull_with_default_no_warn() -> Result<(), DbErr> {
         .register(coltest_v2_notnull_default::Entity)
         .discover(db)
         .await?;
-    let result = sea_orm::interpret_changes(
-        change_set,
-        &sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: false,
-        },
-    );
+    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
 
     assert!(
         result.statements.iter().any(|s| {
@@ -791,13 +683,7 @@ async fn test_discover_add_multiple_columns() -> Result<(), DbErr> {
         .register(coltest_v2_multi::Entity)
         .discover(db)
         .await?;
-    let result = sea_orm::interpret_changes(
-        change_set,
-        &sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: false,
-        },
-    );
+    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
 
     for col in ["BIO", "AGE", "SCORE"] {
         assert!(
@@ -848,11 +734,7 @@ async fn test_discover_add_column_applies() -> Result<(), DbErr> {
     discover_interpret_and_apply(
         db,
         db.get_schema_builder()
-            .register(coltest_v2_nullable::Entity),
-        sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: false,
-        },
+            .register(coltest_v2_nullable::Entity)
     )
     .await?;
 
@@ -883,13 +765,7 @@ async fn test_discover_drops_orphan_enum_type() -> Result<(), DbErr> {
 
     // Discover with NO entities registered — the enum is now orphaned.
     let change_set = db.get_schema_builder().discover(db).await?;
-    let result = sea_orm::interpret_changes(
-        change_set,
-        &sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: false,
-        },
-    );
+    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
 
     let has_drop_type = result
         .statements
@@ -921,11 +797,7 @@ async fn test_discover_drop_table_before_enum_type() -> Result<(), DbErr> {
 
     let result = discover_interpret_and_apply(
         db,
-        db.get_schema_builder(),
-        sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: false,
-        },
+        db.get_schema_builder()
     )
     .await?;
 
@@ -985,11 +857,7 @@ async fn test_complex_drop_sequence() -> Result<(), DbErr> {
     // Orphan all three by registering nothing; apply the statements in one shot.
     let result = discover_interpret_and_apply(
         db,
-        db.get_schema_builder(),
-        sea_orm::InterpretConfig {
-            db_backend: db.get_database_backend(),
-            assumptions: false,
-        },
+        db.get_schema_builder()
     )
     .await?;
 
