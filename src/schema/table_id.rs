@@ -9,6 +9,7 @@ use sea_query::{IntoTableRef, TableName, TableRef};
 /// neither `Eq` nor `Hash`, and nests its parts three levels deep — none of
 /// which schema diffing wants to carry around.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "schema-sync", derive(serde::Serialize, serde::Deserialize))]
 pub struct TableId {
     /// Namespace (Postgres schema, MySQL database). `None` = connection's current one.
     pub namespace: Option<String>,

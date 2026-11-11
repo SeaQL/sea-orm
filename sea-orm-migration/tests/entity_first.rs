@@ -39,121 +39,6 @@ impl MigratorTrait for Migrator {
 }
 
 // ---------------------------------------------------------------------------
-// summary tests — pure unit tests, no DB required
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod summary_tests {
-    use sea_orm::{DbBackend, Statement};
-    use sea_orm_migration::summary::summarize;
-
-    fn stmt(sql: &str) -> Statement {
-        Statement::from_string(DbBackend::Sqlite, sql.to_owned())
-    }
-
-    #[test]
-    fn test_create_table() {
-        assert_eq!(
-            summarize(&[stmt(r#"CREATE TABLE "cake" ( "id" integer NOT NULL )"#)]),
-            vec!["Created table: cake"]
-        );
-    }
-
-    #[test]
-    fn test_create_table_if_not_exists() {
-        assert_eq!(
-            summarize(&[stmt(
-                r#"CREATE TABLE IF NOT EXISTS "fruit" ( "id" integer NOT NULL )"#
-            )]),
-            vec!["Created table: fruit"]
-        );
-    }
-
-    #[test]
-    fn test_create_schema() {
-        assert_eq!(
-            summarize(&[stmt(r#"CREATE SCHEMA IF NOT EXISTS "sys""#)]),
-            vec!["Created schema: sys"]
-        );
-    }
-
-    /// A schema-qualified `CREATE TABLE` must summarize as `schema.table`, not
-    /// just the schema name (regression: the summarizer used to grab only the
-    /// first quoted identifier after `CREATE TABLE`, which for
-    /// `CREATE TABLE "sys"."widget"` is the schema, not the table).
-    #[test]
-    fn test_create_table_schema_qualified() {
-        assert_eq!(
-            summarize(&[stmt(
-                r#"CREATE TABLE "sys"."widget" ( "id" integer NOT NULL )"#
-            )]),
-            vec!["Created table: sys.widget"]
-        );
-    }
-
-    #[test]
-    fn test_add_column() {
-        assert_eq!(
-            summarize(&[stmt(r#"ALTER TABLE "cake" ADD COLUMN "description" text"#)]),
-            vec!["Added column: cake.description"]
-        );
-    }
-
-    #[test]
-    fn test_drop_column() {
-        assert_eq!(
-            summarize(&[stmt(r#"ALTER TABLE "fruit" DROP COLUMN "weight_grams""#)]),
-            vec!["Dropped column: fruit.weight_grams"]
-        );
-    }
-
-    #[test]
-    fn test_drop_table() {
-        assert_eq!(
-            summarize(&[stmt(r#"DROP TABLE IF EXISTS "cake""#)]),
-            vec!["Dropped table: cake"]
-        );
-    }
-
-    #[test]
-    fn test_create_unique_index() {
-        assert_eq!(
-            summarize(&[stmt(
-                r#"CREATE UNIQUE INDEX "idx_cake_name" ON "cake" ("name")"#
-            )]),
-            vec!["Added unique index on: cake"]
-        );
-    }
-
-    #[test]
-    fn test_add_foreign_key() {
-        assert_eq!(
-            summarize(&[stmt(
-                r#"ALTER TABLE "fruit" ADD CONSTRAINT "fk_cake_id" FOREIGN KEY ("cake_id") REFERENCES "cake" ("id")"#
-            )]),
-            vec!["Added foreign key on: fruit"]
-        );
-    }
-
-    #[test]
-    fn test_multiple_stmts_ordering() {
-        let stmts = vec![
-            stmt(r#"CREATE TABLE "cake" ( "id" integer NOT NULL )"#),
-            stmt(r#"CREATE TABLE "fruit" ( "id" integer NOT NULL )"#),
-            stmt(r#"ALTER TABLE "fruit" ADD COLUMN "weight_grams" integer"#),
-        ];
-        assert_eq!(
-            summarize(&stmts),
-            vec![
-                "Created table: cake",
-                "Created table: fruit",
-                "Added column: fruit.weight_grams",
-            ]
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------
 // codegen tests
 // ---------------------------------------------------------------------------
 
@@ -182,6 +67,7 @@ mod codegen_tests {
             generated_at: "2026-01-01 00:00:00 UTC",
             backend: "SQLite",
             changes,
+            decisions: &[],
         }
     }
 
@@ -259,6 +145,7 @@ mod fs_tests {
             generated_at: "2026-01-01 00:00:00 UTC",
             backend: "SQLite",
             changes,
+            decisions: &[],
         }
     }
 
@@ -583,11 +470,20 @@ async fn test_generate_pipeline_for_full_schema() -> Result<(), DbErr> {
     let dir = temp_migration_dir();
 
     let builder = FullSchema.register(Schema::new(db.get_database_backend()).builder());
-    let change_set = builder.discover(&db).await?;
-    let stmts = change_set.statements();
+    let entities = sea_orm::scan_entities(&builder, None);
+    let live = sea_orm::scan_database(&db, &entities, &builder.scan_options()).await?;
+    let plan = sea_orm::plan(&live, &entities, &Default::default(), &Default::default())?;
+    let stmts: Vec<_> = sea_orm::render(&plan.operations, db.get_database_backend(), None)?
+        .into_iter()
+        .map(|s| s.stmt)
+        .collect();
     assert!(!stmts.is_empty());
 
-    let changes = sea_orm_migration::summary::summarize(&stmts);
+    let changes: Vec<String> = plan
+        .operations
+        .iter()
+        .map(|o| sea_orm::summarize(&o.op))
+        .collect();
     assert!(changes.iter().any(|c| c.contains("cake")));
     assert!(changes.iter().any(|c| c.contains("fruit")));
 
@@ -596,6 +492,7 @@ async fn test_generate_pipeline_for_full_schema() -> Result<(), DbErr> {
         generated_at: "2026-01-01 00:00:00 UTC",
         backend: "SQLite",
         changes: &changes,
+        decisions: &[],
     };
     let filepath = sea_orm_migration::fs::write_migration(
         dir.path().to_str().unwrap(),
@@ -915,34 +812,6 @@ mod enum_warning_tests {
 }
 
 #[cfg(test)]
-mod safety_summary_tests {
-    use sea_orm::{DbBackend, Statement};
-    use sea_orm_migration::summary::summarize;
-
-    fn stmt(sql: &str) -> Statement {
-        Statement::from_string(DbBackend::Sqlite, sql.to_owned())
-    }
-
-    #[test]
-    fn test_summary_rename_column() {
-        assert_eq!(
-            summarize(&[stmt(
-                r#"ALTER TABLE "cake" RENAME COLUMN "name" TO "title""#
-            )]),
-            vec!["Renamed column on: cake"]
-        );
-    }
-
-    #[test]
-    fn test_summary_alter_type_add_value() {
-        assert_eq!(
-            summarize(&[stmt(r#"ALTER TYPE "mood" ADD VALUE 'neutral'"#)]),
-            vec!["Added enum variant"]
-        );
-    }
-}
-
-#[cfg(test)]
 mod warning_type_tests {
     use sea_orm::schema::{DiscoverWarning, WarningKind};
 
@@ -967,5 +836,152 @@ mod warning_type_tests {
         };
         let debug = format!("{w:?}");
         assert!(debug.contains("CheckConstraintDiff"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session protocol tests
+// ---------------------------------------------------------------------------
+
+mod session_tests {
+    use super::{connect, temp_migration_dir};
+    use crate::common::entity_common::{CakeRenamedOnly, CakeV1Only};
+    use sea_orm::{ChoiceId, Decisions, QuestionId, Schema, TableId};
+    use sea_orm_migration::entity_cli::{Engine, run_session};
+    use sea_orm_migration::protocol::{PREFIX, Planned, Response};
+    use sea_orm_migration::{EntitySet, MigrationTrait, MigratorTrait};
+    use serde_json::json;
+
+    struct NoMigrations;
+
+    impl MigratorTrait for NoMigrations {
+        fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+            vec![]
+        }
+    }
+
+    /// Live `cake(id, name)`, entities `cake(id, title)`.
+    async fn session(requests: &[serde_json::Value]) -> Vec<Response> {
+        let db = connect().await.unwrap();
+        CakeV1Only
+            .register(Schema::new(db.get_database_backend()).builder())
+            .apply(&db)
+            .await
+            .unwrap();
+        let input: String = requests.iter().map(|r| format!("{r}\n")).collect();
+        let mut output = Vec::new();
+        run_session(
+            || Engine::new(CakeRenamedOnly, &NoMigrations, db),
+            input.as_bytes(),
+            &mut output,
+        )
+        .await
+        .unwrap();
+        String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l.strip_prefix(PREFIX).expect("prefixed")).unwrap())
+            .collect()
+    }
+
+    fn hello() -> serde_json::Value {
+        json!({"type": "hello", "protocol": sea_orm_migration::protocol::PROTOCOL})
+    }
+
+    fn rename_decisions() -> Decisions {
+        Decisions {
+            answers: [(
+                QuestionId::RenameColumn {
+                    table: TableId::new("cake"),
+                    from: "name".into(),
+                },
+                ChoiceId::RenameColumn("title".into()),
+            )]
+            .into(),
+        }
+    }
+
+    fn planned(r: &Response) -> &Planned {
+        match r {
+            Response::Planned(p) => p,
+            other => panic!("expected planned, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn question_answer_generate() {
+        let decisions = serde_json::to_value(rename_decisions()).unwrap();
+        let out = session(&[
+            hello(),
+            json!({"type": "plan"}),
+            json!("not a request"),
+            json!({"type": "plan", "decisions": decisions}),
+            json!({"type": "shutdown"}),
+            json!({"type": "plan"}),
+        ])
+        .await;
+        assert!(matches!(out[0], Response::Hello { .. }), "{out:?}");
+        let first = planned(&out[1]);
+        assert_eq!(first.questions.len(), 1);
+        assert!(first.operations.is_empty());
+        // Ids are echoed back verbatim
+        assert_eq!(
+            json!([[first.questions[0].id, first.questions[0].choices[0].id]]),
+            decisions["answers"]
+        );
+        assert!(matches!(out[2], Response::Error { .. }), "{out:?}");
+        let answered = planned(&out[3]);
+        assert!(answered.questions.is_empty());
+        assert_eq!(
+            answered.operations[0].summary,
+            "Rename column `cake.name` to `title`"
+        );
+        assert_eq!(out.len(), 4, "nothing after shutdown: {out:?}");
+
+        let dir = temp_migration_dir();
+        let generate = |hash: &str| {
+            json!({
+                "type": "generate",
+                "name": "rename_name",
+                "decisions": decisions,
+                "plan_hash": hash,
+                "migration_dir": dir.path().to_str().unwrap(),
+            })
+        };
+        let out = session(&[hello(), generate("stale"), generate(&answered.plan_hash)]).await;
+        assert!(
+            matches!(&out[1], Response::Error { message } if message.contains("Plan changed")),
+            "{out:?}"
+        );
+        let Response::Generated { filepath, .. } = &out[2] else {
+            panic!("{out:?}");
+        };
+        let content = std::fs::read_to_string(filepath).unwrap();
+        assert!(content.contains(r#"RENAME COLUMN "name" TO "title""#), "{content}");
+        assert!(content.contains(r#"// decision: {"RenameColumn""#), "{content}");
+    }
+
+    #[tokio::test]
+    async fn generate_refuses_open_questions() {
+        let out = session(&[hello(), json!({"type": "plan"})]).await;
+        let hash = planned(&out[1]).plan_hash.clone();
+        let out = session(&[
+            hello(),
+            json!({"type": "generate", "name": "x", "plan_hash": hash, "migration_dir": "."}),
+        ])
+        .await;
+        assert!(
+            matches!(&out[1], Response::Error { message } if message.contains("Open questions")),
+            "{out:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn protocol_mismatch_rejected() {
+        let out = session(&[json!({"type": "hello", "protocol": 999})]).await;
+        assert!(
+            matches!(&out[..], [Response::Error { message }] if message.contains("999")),
+            "{out:?}"
+        );
     }
 }

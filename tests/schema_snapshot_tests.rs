@@ -163,3 +163,38 @@ async fn snapshot_round_trip() -> Result<(), DbErr> {
     ctx.delete().await;
     Ok(())
 }
+
+/// Plan from empty DB, render, run; plan again must be empty.
+#[sea_orm_macros::test]
+#[cfg(feature = "schema-sync")]
+async fn rendered_plan_round_trip() -> Result<(), DbErr> {
+    let ctx = TestContext::new("rendered_plan_round_trip").await;
+    let db = &ctx.db;
+    let builder = builder(db);
+    let current = sea_orm::current_namespace(db).await?;
+    let entities = sea_orm::scan_entities(&builder, current.as_deref());
+    let opts = builder.scan_options();
+    let none = Default::default();
+
+    let live = sea_orm::scan_database(db, &entities, &opts).await?;
+    let plan = sea_orm::plan(&live, &entities, &Default::default(), &none)?;
+    assert!(plan.is_complete(), "{:?}", plan.questions);
+    let backend = db.get_database_backend();
+    let stmts = sea_orm::render(&plan.operations, backend, current.as_deref())?;
+    for s in stmts {
+        db.execute_raw(s.stmt).await?;
+    }
+
+    let live = sea_orm::scan_database(db, &entities, &opts).await?;
+    let plan = sea_orm::plan(&live, &entities, &Default::default(), &none)?;
+    let left: Vec<_> = plan
+        .operations
+        .iter()
+        .map(|o| sea_orm::summarize(&o.op))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    pretty_assertions::assert_eq!(live, entities);
+
+    ctx.delete().await;
+    Ok(())
+}

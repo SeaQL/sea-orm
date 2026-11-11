@@ -86,53 +86,11 @@ pub fn fnv64_hex<'a>(items: impl Iterator<Item = &'a str>) -> String {
 // Entity-first data types
 // ---------------------------------------------------------------------------
 
-/// Output of `diff` — discovered schema changes, never writes anything.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct DiffData {
-    /// Human-readable summaries of each SQL statement that would be generated.
-    pub changes: Vec<String>,
-    /// Raw SQL statements that would be applied.
-    pub statements: Vec<String>,
-    /// Always-on warnings requiring manual attention.
-    pub warnings: Vec<WarningJson>,
-    /// Possible renames; each needs `--resolve` in `generate`. Their statements
-    /// are not in `statements`.
-    pub unresolved: Vec<UnresolvedJson>,
-    /// FNV64 hex digest of `statements` and `unresolved` — must be passed back to
-    /// `generate` unchanged so stale calls are rejected.
-    pub schema_hash: String,
-}
-
 /// Output of `schema` — entity-defined schema as SQL DDL, no DB connection needed.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SchemaData {
     /// SQL DDL statements for all registered entities (CREATE TABLE, CREATE TYPE, CREATE INDEX).
     pub statements: Vec<String>,
-}
-
-/// Output of `generate` — writes a migration file and updates `lib.rs`.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct GenerateData {
-    pub migration_name: String,
-    pub filepath: String,
-    pub changes: Vec<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct WarningJson {
-    pub kind: String,
-    pub message: String,
-}
-
-/// Dropped object which may have been renamed to one of `candidates`.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct UnresolvedJson {
-    /// `column`, `table` or `enum`.
-    pub kind: String,
-    /// Qualified name of dropped object, e.g. `schema.table.column`.
-    pub from: String,
-    /// New names it may have been renamed to (bare column names for columns).
-    pub candidates: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------

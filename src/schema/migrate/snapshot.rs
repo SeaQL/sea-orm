@@ -2,6 +2,7 @@
 
 use crate::{DbBackend, TableId};
 use sea_query::{ColumnDef, ColumnType, ForeignKeyAction};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Normalized model of one database schema: entity side or live side.
@@ -27,7 +28,7 @@ impl Snapshot {
 }
 
 /// Postgres enum type identity. `namespace: None` = current namespace.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct EnumId {
     pub namespace: Option<String>,
     pub name: String,

@@ -16,7 +16,7 @@ pub mod entity_cli;
 #[cfg(feature = "entity-first")]
 pub mod fs;
 #[cfg(feature = "entity-first")]
-pub mod summary;
+pub mod protocol;
 
 pub use connection::*;
 pub use manager::*;

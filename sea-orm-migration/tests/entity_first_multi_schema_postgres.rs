@@ -453,30 +453,22 @@ async fn test_discover_and_sync_create_missing_schema_from_scratch() -> Result<(
     Ok(())
 }
 
-/// Regression test: `entity diff` / `entity generate` (the CLI commands a
-/// user actually runs) go through `interpret_changes`, a completely separate
-/// code path from `ChangeSet::statements()` used by `sync()`. That path
-/// didn't know about the new schema-creation changes at all, so `entity
-/// diff` never listed "Created schema: ..." and the migration file
-/// `entity generate` writes never contained the `CREATE SCHEMA` statement —
-/// even though `sync()` itself worked. This exercises that exact path.
+/// Plan creates missing namespaces first and summarizes them.
 #[tokio::test]
 #[cfg(feature = "sqlx-postgres")]
-async fn test_interpret_changes_includes_missing_schema() -> Result<(), DbErr> {
-    use sea_orm::interpret_changes;
-    use sea_orm_migration::summary::summarize;
-
+async fn test_plan_includes_missing_schema() -> Result<(), DbErr> {
     let db = fresh_db_no_schemas("entity_first_multi_schema_interpret").await?;
 
     let builder = FullSet.register(Schema::new(db.get_database_backend()).builder());
-    let change_set = builder.discover(&db).await?;
-    let result = interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
-
-    let stmts: Vec<sea_orm::Statement> = result
-        .statements
-        .iter()
-        .map(|planned| planned.stmt.clone())
-        .collect();
+    let current = sea_orm::current_namespace(&db).await?;
+    let entities = sea_orm::scan_entities(&builder, current.as_deref());
+    let live = sea_orm::scan_database(&db, &entities, &builder.scan_options()).await?;
+    let plan = sea_orm::plan(&live, &entities, &Default::default(), &Default::default())?;
+    let stmts: Vec<sea_orm::Statement> =
+        sea_orm::render(&plan.operations, db.get_database_backend(), current.as_deref())?
+            .into_iter()
+            .map(|s| s.stmt)
+            .collect();
     let sql_all: String = stmts
         .iter()
         .map(|s| s.sql.clone())
@@ -484,29 +476,30 @@ async fn test_interpret_changes_includes_missing_schema() -> Result<(), DbErr> {
         .join(" ");
     assert!(
         sql_all.contains(r#"CREATE SCHEMA IF NOT EXISTS "entity_first_schema_a""#),
-        "interpret_changes() must include CREATE SCHEMA for schema_a: {sql_all}"
+        "{sql_all}"
     );
     assert!(
         sql_all.contains(r#"CREATE SCHEMA IF NOT EXISTS "entity_first_schema_b""#),
-        "interpret_changes() must include CREATE SCHEMA for schema_b: {sql_all}"
+        "{sql_all}"
     );
     assert!(
         stmts
             .first()
             .is_some_and(|s| s.sql.to_uppercase().contains("CREATE SCHEMA")),
-        "CREATE SCHEMA must be the first statement, got: {:?}",
-        stmts.iter().map(|s| &s.sql).collect::<Vec<_>>()
+        "CREATE SCHEMA must be the first statement, got: {sql_all}"
     );
 
-    let changes = summarize(&stmts);
-    assert!(
-        changes.contains(&"Created schema: entity_first_schema_a".to_string()),
-        "the 'Changes' summary shown by `entity diff` must list the schema creation, got: {changes:?}"
-    );
-    assert!(
-        changes.contains(&"Created schema: entity_first_schema_b".to_string()),
-        "got: {changes:?}"
-    );
+    let changes: Vec<String> = plan
+        .operations
+        .iter()
+        .map(|o| sea_orm::summarize(&o.op))
+        .collect();
+    for ns in ["entity_first_schema_a", "entity_first_schema_b"] {
+        assert!(
+            changes.contains(&format!("Create namespace `{ns}`")),
+            "{changes:?}"
+        );
+    }
 
     Ok(())
 }

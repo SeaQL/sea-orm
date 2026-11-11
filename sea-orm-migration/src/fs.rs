@@ -38,7 +38,7 @@ fn write_migration_file(
     meta: &MigrationMetadata<'_>,
 ) -> Result<PathBuf, Box<dyn Error>> {
     let filepath = get_full_migration_dir(migration_dir).join(format!("{migration_name}.rs"));
-    println!("Creating migration file `{}`", filepath.display());
+    eprintln!("Creating migration file `{}`", filepath.display());
     let content = render_migration_file(stmts, meta);
     fs::write(&filepath, content.as_bytes())?;
     Ok(filepath)
@@ -46,7 +46,7 @@ fn write_migration_file(
 
 fn update_migrator(migration_dir: &str, migration_name: &str) -> Result<(), Box<dyn Error>> {
     let migrator_filepath = get_migrator_filepath(migration_dir);
-    println!(
+    eprintln!(
         "Adding migration `{migration_name}` to `{}`",
         migrator_filepath.display()
     );
