@@ -7,6 +7,8 @@ pub mod entity;
 #[cfg(feature = "codegen")]
 pub mod generate;
 pub mod migrate;
+#[cfg(feature = "cli")]
+pub mod session;
 pub mod subprocess;
 
 #[cfg(feature = "codegen")]

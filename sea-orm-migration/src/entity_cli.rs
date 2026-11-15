@@ -453,7 +453,7 @@ where
 
     // Handle commands that don't need a DB connection first.
     if let Some(Commands::Schema { database_backend }) = cli.command {
-        let meta = build_meta(&migrator, None);
+        let meta = build_meta(&migrator);
         match run_schema(entity_set, &database_backend) {
             Ok(data) => println!(
                 "{}",
@@ -533,12 +533,12 @@ where
     let db = match connect().await {
         Ok(db) => db,
         Err(e) => {
-            let meta = build_meta(&migrator, None);
+            let meta = build_meta(&migrator);
             emit_err::<()>(meta, e);
             std::process::exit(1);
         }
     };
-    let meta = build_meta(&migrator, None);
+    let meta = build_meta(&migrator);
     macro_rules! respond {
         ($fut:expr) => {
             match $fut.await {
@@ -595,11 +595,10 @@ fn run_schema<E: EntitySet>(
     Ok(SchemaData { statements })
 }
 
-fn build_meta<M: MigratorTraitSelf>(migrator: &M, schema_hash: Option<String>) -> ApiMeta {
+fn build_meta<M: MigratorTraitSelf>(migrator: &M) -> ApiMeta {
     ApiMeta {
         version: VERSION.to_string(),
         migrations_hash: Some(migrator.migrations_hash()),
-        schema_hash,
     }
 }
 

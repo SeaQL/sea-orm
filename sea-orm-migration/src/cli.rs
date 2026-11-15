@@ -215,7 +215,6 @@ fn migrator_meta<M: MigratorTraitSelf>(migrator: &M) -> ApiMeta {
     ApiMeta {
         version: VERSION.to_string(),
         migrations_hash: Some(migrator.migrations_hash()),
-        schema_hash: None,
     }
 }
 

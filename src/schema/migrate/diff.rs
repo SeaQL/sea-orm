@@ -36,6 +36,7 @@ pub struct Diff {
     pub changes: Vec<Change>,
 }
 
+#[allow(clippy::large_enum_variant)] // short-lived; boxing tables not worth it
 #[derive(Debug, Clone, PartialEq)]
 pub enum Change {
     NamespaceAdded(String),

@@ -222,12 +222,9 @@ pub struct EntitySyncArgs {
     #[arg(long, help = "Name for the generated migration (e.g. add_users)")]
     pub name: Option<String>,
 
-    /// Pre-supply rename decisions: `from:to`, e.g. `table.old_col:new_col`,
-    /// `schema.old_table:schema.new_table` or `old_enum:new_enum`.
-    /// May be repeated. If any unresolved change is not covered by a
-    /// --rename flag the command will exit with an error.
-    #[arg(long = "rename", value_name = "FROM:TO")]
-    pub renames: Vec<String>,
+    /// Answers from a previous run (printed after questions). Non-interactive: open questions are an error.
+    #[arg(long, value_name = "FILE")]
+    pub decisions: Option<String>,
 
     /// Skip the Y/n confirmation prompt and generate the migration immediately.
     #[arg(long, default_value_t = false)]

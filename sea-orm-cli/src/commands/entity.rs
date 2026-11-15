@@ -4,62 +4,127 @@ use std::error::Error;
 use std::io;
 
 use colored::Colorize;
+use serde_json::Value;
 
 use crate::cli::EntitySyncArgs;
-use crate::commands::subprocess::{
-    DiffData, GenerateData, SchemaData, manifest_path, run_subprocess_json,
-};
+use crate::commands::session::{Decisions, Generated, Planned, QuestionView, Session};
+use crate::commands::subprocess::{SchemaData, cargo_run, manifest_path, run_subprocess_json};
 
-pub fn run_entity_sync(args: &EntitySyncArgs) -> Result<(), Box<dyn Error>> {
+type BoxErr = Box<dyn Error>;
+
+pub fn run_entity_sync(args: &EntitySyncArgs) -> Result<(), BoxErr> {
     let manifest = manifest_path(&args.dir);
-    let database_url = args.database_url.as_deref();
-    let database_schema = args.database_schema.as_deref();
-
-    let diff_args = ["diff"];
-
-    let (_, diff) =
-        run_subprocess_json::<DiffData>(&manifest, &diff_args, database_url, database_schema)
-            .map_err(|e| format!("diff failed: {e}"))?;
-
-    let plan = match run_sync(diff, args)? {
-        SyncDecision::Quit => {
-            println!("{}", "Aborted.".yellow());
-            return Ok(());
-        }
-        SyncDecision::Generate(plan) => plan,
-    };
-
-    let migration_dir = &args.migration_dir;
-    let mut gen_args = vec![
-        "generate".to_string(),
-        plan.migration_name,
-        format!("--migration-dir={migration_dir}"),
-        format!("--schema-hash={}", plan.schema_hash),
-    ];
-    for (idx, choice) in &plan.resolutions {
-        let choice = choice.map_or("drop".to_owned(), |k| k.to_string());
-        gen_args.push(format!("--resolve={idx}:{choice}"));
-    }
-    for idx in &plan.excluded_statements {
-        gen_args.push(format!("--exclude={idx}"));
-    }
-
-    let gen_args_ref: Vec<&str> = gen_args.iter().map(String::as_str).collect();
-
-    let (_, result) = run_subprocess_json::<GenerateData>(
+    let cmd = cargo_run(
         &manifest,
-        &gen_args_ref,
-        database_url,
-        database_schema,
-    )
-    .map_err(|e| format!("generate failed: {e}"))?;
-
-    print_generate_result(&result);
-
+        &["session"],
+        args.database_url.as_deref(),
+        args.database_schema.as_deref(),
+    );
+    let mut session = Session::spawn(cmd)?;
+    let generated = sync(&mut session, args)?;
+    session.shutdown()?;
+    if let Some(g) = generated {
+        print_generated(&g);
+    }
     Ok(())
 }
 
-pub fn run_entity_schema(dir: &str, database_backend: &str) -> Result<(), Box<dyn Error>> {
+/// Question loop, review, name, generate. `None` when nothing to do or user quits.
+fn sync(session: &mut Session, args: &EntitySyncArgs) -> Result<Option<Generated>, BoxErr> {
+    let from_file = args.decisions.is_some();
+    let mut decisions = match &args.decisions {
+        Some(p) => serde_json::from_str(&std::fs::read_to_string(p)?)
+            .map_err(|e| format!("invalid decisions file {p}: {e}"))?,
+        None => Decisions::default(),
+    };
+    let mut planned = session.plan(&decisions, &[])?;
+    if !planned.stale_answers.is_empty() {
+        return Err(format!(
+            "decisions match no current question (entities or database changed):\n  {}",
+            join_json(&planned.stale_answers)
+        )
+        .into());
+    }
+    while let Some(q) = planned.questions.first() {
+        if from_file {
+            let open: Vec<&str> = planned
+                .questions
+                .iter()
+                .map(|q| q.prompt.as_str())
+                .collect();
+            return Err(format!(
+                "decisions file leaves questions open:\n  {}",
+                open.join("\n  ")
+            )
+            .into());
+        }
+        let choice = ask(q)?;
+        decisions.answers.push((q.id.clone(), choice));
+        planned = session.plan(&decisions, &[])?;
+    }
+    if !from_file && !decisions.answers.is_empty() {
+        println!();
+        println!("{}", "Decisions (reuse with --decisions FILE):".bold());
+        println!("{}", serde_json::to_string(&decisions)?);
+    }
+
+    if planned.operations.is_empty() {
+        print_warnings(&planned);
+        println!(
+            "{}",
+            "No schema changes detected. Nothing to migrate.".green()
+        );
+        return Ok(None);
+    }
+    print_plan(&planned);
+
+    let mut excluded = Vec::new();
+    if args.review_all {
+        let Some(rejected) = review(&planned)? else {
+            return Ok(aborted());
+        };
+        if !rejected.is_empty() {
+            excluded = rejected;
+            planned = session.plan(&decisions, &excluded)?;
+            if planned.operations.is_empty() {
+                println!("{}", "Every change excluded. Nothing to migrate.".yellow());
+                return Ok(None);
+            }
+            print_plan(&planned);
+        }
+    }
+
+    let name = match &args.name {
+        Some(n) => n.clone(),
+        None => {
+            let input = read_line(&format!("{}", "Migration name (e.g. add_users): ".bold()))?;
+            if input.is_empty() {
+                return Err("migration name cannot be empty".into());
+            }
+            input
+        }
+    };
+    if !args.no_confirm {
+        let input = read_line(&format!(
+            "{}",
+            format!("Generate migration '{name}'? [Y/n]: ").bold()
+        ))?;
+        if matches!(input.to_lowercase().as_str(), "n" | "no") {
+            return Ok(aborted());
+        }
+    }
+    session
+        .generate(
+            &name,
+            &decisions,
+            &excluded,
+            &planned.plan_hash,
+            &args.migration_dir,
+        )
+        .map(Some)
+}
+
+pub fn run_entity_schema(dir: &str, database_backend: &str) -> Result<(), BoxErr> {
     let manifest = manifest_path(dir);
     let backend_arg = format!("--database-backend={database_backend}");
     let args = ["schema", backend_arg.as_str()];
@@ -71,198 +136,94 @@ pub fn run_entity_schema(dir: &str, database_backend: &str) -> Result<(), Box<dy
     Ok(())
 }
 
-pub fn run_entity_init(_dir: &str) -> Result<(), Box<dyn Error>> {
+pub fn run_entity_init(_dir: &str) -> Result<(), BoxErr> {
     println!("Entity crate scaffolding is not yet implemented.");
     Ok(())
 }
 
-/// Everything `generate` needs once the user has settled every open question.
-#[derive(Debug)]
-struct GeneratePlan {
-    schema_hash: String,
-    migration_name: String,
-    /// Per `diff.unresolved` index: chosen candidate, `None` for drop.
-    resolutions: Vec<(usize, Option<usize>)>,
-    excluded_statements: Vec<usize>,
-}
-
-enum SyncDecision {
-    Quit,
-    Generate(GeneratePlan),
-}
-
-fn run_sync(diff: DiffData, args: &EntitySyncArgs) -> Result<SyncDecision, Box<dyn Error>> {
-    if diff.statements.is_empty() && diff.unresolved.is_empty() {
-        println!(
-            "{}",
-            "No schema changes detected. Nothing to migrate.".green()
-        );
-        return Ok(SyncDecision::Quit);
-    }
-
-    println!("{}", format!("Changes ({}):", diff.changes.len()).bold());
-    for change in &diff.changes {
-        println!("  {} {change}", "-".yellow());
-    }
-
+fn print_plan(planned: &Planned) {
     println!();
     println!(
         "{}",
-        format!("SQL statements ({}):", diff.statements.len()).bold()
+        format!("Changes ({}):", planned.operations.len()).bold()
     );
-    for stmt in &diff.statements {
-        println!("  {}", stmt.dimmed());
-    }
-
-    if !diff.warnings.is_empty() {
-        println!();
-        println!(
-            "{}",
-            format!("Warnings ({}):", diff.warnings.len())
-                .yellow()
-                .bold()
-        );
-        for w in &diff.warnings {
-            println!("  {} {}", format!("[{}]", w.kind).yellow(), w.message);
-        }
-    }
-
-    let mut rename_map = std::collections::HashMap::new();
-    for flag in &args.renames {
-        let (from, to) = flag
-            .split_once(':')
-            .filter(|(from, to)| !from.is_empty() && !to.is_empty())
-            .ok_or_else(|| format!("invalid --rename value '{flag}': expected from:to"))?;
-        rename_map.insert(from, to);
-    }
-
-    if !diff.unresolved.is_empty() {
-        println!();
-        println!(
-            "{}",
-            format!("Possible renames ({}):", diff.unresolved.len())
-                .yellow()
-                .bold()
-        );
-    }
-
-    let mut resolutions = Vec::new();
-    for (idx, unresolved) in diff.unresolved.iter().enumerate() {
-        let choice = if let Some(&to) = rename_map.get(unresolved.from.as_str()) {
-            let k = unresolved
-                .candidates
-                .iter()
-                .position(|c| c == to)
-                .ok_or_else(|| {
-                    format!(
-                        "--rename {}:{to} is invalid: '{to}' is not among the candidates: {}",
-                        unresolved.from,
-                        unresolved.candidates.join(", ")
-                    )
-                })?;
-            Some(k)
-        } else if !args.renames.is_empty() {
-            return Err(format!(
-                "unresolved {} {} (candidates: {}): provide --rename={}:<new>",
-                unresolved.kind,
-                unresolved.from,
-                unresolved.candidates.join(", "),
-                unresolved.from,
-            )
-            .into());
+    for op in &planned.operations {
+        if op.destructive {
+            println!("  {} {}", "-".red(), op.summary.red());
         } else {
-            println!(
-                "  {} {} was removed.",
-                unresolved.kind,
-                format!("'{}'", unresolved.from).yellow()
-            );
-            println!("  {}", "Renamed to:".bold());
-            for (i, c) in unresolved.candidates.iter().enumerate() {
-                println!("    {}) {}", i + 1, c.cyan());
-            }
-            println!(
-                "    {}) {}",
-                (unresolved.candidates.len() + 1).to_string().red(),
-                "none (drop it, create candidates)".red()
-            );
-            prompt_rename_choice(unresolved.candidates.len())?
-        };
-        resolutions.push((idx, choice));
-    }
-
-    let excluded_statements = if args.review_all {
-        let Some(excluded) = run_change_review(&diff)? else {
-            return Ok(SyncDecision::Quit);
-        };
-        excluded
-    } else {
-        Vec::new()
-    };
-
-    let migration_name = match args.name.as_deref() {
-        Some(n) => n.to_string(),
-        None => {
-            print!("{}", "Migration name (e.g. add_users): ".bold());
-            io::Write::flush(&mut io::stdout())?;
-            let mut input = String::new();
-            io::BufRead::read_line(&mut io::stdin().lock(), &mut input)?;
-            let input = input.trim().to_string();
-            if input.is_empty() {
-                return Err("migration name cannot be empty".into());
-            }
-            input
+            println!("  {} {}", "+".green(), op.summary);
         }
-    };
-
-    if !args.no_confirm {
-        print!(
-            "{}",
-            format!("Generate migration '{migration_name}'? [Y/n]: ").bold()
-        );
-        io::Write::flush(&mut io::stdout())?;
-        let mut input = String::new();
-        io::BufRead::read_line(&mut io::stdin().lock(), &mut input)?;
-        let input = input.trim().to_lowercase();
-        if input == "n" || input == "no" {
-            return Ok(SyncDecision::Quit);
+        for sql in &op.sql {
+            println!("      {}", sql.dimmed());
         }
     }
-
-    Ok(SyncDecision::Generate(GeneratePlan {
-        schema_hash: diff.schema_hash,
-        migration_name,
-        resolutions,
-        excluded_statements,
-    }))
+    print_warnings(planned);
 }
 
-/// Walk every change, prompting `[y/n/b/q]` for each.
-/// Returns indices of rejected changes, `None` when the user quits.
-fn run_change_review(diff: &DiffData) -> Result<Option<Vec<usize>>, Box<dyn Error>> {
-    if diff.changes.is_empty() {
-        return Ok(Some(Vec::new()));
+fn print_warnings(planned: &Planned) {
+    if planned.warnings.is_empty() {
+        return;
     }
+    println!();
+    println!(
+        "{}",
+        format!("Warnings ({}):", planned.warnings.len())
+            .yellow()
+            .bold()
+    );
+    for w in &planned.warnings {
+        println!("  {} {}", "!".yellow(), w.message);
+    }
+}
 
+/// Chosen choice id.
+fn ask(q: &QuestionView) -> Result<Value, BoxErr> {
+    println!();
+    println!("{}", q.prompt.yellow().bold());
+    for (i, c) in q.choices.iter().enumerate() {
+        let label = if c.destructive {
+            c.label.red()
+        } else {
+            c.label.cyan()
+        };
+        println!("    {}) {label}", i + 1);
+    }
+    let n = q.choices.len();
+    loop {
+        let input = read_line(&format!("{}", format!("  Choice [1-{n}]: ").bold()))?;
+        match input.parse::<usize>() {
+            Ok(i) if (1..=n).contains(&i) => return Ok(q.choices[i - 1].id.clone()),
+            _ => println!(
+                "  {}",
+                format!("Please enter a number between 1 and {n}.").yellow()
+            ),
+        }
+    }
+}
+
+/// Walk every operation, prompting `[y/n/b/q]` for each.
+/// Returns keys of rejected operations, `None` when the user quits.
+fn review(planned: &Planned) -> Result<Option<Vec<Value>>, BoxErr> {
     println!();
     println!("{}", "Review changes:".bold());
 
-    let mut decisions: Vec<bool> = Vec::new();
-    while decisions.len() < diff.changes.len() {
-        let idx = decisions.len();
+    let ops = &planned.operations;
+    let mut accepted: Vec<bool> = Vec::new();
+    while accepted.len() < ops.len() {
+        let op = &ops[accepted.len()];
         println!();
-        println!("  {}", diff.changes[idx]);
-        println!("    {}", diff.statements[idx].dimmed());
-
-        print!("{}", "  [y]es/[n]o/[b]ack/[q]uit: ".bold());
-        io::Write::flush(&mut io::stdout())?;
-        let mut input = String::new();
-        io::BufRead::read_line(&mut io::stdin().lock(), &mut input)?;
-
-        match input.trim().to_lowercase().as_str() {
-            "y" | "yes" => decisions.push(true),
-            "n" | "no" => decisions.push(false),
+        println!("  {}", op.summary);
+        for sql in &op.sql {
+            println!("    {}", sql.dimmed());
+        }
+        match read_line(&format!("{}", "  [y]es/[n]o/[b]ack/[q]uit: ".bold()))?
+            .to_lowercase()
+            .as_str()
+        {
+            "y" | "yes" => accepted.push(true),
+            "n" | "no" => accepted.push(false),
             "b" | "back" => {
-                if decisions.pop().is_none() {
+                if accepted.pop().is_none() {
                     println!("  {}", "Nothing to go back to.".yellow());
                 }
             }
@@ -270,39 +231,40 @@ fn run_change_review(diff: &DiffData) -> Result<Option<Vec<usize>>, Box<dyn Erro
             _ => println!("  {}", "Please enter y, n, b, or q.".yellow()),
         }
     }
-
     Ok(Some(
-        decisions
-            .iter()
-            .enumerate()
-            .filter(|(_, accepted)| !**accepted)
-            .map(|(idx, _)| idx)
+        ops.iter()
+            .zip(accepted)
+            .filter(|(_, a)| !a)
+            .map(|(op, _)| op.key.clone())
             .collect(),
     ))
 }
 
-/// Candidate index, or `None` for drop
-fn prompt_rename_choice(candidates: usize) -> Result<Option<usize>, Box<dyn Error>> {
-    let drop_option = candidates + 1;
-    loop {
-        print!("{}", format!("  Choice [1-{drop_option}]: ").bold());
-        io::Write::flush(&mut io::stdout())?;
-        let mut input = String::new();
-        io::BufRead::read_line(&mut io::stdin().lock(), &mut input)?;
-        match input.trim().parse::<usize>() {
-            Ok(n) if n >= 1 && n <= candidates => return Ok(Some(n - 1)),
-            Ok(n) if n == drop_option => return Ok(None),
-            _ => {
-                println!(
-                    "  {}",
-                    format!("Please enter a number between 1 and {drop_option}.").yellow()
-                );
-            }
-        }
+/// Trimmed line from stdin; EOF is an error so loops can't spin.
+fn read_line(prompt: &str) -> Result<String, BoxErr> {
+    print!("{prompt}");
+    io::Write::flush(&mut io::stdout())?;
+    let mut input = String::new();
+    if io::BufRead::read_line(&mut io::stdin().lock(), &mut input)? == 0 {
+        return Err("stdin closed".into());
     }
+    Ok(input.trim().to_string())
 }
 
-fn print_generate_result(result: &GenerateData) {
+fn aborted() -> Option<Generated> {
+    println!("{}", "Aborted.".yellow());
+    None
+}
+
+fn join_json(values: &[Value]) -> String {
+    values
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n  ")
+}
+
+fn print_generated(result: &Generated) {
     println!();
     println!(
         "  {} {}",
@@ -316,7 +278,7 @@ fn print_generate_result(result: &GenerateData) {
             format!("Changes ({}):", result.changes.len()).bold()
         );
         for change in &result.changes {
-            println!("    {} {change}", "+".green());
+            println!("    - {change}");
         }
     }
     println!();

@@ -27,39 +27,9 @@ pub struct ApiResponse<T> {
 pub struct ApiMeta {
     pub version: String,
     pub migrations_hash: Option<String>,
-    pub schema_hash: Option<String>,
 }
 
 // --- entity-first ---
-
-#[derive(Debug, Deserialize)]
-pub struct DiffData {
-    pub changes: Vec<String>,
-    pub statements: Vec<String>,
-    pub warnings: Vec<WarningJson>,
-    pub unresolved: Vec<UnresolvedJson>,
-    pub schema_hash: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct GenerateData {
-    pub migration_name: String,
-    pub filepath: String,
-    pub changes: Vec<String>,
-}
-
-#[derive(Debug, Deserialize, Clone)]
-pub struct WarningJson {
-    pub kind: String,
-    pub message: String,
-}
-
-#[derive(Debug, Deserialize, Clone)]
-pub struct UnresolvedJson {
-    pub kind: String,
-    pub from: String,
-    pub candidates: Vec<String>,
-}
 
 /// Output of `schema` — entity-defined schema as SQL DDL, no DB connection needed.
 #[derive(Debug, Deserialize)]
@@ -143,17 +113,13 @@ impl Error for SubprocessError {}
 
 const EXPECTED_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Run `cargo run --manifest-path <manifest> -- <args>` with the given env
-/// vars, capture stdout, parse as `ApiResponse<T>`, and return the data.
-///
-/// Performs a version check on `meta.version` and returns
-/// [`SubprocessError::VersionMismatch`] if they differ.
-pub fn run_subprocess_json<T: DeserializeOwned>(
+/// `cargo run --manifest-path <manifest> -- <args>`; stderr inherited, warnings silenced.
+pub fn cargo_run(
     manifest: &str,
     args: &[&str],
     env_database_url: Option<&str>,
     env_database_schema: Option<&str>,
-) -> Result<(ApiMeta, T), SubprocessError> {
+) -> Command {
     let mut cmd = Command::new("cargo");
     cmd.args(["run", "--manifest-path", manifest, "--"]);
     cmd.args(args);
@@ -167,18 +133,29 @@ pub fn run_subprocess_json<T: DeserializeOwned>(
         cmd.env("DATABASE_SCHEMA", schema);
     }
 
-    if true {
-        // Append to any existing RUSTFLAGS rather than clobbering them
-        let existing = std::env::var("RUSTFLAGS").unwrap_or_default();
-        let new_flags = if existing.is_empty() {
-            "-A warnings".to_string()
-        } else {
-            format!("{existing} -A warnings")
-        };
-        cmd.env("RUSTFLAGS", new_flags);
-    }
+    // Append to any existing RUSTFLAGS rather than clobbering them
+    let existing = std::env::var("RUSTFLAGS").unwrap_or_default();
+    let new_flags = if existing.is_empty() {
+        "-A warnings".to_string()
+    } else {
+        format!("{existing} -A warnings")
+    };
+    cmd.env("RUSTFLAGS", new_flags);
+    cmd
+}
 
-    let output = cmd
+/// Run `cargo run --manifest-path <manifest> -- <args>` with the given env
+/// vars, capture stdout, parse as `ApiResponse<T>`, and return the data.
+///
+/// Performs a version check on `meta.version` and returns
+/// [`SubprocessError::VersionMismatch`] if they differ.
+pub fn run_subprocess_json<T: DeserializeOwned>(
+    manifest: &str,
+    args: &[&str],
+    env_database_url: Option<&str>,
+    env_database_schema: Option<&str>,
+) -> Result<(ApiMeta, T), SubprocessError> {
+    let output = cargo_run(manifest, args, env_database_url, env_database_schema)
         .output()
         .map_err(|e| SubprocessError::Spawn(e.to_string()))?;
 

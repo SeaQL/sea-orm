@@ -4,6 +4,8 @@ pub mod common;
 
 use active_enum::Entity as ActiveEnumEntity;
 pub use common::{TestContext, features::*, setup::*};
+#[cfg(feature = "schema-sync")]
+use common::Migrate;
 use pretty_assertions::assert_eq;
 #[cfg(feature = "sqlx-postgres")]
 use sea_orm::QueryTrait;
@@ -57,7 +59,7 @@ async fn active_enum_schema_sync_test() -> Result<(), DbErr> {
     schema_builder.apply(db).await?;
 
     #[cfg(feature = "schema-sync")]
-    schema_builder.sync(db).await?;
+    schema_builder.migrate(db).await?;
 
     insert_active_enum(&ctx.db).await?;
     #[cfg(feature = "sqlx-postgres")]

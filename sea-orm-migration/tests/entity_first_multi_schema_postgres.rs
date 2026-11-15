@@ -1,15 +1,19 @@
-//! Regression tests for entity-first `discover`/`sync` across multiple
-//! non-default PostgreSQL schemas. `SchemaBuilder::discover` only ever
-//! queried the connection's current schema, so every entity pinned to a
-//! `schema_name` other than `public` was reported as missing on every run —
-//! `sync` would try (and fail) to re-create it, and `discover` could never
-//! see real diffs (added columns, etc.) for tables living outside `public`.
+//! Entity-first planning across multiple non-default PostgreSQL schemas:
+//! tables outside `public` must be seen, diffed, moved and protected.
 //!
 //! Requires a real PostgreSQL connection via `DATABASE_URL`, since SQLite has
 //! no concept of multiple schemas.
 
 use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbErr, Schema};
 use sea_orm_migration::{EntitySet, SchemaBuilder};
+
+#[path = "common/plan.rs"]
+mod plan;
+use plan::{apply_plan, plan_builder};
+
+fn builder(db: &DatabaseConnection) -> SchemaBuilder {
+    Schema::new(db.get_database_backend()).builder()
+}
 
 // ---------------------------------------------------------------------------
 // Entities
@@ -257,40 +261,29 @@ async fn table_exists_in_schema(
 // Tests
 // ---------------------------------------------------------------------------
 
-/// `discover` on an empty (but schema-created) database must propose creating
-/// every table, each qualified with its entity's own `schema_name`.
+/// Plan on an empty (but schema-created) database creates every table,
+/// each qualified with its entity's own `schema_name`.
 #[tokio::test]
 #[cfg(feature = "sqlx-postgres")]
-async fn test_discover_multi_schema_creates_tables_in_correct_schemas() -> Result<(), DbErr> {
+async fn test_plan_creates_tables_in_correct_schemas() -> Result<(), DbErr> {
     let db = fresh_multi_schema_db("entity_first_multi_schema_discover").await?;
 
-    let builder = FullSet.register(Schema::new(db.get_database_backend()).builder());
-    let change_set = builder.discover(&db).await?;
-    let stmts = change_set.statements();
-
-    let creates: Vec<_> = stmts
+    let planned = plan_builder(&db, &FullSet.register(builder(&db)), &Default::default()).await?;
+    let creates = planned
+        .sql
         .iter()
-        .filter(|s| s.sql.to_uppercase().contains("CREATE TABLE"))
-        .collect();
-    assert_eq!(
-        creates.len(),
-        3,
-        "should create widget + gadget + thing, got: {:?}",
-        stmts.iter().map(|s| &s.sql).collect::<Vec<_>>()
-    );
+        .filter(|s| s.to_uppercase().contains("CREATE TABLE"))
+        .count();
+    assert_eq!(creates, 3, "widget + gadget + thing: {:?}", planned.sql);
 
-    let sql_all: String = stmts
-        .iter()
-        .map(|s| s.sql.clone())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let sql_all = planned.sql.join(" ");
     assert!(
         sql_all.contains(r#""entity_first_schema_a"."widget""#),
-        "widget should be qualified with schema_a: {sql_all}"
+        "{sql_all}"
     );
     assert!(
         sql_all.contains(r#""entity_first_schema_b"."gadget""#),
-        "gadget should be qualified with schema_b: {sql_all}"
+        "{sql_all}"
     );
     assert!(
         sql_all.contains(r#""thing""#) && !sql_all.contains(r#"."thing""#),
@@ -300,150 +293,79 @@ async fn test_discover_multi_schema_creates_tables_in_correct_schemas() -> Resul
     Ok(())
 }
 
-/// Regression test: syncing an entity set spanning multiple non-default
-/// schemas twice must not fail with "relation already exists" — the second
-/// sync must correctly see the first sync's tables regardless of schema.
+/// Applying a multi-schema plan twice: second plan sees the first's tables.
 #[tokio::test]
 #[cfg(feature = "sqlx-postgres")]
-async fn test_sync_multi_schema_twice_is_idempotent() -> Result<(), DbErr> {
+async fn test_apply_multi_schema_twice_is_idempotent() -> Result<(), DbErr> {
     let db = fresh_multi_schema_db("entity_first_multi_schema_sync").await?;
 
-    FullSet
-        .register(Schema::new(db.get_database_backend()).builder())
-        .sync(&db)
-        .await?;
-
-    // Must not error with "relation already exists" for the schema_a/schema_b tables.
-    FullSet
-        .register(Schema::new(db.get_database_backend()).builder())
-        .sync(&db)
-        .await?;
+    apply_plan(&db, &FullSet.register(builder(&db))).await?;
+    let second = apply_plan(&db, &FullSet.register(builder(&db))).await?;
+    assert!(second.sql.is_empty(), "{:?}", second.sql);
 
     assert!(table_exists_in_schema(&db, "entity_first_schema_a", "widget").await?);
     assert!(table_exists_in_schema(&db, "entity_first_schema_b", "gadget").await?);
     assert!(table_exists_in_schema(&db, "public", "thing").await?);
 
-    // A subsequent discover should now see no diff at all.
-    let builder = FullSet.register(Schema::new(db.get_database_backend()).builder());
-    let change_set = builder.discover(&db).await?;
-    let stmts = change_set.statements();
-    assert!(
-        stmts.is_empty(),
-        "no changes expected after two syncs, got: {:?}",
-        stmts.iter().map(|s| &s.sql).collect::<Vec<_>>()
-    );
-
     Ok(())
 }
 
-/// A column added to an entity pinned to a non-default schema must be
-/// detected as an `ADD COLUMN` against the existing table, not as a brand
-/// new `CREATE TABLE` (which is what happens if discovery can't see the
-/// table because it only looked in the default schema).
+/// Column added to an entity in a non-default schema is `ADD COLUMN`, not `CREATE TABLE`.
 #[tokio::test]
 #[cfg(feature = "sqlx-postgres")]
-async fn test_discover_detects_added_column_in_non_default_schema() -> Result<(), DbErr> {
+async fn test_plan_detects_added_column_in_non_default_schema() -> Result<(), DbErr> {
     let db = fresh_multi_schema_db("entity_first_multi_schema_column").await?;
+    builder(&db).register(widget_v1::Entity).apply(&db).await?;
 
-    Schema::new(db.get_database_backend())
-        .builder()
-        .register(widget_v1::Entity)
-        .sync(&db)
-        .await?;
-
-    let builder = FullSetV2.register(Schema::new(db.get_database_backend()).builder());
-    let change_set = builder.discover(&db).await?;
-    let stmts = change_set.statements();
-
-    let sql_all: String = stmts
-        .iter()
-        .map(|s| s.sql.clone())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let planned = plan_builder(&db, &FullSetV2.register(builder(&db)), &Default::default()).await?;
+    let sql_all = planned.sql.join(" ");
     assert!(
-        sql_all.to_uppercase().contains("ADD COLUMN") && sql_all.contains("description"),
-        "should ADD COLUMN description on the existing schema_a.widget, got: {sql_all}"
+        sql_all.contains("ADD COLUMN") && sql_all.contains("description"),
+        "should ADD COLUMN description on schema_a.widget: {sql_all}"
     );
     assert!(
-        !stmts
+        !planned
+            .sql
             .iter()
-            .any(|s| s.sql.to_uppercase().contains("CREATE TABLE") && s.sql.contains("widget")),
-        "widget must not be re-created, only altered: {sql_all}"
+            .any(|s| s.contains("CREATE TABLE") && s.contains("widget")),
+        "widget must not be re-created: {sql_all}"
     );
 
     Ok(())
 }
 
-/// Two entities that share a table name but live in different schemas must
-/// not be conflated by discovery — each is diffed against its own schema's
-/// table, so a synced pair produces no spurious diff.
+/// Same table name in two schemas: each diffed against its own, no spurious diff.
 #[tokio::test]
 #[cfg(feature = "sqlx-postgres")]
-async fn test_discover_no_cross_schema_name_collision() -> Result<(), DbErr> {
+async fn test_plan_no_cross_schema_name_collision() -> Result<(), DbErr> {
     let db = fresh_multi_schema_db("entity_first_multi_schema_collision").await?;
-
-    CollisionSet
-        .register(Schema::new(db.get_database_backend()).builder())
-        .sync(&db)
-        .await?;
+    CollisionSet.register(builder(&db)).apply(&db).await?;
 
     assert!(table_exists_in_schema(&db, "entity_first_schema_a", "widget").await?);
     assert!(table_exists_in_schema(&db, "entity_first_schema_b", "widget").await?);
 
-    let builder = CollisionSet.register(Schema::new(db.get_database_backend()).builder());
-    let change_set = builder.discover(&db).await?;
-    let stmts = change_set.statements();
-    assert!(
-        stmts.is_empty(),
-        "same-named tables in different schemas must not produce a spurious diff, got: {:?}",
-        stmts.iter().map(|s| &s.sql).collect::<Vec<_>>()
-    );
+    let planned = plan_builder(
+        &db,
+        &CollisionSet.register(builder(&db)),
+        &Default::default(),
+    )
+    .await?;
+    assert!(planned.sql.is_empty(), "{:?}", planned.sql);
+    assert!(planned.plan.is_complete(), "{:?}", planned.plan.questions);
 
     Ok(())
 }
 
-/// Regression test: `discover`/`sync` must provision a missing non-default
-/// PostgreSQL schema themselves — `entity schema` / `discover` previously
-/// never emitted `CREATE SCHEMA`, so `sync` on a brand new database (where
-/// the target schema doesn't exist yet) failed with
-/// `ERROR: schema "entity_first_schema_a" does not exist`.
+/// Missing non-default schemas are created first, then their tables.
 #[tokio::test]
 #[cfg(feature = "sqlx-postgres")]
-async fn test_discover_and_sync_create_missing_schema_from_scratch() -> Result<(), DbErr> {
+async fn test_plan_creates_missing_schema_from_scratch() -> Result<(), DbErr> {
     let db = fresh_db_no_schemas("entity_first_multi_schema_missing_schema").await?;
 
     assert!(!schema_exists(&db, "entity_first_schema_a").await?);
     assert!(!schema_exists(&db, "entity_first_schema_b").await?);
 
-    let builder = FullSet.register(Schema::new(db.get_database_backend()).builder());
-    let change_set = builder.discover(&db).await?;
-    let stmts = change_set.statements();
-    assert!(
-        stmts
-            .first()
-            .is_some_and(|s| s.sql.to_uppercase().contains("CREATE SCHEMA")),
-        "discover should lead with CREATE SCHEMA statements, got: {:?}",
-        stmts.iter().map(|s| &s.sql).collect::<Vec<_>>()
-    );
-    let sql_all: String = stmts
-        .iter()
-        .map(|s| s.sql.clone())
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(
-        sql_all.contains(r#"CREATE SCHEMA IF NOT EXISTS "entity_first_schema_a""#),
-        "should create schema_a: {sql_all}"
-    );
-    assert!(
-        sql_all.contains(r#"CREATE SCHEMA IF NOT EXISTS "entity_first_schema_b""#),
-        "should create schema_b: {sql_all}"
-    );
-
-    // Must not error with "schema does not exist".
-    FullSet
-        .register(Schema::new(db.get_database_backend()).builder())
-        .sync(&db)
-        .await?;
+    apply_plan(&db, &FullSet.register(builder(&db))).await?;
 
     assert!(schema_exists(&db, "entity_first_schema_a").await?);
     assert!(schema_exists(&db, "entity_first_schema_b").await?);
@@ -459,21 +381,8 @@ async fn test_discover_and_sync_create_missing_schema_from_scratch() -> Result<(
 async fn test_plan_includes_missing_schema() -> Result<(), DbErr> {
     let db = fresh_db_no_schemas("entity_first_multi_schema_interpret").await?;
 
-    let builder = FullSet.register(Schema::new(db.get_database_backend()).builder());
-    let current = sea_orm::current_namespace(&db).await?;
-    let entities = sea_orm::scan_entities(&builder, current.as_deref());
-    let live = sea_orm::scan_database(&db, &entities, &builder.scan_options()).await?;
-    let plan = sea_orm::plan(&live, &entities, &Default::default(), &Default::default())?;
-    let stmts: Vec<sea_orm::Statement> =
-        sea_orm::render(&plan.operations, db.get_database_backend(), current.as_deref())?
-            .into_iter()
-            .map(|s| s.stmt)
-            .collect();
-    let sql_all: String = stmts
-        .iter()
-        .map(|s| s.sql.clone())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let planned = plan_builder(&db, &FullSet.register(builder(&db)), &Default::default()).await?;
+    let sql_all = planned.sql.join(" ");
     assert!(
         sql_all.contains(r#"CREATE SCHEMA IF NOT EXISTS "entity_first_schema_a""#),
         "{sql_all}"
@@ -483,13 +392,15 @@ async fn test_plan_includes_missing_schema() -> Result<(), DbErr> {
         "{sql_all}"
     );
     assert!(
-        stmts
+        planned
+            .sql
             .first()
-            .is_some_and(|s| s.sql.to_uppercase().contains("CREATE SCHEMA")),
+            .is_some_and(|s| s.to_uppercase().contains("CREATE SCHEMA")),
         "CREATE SCHEMA must be the first statement, got: {sql_all}"
     );
 
-    let changes: Vec<String> = plan
+    let changes: Vec<String> = planned
+        .plan
         .operations
         .iter()
         .map(|o| sea_orm::summarize(&o.op))
@@ -504,169 +415,102 @@ async fn test_plan_includes_missing_schema() -> Result<(), DbErr> {
     Ok(())
 }
 
-/// Regression test: renaming an entity's `schema_name` (schema_a -> schema_b)
-/// leaves a table behind that no registered entity references anymore.
-/// Dangerous discovery must scan every schema in the database — not just
-/// ones a *current* entity references — so it can still find and flag that
-/// orphan for a DROP TABLE.
+/// Entity's `schema_name` changed (schema_a -> schema_b): asked as a move;
+/// answered unrelated, schema_a's copy is an orphan and dropped. Every schema
+/// is scanned, not just ones current entities reference.
 #[tokio::test]
 #[cfg(feature = "sqlx-postgres")]
-async fn test_discover_dangerous_detects_orphan_after_schema_rename() -> Result<(), DbErr> {
-    use sea_orm::interpret_changes;
-
+async fn test_plan_detects_orphan_after_schema_rename() -> Result<(), DbErr> {
     let db = fresh_multi_schema_db("entity_first_multi_schema_rename").await?;
+    builder(&db).register(widget_v1::Entity).apply(&db).await?;
 
-    // widget starts out in schema_a.
-    Schema::new(db.get_database_backend())
-        .builder()
-        .register(widget_v1::Entity)
-        .sync(&db)
-        .await?;
-    assert!(table_exists_in_schema(&db, "entity_first_schema_a", "widget").await?);
+    let target = builder(&db).register(widget_in_schema_b::Entity);
+    let planned = plan_builder(&db, &target, &Default::default()).await?;
+    assert_eq!(
+        planned.plan.questions.len(),
+        1,
+        "{:?}",
+        planned.plan.questions
+    );
 
-    // The entity now points at schema_b instead (same table name, simulating
-    // a `schema_name` rename) — schema_a's copy is no longer referenced by
-    // any entity.
-    let builder = Schema::new(db.get_database_backend())
-        .builder()
-        .register(widget_in_schema_b::Entity);
-    let change_set = builder.discover(&db).await?;
-    let result = interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
-    let sql_all: String = result
-        .statements
-        .iter()
-        .map(|planned| planned.stmt.sql.clone())
-        .collect::<Vec<_>>()
-        .join(" ");
-
+    let unrelated = plan_builder(&db, &target, &planned.unrelated()).await?;
+    let sql_all = unrelated.sql.join(" ");
     assert!(
-        sql_all.to_uppercase().contains("DROP TABLE")
-            && sql_all.contains("entity_first_schema_a")
-            && sql_all.contains("widget"),
-        "should detect the orphaned schema_a.widget and propose dropping it, got: {sql_all}"
+        sql_all.contains("DROP TABLE") && sql_all.contains(r#""entity_first_schema_a"."widget""#),
+        "should drop orphaned schema_a.widget: {sql_all}"
     );
 
     Ok(())
 }
 
-/// A table moved to a different schema with the same name and an identical
-/// column signature must be detected as a pure schema move
-/// (`ALTER TABLE ... SET SCHEMA`), not a DROP + CREATE pair.
+/// Same table, other schema: answered as move ⇒ `SET SCHEMA`, no CREATE+DROP.
 #[tokio::test]
 #[cfg(feature = "sqlx-postgres")]
-async fn test_table_schema_move_detected() -> Result<(), DbErr> {
-    use sea_orm::{Resolution, Unresolved, interpret_changes};
-
+async fn test_table_schema_move() -> Result<(), DbErr> {
     let db = fresh_multi_schema_db("entity_first_multi_schema_move").await?;
+    builder(&db).register(widget_v1::Entity).apply(&db).await?;
 
-    Schema::new(db.get_database_backend())
-        .builder()
-        .register(widget_v1::Entity)
-        .sync(&db)
-        .await?;
-    assert!(table_exists_in_schema(&db, "entity_first_schema_a", "widget").await?);
-
-    let builder = Schema::new(db.get_database_backend())
-        .builder()
-        .register(widget_moved::Entity);
-    let change_set = builder.discover(&db).await?;
-    let result = interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
-
+    let target = builder(&db).register(widget_moved::Entity);
+    let planned = plan_builder(&db, &target, &Default::default()).await?;
     assert!(
-        matches!(&result.unresolved[..], [Unresolved::Table { from, candidates }]
-            if from.to_string() == "entity_first_schema_a.widget" && candidates.len() == 1 && candidates[0].to_string() == "entity_first_schema_b.widget"),
-        "expected unresolved entity_first_schema_a.widget -> entity_first_schema_b.widget, got: {:?}",
-        result.unresolved
+        matches!(
+            &planned.plan.questions[..],
+            [q] if q.choices[0].id
+                == sea_orm::ChoiceId::RenameTable(sea_orm::TableId::qualified("entity_first_schema_b", "widget"))
+        ),
+        "{:?}",
+        planned.plan.questions
     );
-    let result = interpret_changes(
-        &change_set,
-        db.get_database_backend(),
-        &[(0, Resolution::Rename(0))].into(),
-    )?;
 
-    let sql_all: String = result
-        .statements
-        .iter()
-        .map(|planned| planned.stmt.sql.clone())
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(
-        sql_all.to_uppercase().contains("SET SCHEMA")
-            && sql_all.contains("entity_first_schema_a")
-            && sql_all.contains("entity_first_schema_b")
-            && sql_all.contains("widget"),
-        "should produce ALTER TABLE ... SET SCHEMA, got: {sql_all}"
+    let moved = plan_builder(&db, &target, &planned.first_choice()).await?;
+    let sql_all = moved.sql.join(" ");
+    assert_eq!(
+        moved.sql,
+        [r#"ALTER TABLE "entity_first_schema_a"."widget" SET SCHEMA "entity_first_schema_b""#],
+        "{sql_all}"
     );
-    assert!(
-        !sql_all.to_uppercase().contains("DROP TABLE")
-            && !sql_all.to_uppercase().contains("CREATE TABLE"),
-        "should not fall back to CREATE+DROP, got: {sql_all}"
-    );
+    for sql in &moved.sql {
+        db.execute_unprepared(sql).await?;
+    }
+    assert!(table_exists_in_schema(&db, "entity_first_schema_b", "widget").await?);
 
     Ok(())
 }
 
-/// A table renamed *and* moved to a different schema at once, with an
-/// identical column signature, must be detected as a single combined move
-/// (RENAME TO, then SET SCHEMA), not a DROP + CREATE pair.
+/// Renamed and moved at once ⇒ `RENAME TO`, then `SET SCHEMA`.
 #[tokio::test]
 #[cfg(feature = "sqlx-postgres")]
-async fn test_table_rename_and_schema_move_detected() -> Result<(), DbErr> {
-    use sea_orm::{Resolution, Unresolved, interpret_changes};
-
+async fn test_table_rename_and_schema_move() -> Result<(), DbErr> {
     let db = fresh_multi_schema_db("entity_first_multi_schema_rename_move").await?;
+    builder(&db).register(widget_v1::Entity).apply(&db).await?;
 
-    Schema::new(db.get_database_backend())
-        .builder()
-        .register(widget_v1::Entity)
-        .sync(&db)
-        .await?;
-    assert!(table_exists_in_schema(&db, "entity_first_schema_a", "widget").await?);
+    let target = builder(&db).register(sprocket_renamed_and_moved::Entity);
+    let planned = plan_builder(&db, &target, &Default::default()).await?;
+    assert_eq!(
+        planned.plan.questions.len(),
+        1,
+        "{:?}",
+        planned.plan.questions
+    );
 
-    let builder = Schema::new(db.get_database_backend())
-        .builder()
-        .register(sprocket_renamed_and_moved::Entity);
-    let change_set = builder.discover(&db).await?;
-    let result = interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
-
-    assert!(
-        matches!(&result.unresolved[..], [Unresolved::Table { from, candidates }]
-            if from.to_string() == "entity_first_schema_a.widget" && candidates.len() == 1 && candidates[0].to_string() == "entity_first_schema_b.sprocket"),
-        "expected unresolved entity_first_schema_a.widget -> entity_first_schema_b.sprocket, got: {:?}",
-        result.unresolved
+    let moved = plan_builder(&db, &target, &planned.first_choice()).await?;
+    assert_eq!(
+        moved.sql,
+        [
+            r#"ALTER TABLE "entity_first_schema_a"."widget" RENAME TO "sprocket""#,
+            r#"ALTER TABLE "entity_first_schema_a"."sprocket" SET SCHEMA "entity_first_schema_b""#,
+        ]
     );
-    let result = interpret_changes(
-        &change_set,
-        db.get_database_backend(),
-        &[(0, Resolution::Rename(0))].into(),
-    )?;
-
-    let sql_all: String = result
-        .statements
-        .iter()
-        .map(|planned| planned.stmt.sql.clone())
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(
-        sql_all.to_uppercase().contains("RENAME") && sql_all.contains("sprocket"),
-        "should produce a RENAME statement, got: {sql_all}"
-    );
-    assert!(
-        sql_all.to_uppercase().contains("SET SCHEMA") && sql_all.contains("entity_first_schema_b"),
-        "should produce a SET SCHEMA statement, got: {sql_all}"
-    );
-    assert!(
-        !sql_all.to_uppercase().contains("DROP TABLE")
-            && !sql_all.to_uppercase().contains("CREATE TABLE"),
-        "should not fall back to CREATE+DROP, got: {sql_all}"
-    );
+    for sql in &moved.sql {
+        db.execute_unprepared(sql).await?;
+    }
+    assert!(table_exists_in_schema(&db, "entity_first_schema_b", "sprocket").await?);
 
     Ok(())
 }
 
-/// `.exclude_schema(...)` must keep dangerous discovery from ever scanning
-/// (and therefore proposing drops for) a schema that belongs to another
-/// application/tenant sharing the same database.
+/// `.exclude_schema(...)` keeps another application's schema out of the scan,
+/// so its tables are never proposed for drops.
 #[tokio::test]
 #[cfg(feature = "sqlx-postgres")]
 async fn test_exclude_schema_protects_foreign_schema_from_orphan_scan() -> Result<(), DbErr> {
@@ -679,39 +523,27 @@ async fn test_exclude_schema_protects_foreign_schema_from_orphan_scan() -> Resul
     )
     .await?;
 
-    // Without exclude_schema: the foreign app's table is scanned and shows up as an orphan.
-    let change_set = Schema::new(db.get_database_backend())
-        .builder()
-        .register(thing::Entity)
-        .discover(&db)
-        .await?;
-    let sql_all: String = change_set
-        .tables
-        .iter()
-        .map(|tc| format!("{:?}", tc.kind))
-        .collect::<Vec<_>>()
-        .join(" ");
+    // Seen as orphan, or as a rename candidate of `thing`: either way in the plan
+    let planned = plan_builder(
+        &db,
+        &builder(&db).register(thing::Entity),
+        &Default::default(),
+    )
+    .await?;
     assert!(
-        sql_all.contains("entity_first_foreign_schema") && sql_all.contains("foreign_table"),
-        "sanity check: without exclude_schema, the foreign table should be seen at all, got: {sql_all}"
+        format!("{:?}", planned.plan).contains("foreign_table"),
+        "sanity check: without exclude_schema the foreign table is seen: {:?}",
+        planned.plan
     );
 
-    // With exclude_schema: the foreign schema must never be scanned at all.
-    let change_set = Schema::new(db.get_database_backend())
-        .builder()
+    let excluded = builder(&db)
         .register(thing::Entity)
-        .exclude_schema("entity_first_foreign_schema")
-        .discover(&db)
-        .await?;
-    let sql_all: String = change_set
-        .tables
-        .iter()
-        .map(|tc| format!("{:?}", tc.kind))
-        .collect::<Vec<_>>()
-        .join(" ");
+        .exclude_schema("entity_first_foreign_schema");
+    let planned = plan_builder(&db, &excluded, &Default::default()).await?;
     assert!(
-        !sql_all.contains("entity_first_foreign_schema") && !sql_all.contains("foreign_table"),
-        "excluded schema must never be scanned or proposed for drops, got: {sql_all}"
+        !format!("{:?}", planned.plan).contains("entity_first_foreign_schema"),
+        "excluded schema must never be scanned: {:?}",
+        planned.plan
     );
 
     Ok(())

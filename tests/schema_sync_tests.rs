@@ -2,6 +2,8 @@
 pub mod common;
 
 use crate::common::TestContext;
+#[cfg(feature = "schema-sync")]
+use crate::common::Migrate;
 use sea_orm::{
     DatabaseBackend, DatabaseConnection, DbErr, Statement,
     entity::*,
@@ -179,13 +181,13 @@ async fn test_sync_unique_column_no_drop() -> Result<(), DbErr> {
         // First sync: creates the table with the unique column
         db.get_schema_builder()
             .register(item_v1::Entity)
-            .sync(db)
+            .migrate(db)
             .await?;
 
         // Second sync: must not try to drop the column-level unique index
         db.get_schema_builder()
             .register(item_v1::Entity)
-            .sync(db)
+            .migrate(db)
             .await?;
 
         #[cfg(feature = "sqlx-postgres")]
@@ -214,24 +216,24 @@ async fn test_sync_add_unique_column_no_drop() -> Result<(), DbErr> {
         // First sync: creates the table without the unique column
         db.get_schema_builder()
             .register(product_v1::Entity)
-            .sync(db)
+            .migrate(db)
             .await?;
 
         // Second sync: adds the unique column via ALTER TABLE ADD COLUMN … UNIQUE
         db.get_schema_builder()
             .register(product_v2::Entity)
-            .sync(db)
+            .migrate(db)
             .await?;
 
         // Third sync: must not try to drop the unique index created above
         db.get_schema_builder()
             .register(product_v2::Entity)
-            .sync(db)
+            .migrate(db)
             .await?;
 
         #[cfg(feature = "sqlx-postgres")]
         assert!(
-            pg_index_exists(db, "sync_product", "sync_product_sku_key").await?,
+            pg_unique_index_on(db, "sync_product", "sku").await?,
             "unique index on `sync_product.sku` should still exist after repeated sync"
         );
     }
@@ -253,19 +255,19 @@ async fn test_sync_make_existing_column_unique() -> Result<(), DbErr> {
         // First sync: creates the table with a plain (non-unique) email column
         db.get_schema_builder()
             .register(user_v1::Entity)
-            .sync(db)
+            .migrate(db)
             .await?;
 
         // Second sync: email is now marked unique — should create the unique index
         db.get_schema_builder()
             .register(user_v2::Entity)
-            .sync(db)
+            .migrate(db)
             .await?;
 
         // Third sync: must not try to drop or re-create the index
         db.get_schema_builder()
             .register(user_v2::Entity)
-            .sync(db)
+            .migrate(db)
             .await?;
 
         #[cfg(feature = "sqlx-postgres")]
@@ -293,7 +295,7 @@ async fn test_sync_drop_unique_constraint() -> Result<(), DbErr> {
         // First sync: creates the table with the unique constraint
         db.get_schema_builder()
             .register(order_v1::Entity)
-            .sync(db)
+            .migrate(db)
             .await?;
 
         assert!(
@@ -304,7 +306,7 @@ async fn test_sync_drop_unique_constraint() -> Result<(), DbErr> {
         // Second sync: unique is removed — must not error on PostgreSQL
         db.get_schema_builder()
             .register(order_v2::Entity)
-            .sync(db)
+            .migrate(db)
             .await?;
 
         assert!(
@@ -337,7 +339,7 @@ async fn test_sync_non_default_schema() -> Result<(), DbErr> {
         // First sync: creates the table in the non-default schema
         db.get_schema_builder()
             .register(custom_schema_entity::Entity)
-            .sync(db)
+            .migrate(db)
             .await?;
 
         assert!(
@@ -353,7 +355,7 @@ async fn test_sync_non_default_schema() -> Result<(), DbErr> {
         // Second sync: must not fail with "relation already exists"
         db.get_schema_builder()
             .register(custom_schema_entity::Entity)
-            .sync(db)
+            .migrate(db)
             .await?;
     }
 
@@ -380,7 +382,7 @@ async fn test_sync_non_default_schema_indexes() -> Result<(), DbErr> {
 
         db.get_schema_builder()
             .register(custom_schema_indexed_entity::Entity)
-            .sync(db)
+            .migrate(db)
             .await?;
 
         assert!(
@@ -412,7 +414,7 @@ async fn test_sync_non_default_schema_indexes() -> Result<(), DbErr> {
 
         db.get_schema_builder()
             .register(custom_schema_indexed_entity::Entity)
-            .sync(db)
+            .migrate(db)
             .await?;
     }
 
@@ -483,6 +485,25 @@ async fn pg_index_exists_in_schema(
         .unwrap()
         .try_get_by_index(0)
         .map_err(DbErr::from)
+}
+
+/// Any unique index on exactly `column`, whatever its name.
+#[cfg(feature = "sqlx-postgres")]
+async fn pg_unique_index_on(db: &DatabaseConnection, table: &str, column: &str) -> Result<bool, DbErr> {
+    db.query_one(
+        Query::select()
+            .expr(Expr::cust("COUNT(*) > 0"))
+            .from("pg_indexes")
+            .cond_where(
+                Condition::all()
+                    .add(Expr::cust("schemaname = CURRENT_SCHEMA()"))
+                    .add(Expr::col("tablename").eq(table))
+                    .add(Expr::col("indexdef").like(format!("CREATE UNIQUE INDEX % ({column})"))),
+            ),
+    )
+    .await?
+    .unwrap()
+    .try_get_by_index(0)
 }
 
 #[cfg(feature = "sqlx-postgres")]

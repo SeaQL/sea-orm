@@ -1,4 +1,4 @@
-use sea_query::{IntoTableRef, TableName, TableRef};
+use sea_query::{TableName, TableRef};
 
 //TODO: this exists because [`sea_query::TableRef`] is very inconvenient to work with
 
@@ -35,6 +35,7 @@ impl TableId {
     }
 
     /// The same table under a different name, staying in its namespace.
+    #[cfg(feature = "schema-sync")]
     pub(crate) fn renamed(&self, name: &str) -> Self {
         Self {
             namespace: self.namespace.clone(),
@@ -45,7 +46,7 @@ impl TableId {
     /// Read the identity out of a [`sea_query`] table reference.
     ///
     /// Panics on a subquery/values/function reference: entity definitions and
-    /// schema discovery only ever produce plain tables, and those other shapes
+    /// scanning only ever produce plain tables, and those other shapes
     /// have no identity to diff against.
     pub(crate) fn from_table_ref(table_ref: &TableRef) -> Self {
         match table_ref {
@@ -66,7 +67,9 @@ impl TableId {
     }
 
     /// Rebuild a [`sea_query`] table reference, for statement building.
+    #[cfg(any(test, feature = "schema-sync"))]
     pub(crate) fn to_table_ref(&self) -> TableRef {
+        use sea_query::IntoTableRef;
         match &self.namespace {
             Some(ns) => (ns.clone(), self.name.clone()).into_table_ref(),
             None => self.name.clone().into_table_ref(),
@@ -87,6 +90,7 @@ impl std::fmt::Display for TableId {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sea_query::IntoTableRef;
 
     /// A qualified and an unqualified table ref must round-trip through
     /// `TableId` unchanged — statement building relies on it.

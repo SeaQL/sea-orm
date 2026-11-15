@@ -3,6 +3,8 @@
 mod common;
 
 use crate::common::TestContext;
+#[cfg(feature = "schema-sync")]
+use crate::common::Migrate;
 use sea_orm::{
     Database, DbConn, DbErr,
     entity::*,
@@ -574,7 +576,7 @@ async fn test_composite_foreign_key() -> Result<(), DbErr> {
             db.get_schema_builder()
                 .register(composite_a::Entity)
                 .register(composite_b_without_index::Entity)
-                .sync(db)
+                .migrate(db)
                 .await?;
         }
 
@@ -583,7 +585,7 @@ async fn test_composite_foreign_key() -> Result<(), DbErr> {
             .register(composite_a::Entity)
             .register(composite_b::Entity)
             .register(composite_c::Entity)
-            .sync(db)
+            .migrate(db)
             .await?;
 
         // sync again just to be sure
@@ -591,7 +593,7 @@ async fn test_composite_foreign_key() -> Result<(), DbErr> {
             .register(composite_a::Entity)
             .register(composite_b::Entity)
             .register(composite_c::Entity)
-            .sync(db)
+            .migrate(db)
             .await?;
 
         #[cfg(feature = "sqlx-postgres")]

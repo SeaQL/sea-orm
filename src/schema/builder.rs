@@ -4,14 +4,6 @@ use sea_query::{
     IndexCreateStatement, TableCreateStatement, extension::postgres::TypeCreateStatement,
 };
 
-#[cfg(feature = "schema-sync")]
-pub use super::discover::resolver::extract_enum_type_name;
-#[cfg(feature = "schema-sync")]
-pub use super::discover::{
-    ColumnSignature, DiscoverWarning, InterpretResult, PlannedStatement, Resolution,
-    SchemaChangeId, Unresolved, WarningKind, interpret::interpret as interpret_changes,
-};
-
 /// A schema builder that can take a registry of Entities and synchronize it with database.
 pub struct SchemaBuilder {
     helper: Schema,
@@ -92,7 +84,7 @@ impl SchemaBuilder {
         self.entities.push(entity);
     }
 
-    /// Exclude tables from schema discovery.
+    /// Exclude tables from scanning.
     ///
     /// They are never show as orphans and are never diffed for column/FK changes
     #[cfg(feature = "schema-sync")]
@@ -104,7 +96,7 @@ impl SchemaBuilder {
 
     /// Exclude a PostgreSQL schema from discovery.
     ///
-    /// When `discover()`/`sync()` , every non-system schema in the database
+    /// When scanning, every non-system schema in the database
     /// is scanned for orphaned tables.
     /// Use this to protect schemas that belong to other applications/tenants
     /// sharing the same database from being scanned at all.
@@ -116,47 +108,6 @@ impl SchemaBuilder {
     pub fn exclude_schema(mut self, schema: impl Into<String>) -> Self {
         self.excluded_schemas.push(schema.into());
         self
-    }
-
-    /// Synchronize the schema with the database: creates any missing tables, columns,
-    /// unique keys, and foreign keys.
-    ///
-    /// Non-destructive by design. Sync only adds — it never drops or alters existing tables
-    /// or columns. If a column already exists but its type or constraints differ from the
-    /// entity, sync leaves it untouched and logs a warning; apply such changes with a
-    /// migration. Destructive operations (ALTER / DROP) are intentionally out of scope and
-    /// would be a separate, explicitly-named API.
-    ///
-    /// Unstable: schema sync is experimental and exempt from semver — its behaviour and
-    /// signature may change in a minor (2.x) release.
-    #[cfg(feature = "schema-sync")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "schema-sync")))]
-    #[deprecated(note = "unstable and should never be used, use entity-first")]
-    pub async fn sync<C>(self, db: &C) -> Result<(), DbErr>
-    where
-        C: ConnectionTrait + sea_schema::Connection,
-    {
-        let change_set = self.discover(db).await?;
-        for stmt in change_set.statements() {
-            db.execute_raw(stmt).await?;
-        }
-        Ok(())
-    }
-
-    /// Returns a [`ChangeSet`](super::discover::changes::ChangeSet) grouped by origin.
-    #[cfg(feature = "schema-sync")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "schema-sync")))]
-    pub async fn discover<C>(&self, db: &C) -> Result<super::discover::changes::ChangeSet, DbErr>
-    where
-        C: ConnectionTrait + sea_schema::Connection,
-    {
-        super::discover::discover(
-            &self.entities,
-            db,
-            &self.excluded_tables,
-            &self.excluded_schemas,
-        )
-        .await
     }
 
     #[cfg(feature = "schema-sync")]
@@ -253,15 +204,14 @@ impl SchemaBuilder {
         Ok(())
     }
 
-    // Regression guard for #3100: `sync()` must return a `Send` future, otherwise it
-    // cannot be used from `tokio::spawn` / most async runtimes. Compiled (never called)
-    // whenever `schema-sync` + a backend is on, so a future dep bump that reintroduces a
-    // `!Send` value across an await fails the build here.
+    // Regression guard for #3100: scanning must return a `Send` future, otherwise it
+    // cannot be used from `tokio::spawn` / most async runtimes.
     #[allow(dead_code)]
     #[cfg(all(feature = "schema-sync", feature = "sqlx-sqlite"))]
-    fn _assert_sync_future_is_send(self, db: &crate::DatabaseConnection) {
+    fn _assert_scan_future_is_send(&self, db: &crate::DatabaseConnection) {
         fn assert_send<T: Send>(_: &T) {}
-        assert_send(&self.sync(db));
+        let entities = super::scan_entities(self, None);
+        assert_send(&super::scan_database(db, &entities, &self.scan_options()));
     }
 }
 
@@ -290,24 +240,12 @@ impl EntitySchemaInfo {
         &self.table
     }
 
-    /// Returns a reference to the enum type create statements.
-    #[cfg(feature = "schema-sync")]
-    pub(crate) fn enums(&self) -> &[TypeCreateStatement] {
-        &self.enums
-    }
-
     /// Returns a reference to the index create statements.
     #[cfg(feature = "schema-sync")]
     pub(crate) fn indexes(&self) -> &[IndexCreateStatement] {
         &self.indexes
     }
 
-    /// Returns the entity's `schema_name` (e.g. `#[sea_orm(schema_name = "sys")]`).
-    /// `None` means the entity uses the database's current/default schema
-    #[cfg(feature = "schema-sync")]
-    pub(crate) fn schema_name(&self) -> Option<&str> {
-        self.schema_name.as_deref()
-    }
 
     async fn apply<C: ConnectionTrait>(
         &self,

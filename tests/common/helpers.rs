@@ -2,31 +2,48 @@ use sea_orm::sea_query::{Alias, Condition, Expr, Query};
 use sea_orm::{DatabaseConnection, DbBackend, DbErr, query::*};
 
 #[cfg(all(feature = "schema-sync", feature = "sqlx-dep"))]
-use sea_orm::{InterpretResult, schema::SchemaBuilder};
+use sea_orm::{Decisions, Plan, SchemaBuilder};
 
-/// Runs `discover` + `interpret_changes` + executes every emitted statement, then
-/// returns the [`InterpretResult`] so callers can make additional assertions on
-/// warnings / unresolved changes.
-///
-/// This is the "ground-truth" form of a sync round-trip: unlike tests that only
-/// inspect the generated SQL, this helper actually applies the statements to the
-/// live database so follow-up `column_exists`/`table_exists` checks are meaningful.
-///
-/// Requires `sqlx-dep` in addition to `schema-sync`: the `sea_schema::Connection`
-/// impl for `DatabaseConnection` (src/database/sea_schema_shim.rs) is only
-/// compiled when a real sqlx backend is active.
+/// Plan plus its rendered SQL.
 #[cfg(all(feature = "schema-sync", feature = "sqlx-dep"))]
-pub async fn discover_interpret_and_apply(
+#[derive(Debug)]
+pub struct Planned {
+    pub plan: Plan,
+    pub sql: Vec<String>,
+}
+
+/// Entity-first plan of `builder` against `db`. Applies nothing.
+///
+/// Requires `sqlx-dep`: `sea_schema::Connection` for `DatabaseConnection` needs a real backend.
+#[cfg(all(feature = "schema-sync", feature = "sqlx-dep"))]
+pub async fn plan_with(
+    db: &DatabaseConnection,
+    builder: &SchemaBuilder,
+    decisions: &Decisions,
+) -> Result<Planned, DbErr> {
+    let current = sea_orm::current_namespace(db).await?;
+    let entities = sea_orm::scan_entities(builder, current.as_deref());
+    let live = sea_orm::scan_database(db, &entities, &builder.scan_options()).await?;
+    let plan = sea_orm::plan(&live, &entities, decisions, &Default::default())?;
+    let sql = sea_orm::render(&plan.operations, db.get_database_backend(), current.as_deref())?
+        .into_iter()
+        .map(|s| s.stmt.sql)
+        .collect();
+    Ok(Planned { plan, sql })
+}
+
+/// [`plan_with`] without decisions, then executes it; follow-up existence checks are meaningful.
+#[cfg(all(feature = "schema-sync", feature = "sqlx-dep"))]
+pub async fn plan_and_apply(
     db: &DatabaseConnection,
     builder: SchemaBuilder,
-) -> Result<InterpretResult, DbErr> {
-    let change_set = builder.discover(db).await?;
-    let result =
-        sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
-    for planned in &result.statements {
-        db.execute_raw(planned.stmt.clone()).await?;
+) -> Result<Planned, DbErr> {
+    let planned = plan_with(db, &builder, &Default::default()).await?;
+    assert!(planned.plan.is_complete(), "{:?}", planned.plan.questions);
+    for sql in &planned.sql {
+        db.execute_unprepared(sql).await?;
     }
-    Ok(result)
+    Ok(planned)
 }
 
 pub async fn table_exists(db: &DatabaseConnection, table: &str) -> Result<bool, DbErr> {

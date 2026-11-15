@@ -1,22 +1,38 @@
-//! Tests for the schema discovery module (`src/schema/discover/`).
-//!
-//! These tests verify that `discover()` produces the correct statements and
-//! warnings for enum, table, column, index, and foreign key changes.
+//! Entity-first plans against a live database: statements, warnings and
+//! questions for enum, table, column, index, and foreign key changes.
 #![allow(unused_imports, dead_code)]
 pub mod common;
 
+#[cfg(feature = "schema-sync")]
+use crate::common::Migrate;
 use crate::common::TestContext;
 use crate::common::fixtures::*;
-#[cfg(all(feature = "schema-sync", feature = "sqlx-dep"))]
-use crate::common::helpers::discover_interpret_and_apply;
 use crate::common::helpers::{column_exists, table_exists};
+#[cfg(all(feature = "schema-sync", feature = "sqlx-dep"))]
+use crate::common::helpers::{plan_and_apply, plan_with};
 use sea_orm::{DatabaseConnection, DbErr, entity::*, query::*};
+#[cfg(all(feature = "schema-sync", feature = "sqlx-dep"))]
+use sea_orm::{Decisions, QuestionId};
+
+#[cfg(all(feature = "schema-sync", feature = "sqlx-dep"))]
+fn question_ids(p: &crate::common::helpers::Planned) -> Vec<QuestionId> {
+    p.plan.questions.iter().map(|q| q.id.clone()).collect()
+}
+
+/// Answer first question with its first choice.
+#[cfg(all(feature = "schema-sync", feature = "sqlx-dep"))]
+fn first_choice(p: &crate::common::helpers::Planned) -> Decisions {
+    let q = &p.plan.questions[0];
+    Decisions {
+        answers: [(q.id.clone(), q.choices[0].id.clone())].into(),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Enum discovery tests (Postgres-only)
 // ---------------------------------------------------------------------------
 
-/// discover() on a brand-new entity must include a CREATE TYPE statement
+/// plan on a brand-new entity must include a CREATE TYPE statement
 /// for the Postgres enum before the CREATE TABLE.
 #[sea_orm_macros::test]
 #[cfg(feature = "sqlx-postgres")]
@@ -26,38 +42,37 @@ async fn test_discover_creates_enum_type() -> Result<(), DbErr> {
     let db = &ctx.db;
 
     let builder = db.get_schema_builder().register(enum_v1::Entity);
-    let change_set = builder.discover(db).await?;
-    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
+    let result = plan_with(db, &builder, &Default::default()).await?;
 
     let has_create_type = result
-        .statements
+        .sql
         .iter()
-        .any(|s| s.stmt.sql.to_uppercase().contains("CREATE TYPE"));
+        .any(|s| s.to_uppercase().contains("CREATE TYPE"));
     assert!(
         has_create_type,
-        "discover() must include CREATE TYPE for Postgres enum; got: {:?}",
-        result.statements
+        "plan must include CREATE TYPE for Postgres enum; got: {:?}",
+        result.sql
     );
 
     let has_create_table = result
-        .statements
+        .sql
         .iter()
-        .any(|s| s.stmt.sql.to_uppercase().contains("CREATE TABLE"));
+        .any(|s| s.to_uppercase().contains("CREATE TABLE"));
     assert!(
         has_create_table,
-        "discover() must include CREATE TABLE; got: {:?}",
-        result.statements
+        "plan must include CREATE TABLE; got: {:?}",
+        result.sql
     );
 
     let type_pos = result
-        .statements
+        .sql
         .iter()
-        .position(|s| s.stmt.sql.to_uppercase().contains("CREATE TYPE"))
+        .position(|s| s.to_uppercase().contains("CREATE TYPE"))
         .unwrap();
     let table_pos = result
-        .statements
+        .sql
         .iter()
-        .position(|s| s.stmt.sql.to_uppercase().contains("CREATE TABLE"))
+        .position(|s| s.to_uppercase().contains("CREATE TABLE"))
         .unwrap();
     assert!(
         type_pos < table_pos,
@@ -68,7 +83,7 @@ async fn test_discover_creates_enum_type() -> Result<(), DbErr> {
     Ok(())
 }
 
-/// After an entity is synced, discover() must detect the existing enum and
+/// After an entity is synced, plan must detect the existing enum and
 /// NOT produce a duplicate CREATE TYPE statement.
 #[sea_orm_macros::test]
 #[cfg(feature = "sqlx-postgres")]
@@ -79,28 +94,28 @@ async fn test_discover_skips_existing_enum() -> Result<(), DbErr> {
 
     db.get_schema_builder()
         .register(enum_v1::Entity)
-        .sync(db)
+        .migrate(db)
         .await?;
 
-    let change_set = db
-        .get_schema_builder()
-        .register(enum_v1::Entity)
-        .discover(db)
-        .await?;
-    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
+    let result = plan_with(
+        db,
+        &db.get_schema_builder().register(enum_v1::Entity),
+        &Default::default(),
+    )
+    .await?;
 
     assert!(
         result
-            .statements
+            .sql
             .iter()
-            .all(|s| !s.stmt.sql.to_uppercase().contains("CREATE TYPE")),
-        "discover() must NOT re-create an existing enum type; got: {:?}",
-        result.statements
+            .all(|s| !s.to_uppercase().contains("CREATE TYPE")),
+        "plan must NOT re-create an existing enum type; got: {:?}",
+        result.sql
     );
     assert!(
-        result.statements.is_empty(),
-        "discover() should produce no changes when schema matches; got: {:?}",
-        result.statements
+        result.sql.is_empty(),
+        "plan should produce no changes when schema matches; got: {:?}",
+        result.sql
     );
 
     ctx.delete().await;
@@ -117,86 +132,76 @@ async fn test_discover_enum_variant_change_warning() -> Result<(), DbErr> {
 
     db.get_schema_builder()
         .register(enum_v1::Entity)
-        .sync(db)
+        .migrate(db)
         .await?;
 
-    let change_set = db
-        .get_schema_builder()
-        .register(enum_v2::Entity)
-        .discover(db)
-        .await?;
-    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
+    let result = plan_with(
+        db,
+        &db.get_schema_builder().register(enum_v2::Entity),
+        &Default::default(),
+    )
+    .await?;
 
     assert!(
         result
+            .plan
             .warnings
             .iter()
-            .any(|w| w.kind == sea_orm::schema::WarningKind::EnumVariantChange),
+            .any(|w| w.message.contains("variants changed")),
         "expected EnumVariantChange warning when enum gains a variant; got: {:?}",
-        result.warnings
+        result.plan.warnings
     );
     assert!(
         result
-            .statements
+            .sql
             .iter()
-            .all(|s| !s.stmt.sql.to_uppercase().contains("CREATE TYPE")),
+            .all(|s| !s.to_uppercase().contains("CREATE TYPE")),
         "changed enum should produce a warning, not a CREATE TYPE; got: {:?}",
-        result.statements
+        result.sql
     );
 
     ctx.delete().await;
     Ok(())
 }
 
-/// Enum with same variants under new name is unresolved until caller decides.
+/// Enum with same variants under new name is a question until answered.
 #[sea_orm_macros::test]
 #[cfg(feature = "sqlx-postgres")]
 #[cfg(feature = "schema-sync")]
 async fn test_discover_enum_rename_unresolved() -> Result<(), DbErr> {
-    use sea_orm::{Resolution, Unresolved};
-
     let ctx = TestContext::new("test_discover_enum_rename_unresolved").await;
     let db = &ctx.db;
-    let backend = db.get_database_backend();
 
     db.get_schema_builder()
         .register(enum_v1::Entity)
-        .sync(db)
+        .migrate(db)
         .await?;
 
-    let change_set = db
-        .get_schema_builder()
-        .register(enum_renamed::Entity)
-        .discover(db)
-        .await?;
-    let result = sea_orm::interpret_changes(&change_set, backend, &Default::default())?;
+    let builder = db.get_schema_builder().register(enum_renamed::Entity);
+    let result = plan_with(db, &builder, &Default::default()).await?;
 
     assert!(
-        matches!(&result.unresolved[..], [Unresolved::Enum { .. }]),
-        "expected unresolved enum rename; got: {:?}",
-        result.unresolved
+        matches!(&question_ids(&result)[..], [QuestionId::RenameEnum { .. }]),
+        "expected enum rename question; got: {:?}",
+        result.plan.questions
     );
     assert!(
         result
-            .statements
+            .sql
             .iter()
-            .all(|s| !s.stmt.sql.to_uppercase().contains(" TYPE ")),
-        "unresolved enum must withhold CREATE/DROP TYPE; got: {:?}",
-        result.statements
+            .all(|s| !s.to_uppercase().contains(" TYPE ")),
+        "open question must withhold CREATE/DROP TYPE; got: {:?}",
+        result.sql
     );
 
-    let resolved = sea_orm::interpret_changes(
-        &change_set,
-        backend,
-        &[(0, Resolution::Rename(0))].into(),
-    )?;
+    let resolved = plan_with(db, &builder, &first_choice(&result)).await?;
     assert!(
         resolved
-            .statements
+            .sql
             .iter()
-            .any(|s| s.stmt.sql.to_uppercase().contains("RENAME TO")),
+            .any(|s| s.to_uppercase().contains("RENAME TO")),
         "resolved enum rename should produce ALTER TYPE ... RENAME TO; got: {:?}",
-        resolved.statements
+        resolved.sql
     );
 
     ctx.delete().await;
@@ -212,27 +217,27 @@ async fn test_discover_drop_column() -> Result<(), DbErr> {
 
     db.get_schema_builder()
         .register(widget_v1::Entity)
-        .sync(db)
+        .migrate(db)
         .await?;
 
-    let change_set = db
-        .get_schema_builder()
-        .register(widget_v2::Entity)
-        .discover(db)
-        .await?;
-    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
+    let result = plan_with(
+        db,
+        &db.get_schema_builder().register(widget_v2::Entity),
+        &Default::default(),
+    )
+    .await?;
 
     assert!(
         result
-            .statements
+            .sql
             .iter()
-            .any(|s| s.stmt.sql.to_uppercase().contains("DROP COLUMN")),
-        "discover() must include DROP COLUMN for `weight`; got: {:?}",
-        result.statements
+            .any(|s| s.to_uppercase().contains("DROP COLUMN")),
+        "plan must include DROP COLUMN for `weight`; got: {:?}",
+        result.sql
     );
     assert!(
         column_exists(db, "sync_widget", "weight").await?,
-        "discover() must not apply changes; `weight` column should still exist"
+        "plan must not apply changes; `weight` column should still exist"
     );
 
     ctx.delete().await;
@@ -249,15 +254,11 @@ async fn test_sync_dangerous_drops_column() -> Result<(), DbErr> {
 
     db.get_schema_builder()
         .register(widget_v1::Entity)
-        .sync(db)
+        .migrate(db)
         .await?;
     assert!(column_exists(db, "sync_widget", "weight").await?);
 
-    discover_interpret_and_apply(
-        db,
-        db.get_schema_builder().register(widget_v2::Entity)
-    )
-    .await?;
+    plan_and_apply(db, db.get_schema_builder().register(widget_v2::Entity)).await?;
 
     assert!(!column_exists(db, "sync_widget", "weight").await?);
     assert!(column_exists(db, "sync_widget", "label").await?);
@@ -270,7 +271,7 @@ async fn test_sync_dangerous_drops_column() -> Result<(), DbErr> {
 // Table drop tests
 // ---------------------------------------------------------------------------
 
-/// discover(dangerous=true) must include DROP TABLE for orphaned tables.
+/// plan must include DROP TABLE for orphaned tables.
 #[sea_orm_macros::test]
 #[cfg(feature = "schema-sync")]
 async fn test_discover_drop_table() -> Result<(), DbErr> {
@@ -280,27 +281,27 @@ async fn test_discover_drop_table() -> Result<(), DbErr> {
     db.get_schema_builder()
         .register(tag_v1::Entity)
         .register(widget_v1::Entity)
-        .sync(db)
+        .migrate(db)
         .await?;
 
-    let change_set = db
-        .get_schema_builder()
-        .register(widget_v1::Entity)
-        .discover(db)
-        .await?;
-    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
+    let result = plan_with(
+        db,
+        &db.get_schema_builder().register(widget_v1::Entity),
+        &Default::default(),
+    )
+    .await?;
 
     assert!(
         result
-            .statements
+            .sql
             .iter()
-            .any(|s| s.stmt.sql.to_uppercase().contains("DROP TABLE")),
-        "discover(dangerous=true) must include DROP TABLE for `sync_tag`; got: {:?}",
-        result.statements
+            .any(|s| s.to_uppercase().contains("DROP TABLE")),
+        "plan must include DROP TABLE for `sync_tag`; got: {:?}",
+        result.sql
     );
     assert!(
         table_exists(db, "sync_tag").await?,
-        "discover() must not apply changes; `sync_tag` should still exist"
+        "plan must not apply changes; `sync_tag` should still exist"
     );
 
     ctx.delete().await;
@@ -317,15 +318,11 @@ async fn test_sync_dangerous_drops_table() -> Result<(), DbErr> {
     db.get_schema_builder()
         .register(tag_v1::Entity)
         .register(widget_v1::Entity)
-        .sync(db)
+        .migrate(db)
         .await?;
     assert!(table_exists(db, "sync_tag").await?);
 
-    discover_interpret_and_apply(
-        db,
-        db.get_schema_builder().register(widget_v1::Entity)
-    )
-    .await?;
+    plan_and_apply(db, db.get_schema_builder().register(widget_v1::Entity)).await?;
 
     assert!(!table_exists(db, "sync_tag").await?);
     assert!(table_exists(db, "sync_widget").await?);
@@ -347,28 +344,24 @@ async fn test_sync_dangerous_drops_orphan_table_fk_order() -> Result<(), DbErr> 
     db.get_schema_builder()
         .register(fk_parent_v1::Entity)
         .register(fk_child_v1::Entity)
-        .sync(db)
+        .migrate(db)
         .await?;
 
     assert!(table_exists(db, "sync_fk_parent").await?);
     assert!(table_exists(db, "sync_fk_child").await?);
 
     // Discover with no registered entities → both tables are orphans; apply in one shot.
-    let result = discover_interpret_and_apply(
-        db,
-        db.get_schema_builder()
-    )
-    .await?;
+    let result = plan_and_apply(db, db.get_schema_builder()).await?;
 
     let child_pos = result
-        .statements
+        .sql
         .iter()
-        .position(|s| s.stmt.sql.to_uppercase().contains("SYNC_FK_CHILD"))
+        .position(|s| s.to_uppercase().contains("SYNC_FK_CHILD"))
         .expect("DROP TABLE sync_fk_child must be in statements");
     let parent_pos = result
-        .statements
+        .sql
         .iter()
-        .position(|s| s.stmt.sql.to_uppercase().contains("SYNC_FK_PARENT"))
+        .position(|s| s.to_uppercase().contains("SYNC_FK_PARENT"))
         .expect("DROP TABLE sync_fk_parent must be in statements");
 
     assert!(
@@ -384,7 +377,7 @@ async fn test_sync_dangerous_drops_orphan_table_fk_order() -> Result<(), DbErr> 
     Ok(())
 }
 
-/// discover(dangerous=true) must include DROP FOREIGN KEY / CONSTRAINT when a FK is removed.
+/// plan must include DROP FOREIGN KEY / CONSTRAINT when a FK is removed.
 #[sea_orm_macros::test]
 #[cfg(not(any(feature = "sqlx-sqlite", feature = "rusqlite")))]
 #[cfg(feature = "schema-sync")]
@@ -395,25 +388,26 @@ async fn test_discover_drop_foreign_key() -> Result<(), DbErr> {
     db.get_schema_builder()
         .register(category_v1::Entity)
         .register(article_v1::Entity)
-        .sync(db)
+        .migrate(db)
         .await?;
 
-    let change_set = db
-        .get_schema_builder()
-        .register(category_v1::Entity)
-        .register(article_v2::Entity)
-        .discover(db)
-        .await?;
-    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
+    let result = plan_with(
+        db,
+        &db.get_schema_builder()
+            .register(category_v1::Entity)
+            .register(article_v2::Entity),
+        &Default::default(),
+    )
+    .await?;
 
-    let has_drop_fk = result.statements.iter().any(|s| {
-        let sql = s.stmt.sql.to_uppercase();
+    let has_drop_fk = result.sql.iter().any(|s| {
+        let sql = s.to_uppercase();
         sql.contains("DROP FOREIGN KEY") || sql.contains("DROP CONSTRAINT")
     });
     assert!(
         has_drop_fk,
-        "discover(dangerous=true) must include DROP FOREIGN KEY / CONSTRAINT; got: {:?}",
-        result.statements
+        "plan must include DROP FOREIGN KEY / CONSTRAINT; got: {:?}",
+        result.sql
     );
 
     ctx.delete().await;
@@ -431,14 +425,14 @@ async fn test_sync_dangerous_drops_foreign_key() -> Result<(), DbErr> {
     db.get_schema_builder()
         .register(category_v1::Entity)
         .register(article_v1::Entity)
-        .sync(db)
+        .migrate(db)
         .await?;
 
-    discover_interpret_and_apply(
+    plan_and_apply(
         db,
         db.get_schema_builder()
             .register(category_v1::Entity)
-            .register(article_v2::Entity)
+            .register(article_v2::Entity),
     )
     .await?;
 
@@ -452,7 +446,7 @@ async fn test_sync_dangerous_drops_foreign_key() -> Result<(), DbErr> {
 // No-change test
 // ---------------------------------------------------------------------------
 
-/// When the schema already matches, discover() must return an empty change set.
+/// When the schema already matches, plan must return an empty change set.
 #[sea_orm_macros::test]
 #[cfg(feature = "schema-sync")]
 async fn test_discover_no_changes_when_synced() -> Result<(), DbErr> {
@@ -461,78 +455,70 @@ async fn test_discover_no_changes_when_synced() -> Result<(), DbErr> {
 
     db.get_schema_builder()
         .register(widget_v1::Entity)
-        .sync(db)
+        .migrate(db)
         .await?;
 
-    let change_set = db
-        .get_schema_builder()
-        .register(widget_v1::Entity)
-        .discover(db)
-        .await?;
-    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
+    let result = plan_with(
+        db,
+        &db.get_schema_builder().register(widget_v1::Entity),
+        &Default::default(),
+    )
+    .await?;
     assert!(
-        result.statements.is_empty(),
-        "discover() must return no changes when schema is up-to-date; got: {:?}",
-        result.statements
+        result.sql.is_empty(),
+        "plan must return no changes when schema is up-to-date; got: {:?}",
+        result.sql
     );
 
     ctx.delete().await;
     Ok(())
 }
 
-/// Obvious column rename is unresolved; RENAME COLUMN only once caller decides.
+/// Obvious column rename is a question; RENAME COLUMN only once answered.
 #[sea_orm_macros::test]
 #[cfg(not(any(feature = "sqlx-sqlite", feature = "rusqlite")))]
 #[cfg(feature = "schema-sync")]
 async fn test_sync_dangerous_add_and_drop_column() -> Result<(), DbErr> {
-    use sea_orm::{Resolution, Unresolved};
-
     let ctx = TestContext::new("test_sync_dangerous_add_and_drop_column").await;
     let db = &ctx.db;
-    let backend = db.get_database_backend();
 
     db.get_schema_builder()
         .register(combo_v1::Entity)
-        .sync(db)
+        .migrate(db)
         .await?;
 
     assert!(column_exists(db, "sync_combo", "old_field").await?);
     assert!(!column_exists(db, "sync_combo", "new_field").await?);
 
-    let change_set = db
-        .get_schema_builder()
-        .register(combo_v2::Entity)
-        .discover(db)
-        .await?;
-    let result = sea_orm::interpret_changes(&change_set, backend, &Default::default())?;
+    let builder = db.get_schema_builder().register(combo_v2::Entity);
+    let result = plan_with(db, &builder, &Default::default()).await?;
 
     assert!(
-        matches!(&result.unresolved[..], [Unresolved::Column { from, candidates, .. }]
-            if from == "old_field" && candidates.contains(&"new_field".to_string())),
-        "expected unresolved old_field rename; got: {:?}",
-        result.unresolved
+        matches!(&question_ids(&result)[..], [QuestionId::RenameColumn { from, .. }] if from == "old_field"),
+        "expected old_field rename question; got: {:?}",
+        result.plan.questions
+    );
+    assert_eq!(
+        result.plan.questions[0].choices[0].id,
+        sea_orm::ChoiceId::RenameColumn("new_field".into())
     );
     assert!(
-        result.statements.iter().all(|s| {
-            let sql = s.stmt.sql.to_uppercase();
+        result.sql.iter().all(|s| {
+            let sql = s.to_uppercase();
             !sql.contains("ADD COLUMN") && !sql.contains("DROP COLUMN") && !sql.contains("RENAME")
         }),
-        "unresolved pair must withhold ADD/DROP/RENAME; got: {:?}",
-        result.statements
+        "open question must withhold ADD/DROP/RENAME; got: {:?}",
+        result.sql
     );
 
-    let resolved = sea_orm::interpret_changes(
-        &change_set,
-        backend,
-        &[(0, Resolution::Rename(0))].into(),
-    )?;
+    let resolved = plan_with(db, &builder, &first_choice(&result)).await?;
     assert!(
         resolved
-            .statements
+            .sql
             .iter()
-            .any(|s| s.stmt.sql.to_uppercase().contains("RENAME COLUMN")),
+            .any(|s| s.to_uppercase().contains("RENAME COLUMN")),
         "resolved rename should produce RENAME COLUMN; got: {:?}",
-        resolved.statements
+        resolved.sql
     );
 
     ctx.delete().await;
@@ -553,31 +539,33 @@ async fn test_discover_add_nullable_column() -> Result<(), DbErr> {
 
     db.get_schema_builder()
         .register(coltest_v1::Entity)
-        .sync(db)
+        .migrate(db)
         .await?;
 
-    let change_set = db
-        .get_schema_builder()
-        .register(coltest_v2_nullable::Entity)
-        .discover(db)
-        .await?;
-    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
+    let result = plan_with(
+        db,
+        &db.get_schema_builder()
+            .register(coltest_v2_nullable::Entity),
+        &Default::default(),
+    )
+    .await?;
 
     assert!(
-        result.statements.iter().any(|s| {
-            let sql = s.stmt.sql.to_uppercase();
+        result.sql.iter().any(|s| {
+            let sql = s.to_uppercase();
             sql.contains("ADD COLUMN") && sql.contains("BIO")
         }),
-        "discover() must include ADD COLUMN for `bio`; got: {:?}",
-        result.statements
+        "plan must include ADD COLUMN for `bio`; got: {:?}",
+        result.sql
     );
     assert!(
         result
+            .plan
             .warnings
             .iter()
-            .all(|w| w.kind != sea_orm::schema::WarningKind::NotNullNoDefault),
+            .all(|w| !w.message.contains("NOT NULL")),
         "nullable column must not produce NotNullNoDefault warning; got: {:?}",
-        result.warnings
+        result.plan.warnings
     );
 
     ctx.delete().await;
@@ -594,30 +582,32 @@ async fn test_discover_add_notnull_column_warns() -> Result<(), DbErr> {
 
     db.get_schema_builder()
         .register(coltest_v1::Entity)
-        .sync(db)
+        .migrate(db)
         .await?;
 
-    let change_set = db
-        .get_schema_builder()
-        .register(coltest_v2_notnull::Entity)
-        .discover(db)
-        .await?;
-    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
+    let result = plan_with(
+        db,
+        &db.get_schema_builder().register(coltest_v2_notnull::Entity),
+        &Default::default(),
+    )
+    .await?;
 
     assert!(
-        result.statements.iter().any(|s| {
-            let sql = s.stmt.sql.to_uppercase();
+        result.sql.iter().any(|s| {
+            let sql = s.to_uppercase();
             sql.contains("ADD COLUMN") && sql.contains("AGE")
         }),
-        "discover() must include ADD COLUMN for `age`; got: {:?}",
-        result.statements
+        "plan must include ADD COLUMN for `age`; got: {:?}",
+        result.sql
     );
     assert!(
-        result.warnings.iter().any(|w| {
-            w.kind == sea_orm::schema::WarningKind::NotNullNoDefault && w.message.contains("age")
-        }),
+        result
+            .plan
+            .warnings
+            .iter()
+            .any(|w| { w.message.contains("NOT NULL") && w.message.contains("age") }),
         "NOT NULL column without default must produce NotNullNoDefault warning; got: {:?}",
-        result.warnings
+        result.plan.warnings
     );
 
     ctx.delete().await;
@@ -634,31 +624,33 @@ async fn test_discover_add_notnull_with_default_no_warn() -> Result<(), DbErr> {
 
     db.get_schema_builder()
         .register(coltest_v1::Entity)
-        .sync(db)
+        .migrate(db)
         .await?;
 
-    let change_set = db
-        .get_schema_builder()
-        .register(coltest_v2_notnull_default::Entity)
-        .discover(db)
-        .await?;
-    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
+    let result = plan_with(
+        db,
+        &db.get_schema_builder()
+            .register(coltest_v2_notnull_default::Entity),
+        &Default::default(),
+    )
+    .await?;
 
     assert!(
-        result.statements.iter().any(|s| {
-            let sql = s.stmt.sql.to_uppercase();
+        result.sql.iter().any(|s| {
+            let sql = s.to_uppercase();
             sql.contains("ADD COLUMN") && sql.contains("SCORE")
         }),
-        "discover() must include ADD COLUMN for `score`; got: {:?}",
-        result.statements
+        "plan must include ADD COLUMN for `score`; got: {:?}",
+        result.sql
     );
     assert!(
         result
+            .plan
             .warnings
             .iter()
-            .all(|w| w.kind != sea_orm::schema::WarningKind::NotNullNoDefault),
+            .all(|w| !w.message.contains("NOT NULL")),
         "NOT NULL column with default should not warn; got: {:?}",
-        result.warnings
+        result.plan.warnings
     );
 
     ctx.delete().await;
@@ -675,31 +667,32 @@ async fn test_discover_add_multiple_columns() -> Result<(), DbErr> {
 
     db.get_schema_builder()
         .register(coltest_v1::Entity)
-        .sync(db)
+        .migrate(db)
         .await?;
 
-    let change_set = db
-        .get_schema_builder()
-        .register(coltest_v2_multi::Entity)
-        .discover(db)
-        .await?;
-    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
+    let result = plan_with(
+        db,
+        &db.get_schema_builder().register(coltest_v2_multi::Entity),
+        &Default::default(),
+    )
+    .await?;
 
     for col in ["BIO", "AGE", "SCORE"] {
         assert!(
-            result.statements.iter().any(|s| {
-                let sql = s.stmt.sql.to_uppercase();
+            result.sql.iter().any(|s| {
+                let sql = s.to_uppercase();
                 sql.contains("ADD COLUMN") && sql.contains(col)
             }),
-            "discover() must include ADD COLUMN for `{col}`; got: {:?}",
-            result.statements
+            "plan must include ADD COLUMN for `{col}`; got: {:?}",
+            result.sql
         );
     }
 
     let not_null_warnings: Vec<_> = result
+        .plan
         .warnings
         .iter()
-        .filter(|w| w.kind == sea_orm::schema::WarningKind::NotNullNoDefault)
+        .filter(|w| w.message.contains("NOT NULL"))
         .collect();
     assert_eq!(
         not_null_warnings.len(),
@@ -726,15 +719,15 @@ async fn test_discover_add_column_applies() -> Result<(), DbErr> {
 
     db.get_schema_builder()
         .register(coltest_v1::Entity)
-        .sync(db)
+        .migrate(db)
         .await?;
 
     assert!(!column_exists(db, "disc_coltest", "bio").await?);
 
-    discover_interpret_and_apply(
+    plan_and_apply(
         db,
         db.get_schema_builder()
-            .register(coltest_v2_nullable::Entity)
+            .register(coltest_v2_nullable::Entity),
     )
     .await?;
 
@@ -748,7 +741,7 @@ async fn test_discover_add_column_applies() -> Result<(), DbErr> {
 // Enum drop tests (Postgres-only)
 // ---------------------------------------------------------------------------
 
-/// When an enum type exists in the DB but has no matching entity, discover(dangerous=true)
+/// When an enum type exists in the DB but has no matching entity, plan
 /// must include a DROP TYPE statement.
 #[sea_orm_macros::test]
 #[cfg(feature = "sqlx-postgres")]
@@ -760,21 +753,20 @@ async fn test_discover_drops_orphan_enum_type() -> Result<(), DbErr> {
     // Sync the enum entity to create the type in the DB.
     db.get_schema_builder()
         .register(enum_v1::Entity)
-        .sync(db)
+        .migrate(db)
         .await?;
 
     // Discover with NO entities registered — the enum is now orphaned.
-    let change_set = db.get_schema_builder().discover(db).await?;
-    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
+    let result = plan_with(db, &db.get_schema_builder(), &Default::default()).await?;
 
     let has_drop_type = result
-        .statements
+        .sql
         .iter()
-        .any(|s| s.stmt.sql.to_uppercase().contains("DROP TYPE"));
+        .any(|s| s.to_uppercase().contains("DROP TYPE"));
     assert!(
         has_drop_type,
-        "discover(dangerous=true) must include DROP TYPE for orphaned enum; got: {:?}",
-        result.statements
+        "plan must include DROP TYPE for orphaned enum; got: {:?}",
+        result.sql
     );
 
     ctx.delete().await;
@@ -792,24 +784,20 @@ async fn test_discover_drop_table_before_enum_type() -> Result<(), DbErr> {
 
     db.get_schema_builder()
         .register(enum_v1::Entity)
-        .sync(db)
+        .migrate(db)
         .await?;
 
-    let result = discover_interpret_and_apply(
-        db,
-        db.get_schema_builder()
-    )
-    .await?;
+    let result = plan_and_apply(db, db.get_schema_builder()).await?;
 
     let table_pos = result
-        .statements
+        .sql
         .iter()
-        .position(|s| s.stmt.sql.to_uppercase().contains("DROP TABLE"))
+        .position(|s| s.to_uppercase().contains("DROP TABLE"))
         .expect("DROP TABLE must be present");
     let type_pos = result
-        .statements
+        .sql
         .iter()
-        .position(|s| s.stmt.sql.to_uppercase().contains("DROP TYPE"))
+        .position(|s| s.to_uppercase().contains("DROP TYPE"))
         .expect("DROP TYPE must be present");
 
     assert!(
@@ -847,7 +835,7 @@ async fn test_complex_drop_sequence() -> Result<(), DbErr> {
         .register(fk_grandparent_v1::Entity)
         .register(fk_mid_v1::Entity)
         .register(fk_leaf_v1::Entity)
-        .sync(db)
+        .migrate(db)
         .await?;
 
     assert!(table_exists(db, "drop_seq_gp").await?);
@@ -855,17 +843,9 @@ async fn test_complex_drop_sequence() -> Result<(), DbErr> {
     assert!(table_exists(db, "drop_seq_leaf").await?);
 
     // Orphan all three by registering nothing; apply the statements in one shot.
-    let result = discover_interpret_and_apply(
-        db,
-        db.get_schema_builder()
-    )
-    .await?;
+    let result = plan_and_apply(db, db.get_schema_builder()).await?;
 
-    let stmts: Vec<_> = result
-        .statements
-        .iter()
-        .map(|s| s.stmt.sql.to_uppercase())
-        .collect();
+    let stmts: Vec<_> = result.sql.iter().map(|s| s.to_uppercase()).collect();
 
     // ── 1. All expected statement kinds are present ──────────────────────
     assert!(
@@ -946,7 +926,7 @@ async fn test_complex_drop_sequence() -> Result<(), DbErr> {
          last DROP TABLE at {last_drop_table_pos}, DROP TYPE at {drop_type_pos}"
     );
 
-    // ── 5. Verify tables are gone (statements were applied by discover_interpret_and_apply) ──
+    // ── 5. Verify tables are gone (statements were applied by plan_and_apply) ──
     assert!(!table_exists(db, "drop_seq_leaf").await?);
     assert!(!table_exists(db, "drop_seq_mid").await?);
     assert!(!table_exists(db, "drop_seq_gp").await?);

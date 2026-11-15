@@ -241,12 +241,12 @@
 //!
 //! With SeaORM 2.0, you also get a first-class [Entity First Workflow](https://www.sea-ql.org/blog/2025-10-30-sea-orm-2.0/):
 //! simply define new entities or add columns to existing ones,
-//! and SeaORM will automatically detect the changes and create the new tables, columns, unique keys, and foreign keys.
+//! and `sea-orm-cli entity` plans the migration, asks about possible renames, and writes it.
 //!
 //! ```ignore
-//! // SeaORM resolves foreign key dependencies and creates the tables in topological order.
-//! // Requires the `entity-registry` and `schema-sync` feature flags.
-//! db.get_schema_registry("my_crate::entity::*").sync(db).await;
+//! // Fresh database: SeaORM resolves foreign key dependencies and creates the tables in topological order.
+//! // Requires the `entity-registry` feature flag.
+//! db.get_schema_registry("my_crate::entity::*").apply(db).await?;
 //! ```
 //!
 //! ## Ergonomic Raw SQL

@@ -3,15 +3,13 @@
 //!
 //! Use [`Schema::new`] with a [`DbBackend`] to get a helper, then call
 //! [`Schema::builder`] for a fluent [`SchemaBuilder`] that emits `sea_query`
-//! statements you can execute on a connection. With the `entity-registry`
-//! and `schema-sync` feature flags enabled, `db.get_schema_registry(prefix)`
-//! syncs all registered entities at once.
+//! statements you can execute on a connection. With `entity-registry`,
+//! `db.get_schema_registry(prefix)` registers all entities at once. With
+//! `schema-sync`, entity-first migrations: scan, diff, plan, render.
 
 use crate::DbBackend;
 
 mod builder;
-#[cfg(feature = "schema-sync")]
-pub(crate) mod discover;
 mod entity;
 #[cfg(feature = "serde_json")]
 mod json;
@@ -19,9 +17,6 @@ mod json;
 mod migrate;
 mod table_id;
 mod topology;
-
-#[cfg(feature = "schema-sync")]
-pub use discover::resolver;
 
 pub use builder::*;
 #[cfg(feature = "schema-sync")]

@@ -8,6 +8,7 @@ use common::entity_common::{
     CakeV2FruitV1, FullSchema, PastryAmbiguousSet, PastryDiffColumnsOnly, PastryRenamedOnly,
 };
 use common::entity_migrator::default::Migrator;
+use common::plan::plan_with;
 use sea_orm::{Database, DbErr, Schema};
 use sea_orm_migration::{EntitySet, MigratorTraitSelf, SchemaManager, prelude::*};
 
@@ -225,31 +226,35 @@ mod fs_tests {
 }
 
 // ---------------------------------------------------------------------------
-// Integration tests — full discover → generate → apply → lifecycle
+// Integration tests — plan → generate → apply → lifecycle
 // ---------------------------------------------------------------------------
 
+/// Create tables for `builder` on an empty database.
+async fn create(
+    db: &sea_orm::DatabaseConnection,
+    builder: sea_orm::SchemaBuilder,
+) -> Result<(), DbErr> {
+    builder.apply(db).await
+}
+
+fn builder(db: &sea_orm::DatabaseConnection) -> sea_orm::SchemaBuilder {
+    Schema::new(db.get_database_backend()).builder()
+}
+
 #[tokio::test]
-async fn test_discover_full_schema_on_empty_db() -> Result<(), DbErr> {
+async fn test_plan_full_schema_on_empty_db() -> Result<(), DbErr> {
     let db = connect().await?;
-    let builder = FullSchema.register(Schema::new(db.get_database_backend()).builder());
-    let change_set = builder.discover(&db).await?;
-    let stmts = change_set.statements();
-
-    assert!(!stmts.is_empty());
-
-    let sql_all: String = stmts
+    let planned = plan_with(&db, FullSchema, &Default::default()).await?;
+    let creates = planned
+        .sql
         .iter()
-        .map(|s| s.sql.to_uppercase())
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(sql_all.contains("CREATE TABLE"), "should create tables");
-
-    let table_names: Vec<_> = stmts
-        .iter()
-        .filter(|s| s.sql.to_uppercase().contains("CREATE TABLE"))
-        .collect();
-    assert_eq!(table_names.len(), 2, "should create exactly cake + fruit");
-
+        .filter(|s| s.to_uppercase().contains("CREATE TABLE"))
+        .count();
+    assert_eq!(
+        creates, 2,
+        "should create exactly cake + fruit: {:?}",
+        planned.sql
+    );
     Ok(())
 }
 
@@ -258,159 +263,70 @@ async fn test_no_diff_when_schema_matches_entities() -> Result<(), DbErr> {
     let db = connect().await?;
     Migrator.up(&db, None).await?;
 
-    let builder = FullSchema.register(Schema::new(db.get_database_backend()).builder());
-    let change_set = builder.discover(&db).await?;
-    let stmts = change_set.statements();
-
+    let planned = plan_with(&db, FullSchema, &Default::default()).await?;
     assert!(
-        stmts.is_empty(),
-        "no changes expected on synced DB, got: {:?}",
-        stmts.iter().map(|s| &s.sql).collect::<Vec<_>>()
+        planned.sql.is_empty(),
+        "no changes expected, got: {:?}",
+        planned.sql
     );
-
     Ok(())
 }
 
 #[tokio::test]
-async fn test_discover_detects_added_columns() -> Result<(), DbErr> {
+async fn test_plan_detects_added_columns() -> Result<(), DbErr> {
     let db = connect().await?;
+    create(
+        &db,
+        builder(&db).register(common::entity_common::cake_v1::Entity),
+    )
+    .await?;
 
-    sea_orm::Schema::new(db.get_database_backend())
-        .builder()
-        .register(common::entity_common::cake_v1::Entity)
-        .sync(&db)
-        .await?;
-
-    let builder = CakeV2FruitV1.register(Schema::new(db.get_database_backend()).builder());
-    let change_set = builder.discover(&db).await?;
-    let stmts = change_set.statements();
-
-    let sql_all: String = stmts
-        .iter()
-        .map(|s| s.sql.to_uppercase())
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(
-        sql_all.contains("ADD COLUMN") || sql_all.contains("CREATE TABLE"),
-        "should detect schema additions, got stmts: {:?}",
-        stmts.iter().map(|s| &s.sql).collect::<Vec<_>>()
-    );
-
-    let all_sql: String = stmts
-        .iter()
-        .map(|s| s.sql.clone())
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(
-        all_sql.contains("description") || all_sql.contains("fruit"),
-        "should reference new columns or missing tables"
-    );
-
+    let planned = plan_with(&db, CakeV2FruitV1, &Default::default()).await?;
+    let sql = planned.sql.join(" ");
+    assert!(sql.contains("ADD COLUMN \"description\""), "{sql}");
+    assert!(sql.contains("CREATE TABLE \"fruit\""), "{sql}");
     Ok(())
 }
 
 #[tokio::test]
-async fn test_discover_detects_added_column_and_unique_index() -> Result<(), DbErr> {
+async fn test_plan_detects_added_column_and_unique_index() -> Result<(), DbErr> {
     let db = connect().await?;
+    create(
+        &db,
+        builder(&db)
+            .register(common::entity_common::cake_v1::Entity)
+            .register(common::entity_common::fruit_v1::Entity),
+    )
+    .await?;
 
-    sea_orm::Schema::new(db.get_database_backend())
-        .builder()
-        .register(common::entity_common::cake_v1::Entity)
-        .register(common::entity_common::fruit_v1::Entity)
-        .sync(&db)
-        .await?;
-
-    let builder = CakeV1FruitV2.register(Schema::new(db.get_database_backend()).builder());
-    let change_set = builder.discover(&db).await?;
-    let stmts = change_set.statements();
-
-    assert!(!stmts.is_empty(), "should detect changes");
-
-    let sql_all: String = stmts
-        .iter()
-        .map(|s| s.sql.clone())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let planned = plan_with(&db, CakeV1FruitV2, &Default::default()).await?;
     assert!(
-        sql_all.contains("weight_grams"),
-        "should ADD COLUMN weight_grams, got: {sql_all}"
+        planned.sql.join(" ").contains("weight_grams"),
+        "should ADD COLUMN weight_grams, got: {:?}",
+        planned.sql
     );
-
     Ok(())
 }
 
+/// Orphan tables are dropped; migration tracker never.
 #[tokio::test]
-async fn test_discover_dangerous_drops_orphaned_tables_but_not_tracker() -> Result<(), DbErr> {
-    let db = connect().await?;
-
-    Migrator.up(&db, None).await?;
-
-    let builder = CakeV1Only.register(Schema::new(db.get_database_backend()).builder());
-    let change_set = builder.discover(&db).await?;
-    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
-    let stmts: Vec<_> = result
-        .statements
-        .iter()
-        .map(|planned| &planned.stmt)
-        .collect();
-
-    let protected = Migrator.migration_table_name().to_string();
-    let raw_drops: Vec<_> = stmts
-        .iter()
-        .filter(|s| s.sql.to_uppercase().contains("DROP TABLE"))
-        .collect();
-    assert!(
-        raw_drops.iter().any(|s| s.sql.contains("fruit")),
-        "fruit should appear in DROP TABLE statements"
-    );
-
-    let protected_upper = protected.to_uppercase();
-    let filtered: Vec<_> = stmts
-        .iter()
-        .filter(|s| {
-            let upper = s.sql.to_uppercase();
-            if upper.contains("DROP TABLE") {
-                !upper.contains(&format!("\"{}\"", protected_upper))
-                    && !upper.contains(&format!("`{}`", protected_upper))
-                    && !upper.contains(&format!(" {} ", protected_upper))
-                    && !upper.ends_with(&format!(" {}", protected_upper))
-            } else {
-                true
-            }
-        })
-        .collect();
-
-    assert!(
-        filtered
-            .iter()
-            .any(|s| s.sql.to_uppercase().contains("DROP TABLE") && s.sql.contains("fruit")),
-        "fruit should still be in filtered DROP statements"
-    );
-    assert!(
-        !filtered
-            .iter()
-            .any(|s| s.sql.to_lowercase().contains(&protected.to_lowercase())
-                && s.sql.to_uppercase().contains("DROP TABLE")),
-        "seaql_migrations must not appear in filtered DROP statements"
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_discover_safe_never_drops() -> Result<(), DbErr> {
+async fn test_plan_drops_orphaned_tables_but_not_tracker() -> Result<(), DbErr> {
     let db = connect().await?;
     Migrator.up(&db, None).await?;
 
-    let builder = CakeV1Only.register(Schema::new(db.get_database_backend()).builder());
-    let change_set = builder.discover(&db).await?;
-    let stmts = change_set.statements();
-
+    let planned = plan_with(&db, CakeV1Only, &Default::default()).await?;
+    let drops: Vec<_> = planned
+        .sql
+        .iter()
+        .filter(|s| s.to_uppercase().contains("DROP TABLE"))
+        .collect();
+    assert!(drops.iter().any(|s| s.contains("fruit")), "{drops:?}");
+    let tracker = Migrator.migration_table_name().to_string();
     assert!(
-        !stmts.iter().any(|s| s.sql.to_uppercase().contains("DROP")),
-        "safe discover must not emit any DROP statements"
+        !planned.sql.iter().any(|s| s.contains(&tracker)),
+        "{:?}",
+        planned.sql
     );
-
     Ok(())
 }
 
@@ -440,13 +356,11 @@ async fn test_full_migration_lifecycle() -> Result<(), DbErr> {
     let applied = Migrator.get_applied_migrations(&db).await?;
     assert_eq!(applied.len(), 2);
 
-    let builder = FullSchema.register(Schema::new(db.get_database_backend()).builder());
-    let change_set = builder.discover(&db).await?;
-    let stmts = change_set.statements();
+    let planned = plan_with(&db, FullSchema, &Default::default()).await?;
     assert!(
-        stmts.is_empty(),
+        planned.sql.is_empty(),
         "no changes after full apply, got: {:?}",
-        stmts.iter().map(|s| &s.sql).collect::<Vec<_>>()
+        planned.sql
     );
 
     Migrator.down(&db, Some(1)).await?;
@@ -513,330 +427,184 @@ async fn test_generate_pipeline_for_full_schema() -> Result<(), DbErr> {
 }
 
 // ---------------------------------------------------------------------------
-// Safety & correctness tests
+// Questions
 // ---------------------------------------------------------------------------
 
-fn sql_upper(result: &sea_orm::InterpretResult) -> String {
-    result
-        .statements
+/// Obvious column rename is asked, never applied, until answered.
+#[tokio::test]
+async fn test_plan_asks_column_rename() -> Result<(), DbErr> {
+    let db = connect().await?;
+    create(
+        &db,
+        builder(&db).register(common::entity_common::cake_v1::Entity),
+    )
+    .await?;
+
+    let planned = plan_with(&db, CakeRenamedOnly, &Default::default()).await?;
+    assert!(
+        matches!(
+            &planned.plan.questions[..],
+            [q] if q.choices[0].id == sea_orm::ChoiceId::RenameColumn("title".into())
+        ),
+        "expected name -> title, got: {:?}",
+        planned.plan.questions
+    );
+    assert!(
+        planned.sql.is_empty(),
+        "open question must withhold: {:?}",
+        planned.sql
+    );
+
+    let answered = plan_with(&db, CakeRenamedOnly, &planned.first_choice()).await?;
+    let sql = answered.sql_upper();
+    assert!(sql.contains("RENAME COLUMN"), "{sql}");
+    assert!(
+        !sql.contains("DROP COLUMN") && !sql.contains("ADD COLUMN"),
+        "{sql}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_plan_no_rename_question_when_types_differ() -> Result<(), DbErr> {
+    let db = connect().await?;
+    create(
+        &db,
+        builder(&db).register(common::entity_common::cake_v1::Entity),
+    )
+    .await?;
+
+    let planned = plan_with(&db, CakeTypeChangeOnly, &Default::default()).await?;
+    assert!(planned.plan.is_complete(), "{:?}", planned.plan.questions);
+    assert!(planned.sql.join(" ").contains("count"), "{:?}", planned.sql);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_plan_ambiguous_column_rename() -> Result<(), DbErr> {
+    let db = connect().await?;
+    create(
+        &db,
+        builder(&db).register(common::entity_common::cake_v1::Entity),
+    )
+    .await?;
+
+    let planned = plan_with(&db, CakeAmbiguousOnly, &Default::default()).await?;
+    assert!(
+        matches!(&planned.plan.questions[..], [q] if q.choices.len() == 3),
+        "expected two candidates plus unrelated, got: {:?}",
+        planned.plan.questions
+    );
+    assert!(!planned.sql_upper().contains("RENAME COLUMN"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_table_rename_question() -> Result<(), DbErr> {
+    let db = connect().await?;
+    create(
+        &db,
+        builder(&db).register(common::entity_common::cake_v1::Entity),
+    )
+    .await?;
+
+    let planned = plan_with(&db, PastryRenamedOnly, &Default::default()).await?;
+    assert!(
+        matches!(
+            &planned.plan.questions[..],
+            [q] if q.choices[0].id == sea_orm::ChoiceId::RenameTable(sea_orm::TableId::new("pastry"))
+        ),
+        "expected cake -> pastry, got: {:?}",
+        planned.plan.questions
+    );
+    assert!(planned.sql.is_empty(), "{:?}", planned.sql);
+
+    let renamed = plan_with(&db, PastryRenamedOnly, &planned.first_choice()).await?;
+    let sql = renamed.sql_upper();
+    assert!(sql.contains("RENAME"), "{sql}");
+    assert!(
+        !sql.contains("DROP TABLE") && !sql.contains("CREATE TABLE"),
+        "{sql}"
+    );
+
+    let unrelated = plan_with(&db, PastryRenamedOnly, &planned.unrelated()).await?;
+    let sql = unrelated.sql_upper();
+    assert!(!sql.contains("RENAME"), "{sql}");
+    assert!(
+        sql.contains("CREATE TABLE") && sql.contains("DROP TABLE"),
+        "{sql}"
+    );
+    Ok(())
+}
+
+/// Scenario 4 against a database: table renamed and a column added in it.
+#[tokio::test]
+async fn test_table_rename_with_added_column() -> Result<(), DbErr> {
+    let db = connect().await?;
+    create(
+        &db,
+        builder(&db).register(common::entity_common::cake_v1::Entity),
+    )
+    .await?;
+
+    let planned = plan_with(&db, PastryDiffColumnsOnly, &Default::default()).await?;
+    assert_eq!(
+        planned.plan.questions.len(),
+        1,
+        "{:?}",
+        planned.plan.questions
+    );
+
+    let answered = plan_with(&db, PastryDiffColumnsOnly, &planned.first_choice()).await?;
+    assert!(answered.plan.is_complete());
+    let summaries: Vec<_> = answered
+        .plan
+        .operations
         .iter()
-        .map(|planned| planned.stmt.sql.to_uppercase())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Obvious column rename is reported, never applied, until resolved.
-#[tokio::test]
-async fn test_discover_reports_possible_column_rename() -> Result<(), DbErr> {
-    use sea_orm::{Resolution, Unresolved};
-    let db = connect().await?;
-    let backend = db.get_database_backend();
-
-    sea_orm::Schema::new(backend)
-        .builder()
-        .register(common::entity_common::cake_v1::Entity)
-        .sync(&db)
-        .await?;
-
-    let builder = CakeRenamedOnly.register(Schema::new(backend).builder());
-    let change_set = builder.discover(&db).await?;
-    let result = sea_orm::interpret_changes(&change_set, backend, &Default::default())?;
-
-    assert!(
-        matches!(&result.unresolved[..], [Unresolved::Column { from, candidates, .. }]
-            if from == "name" && candidates == &["title"]),
-        "expected unresolved name -> title, got: {:?}",
-        result.unresolved
+        .map(|o| sea_orm::summarize(&o.op))
+        .collect();
+    assert_eq!(
+        summaries,
+        [
+            "Rename table `cake` to `pastry_diff`",
+            "Add column `pastry_diff.extra` varchar not null"
+        ]
     );
-    let sql_all = sql_upper(&result);
+    for sql in &answered.sql {
+        sea_orm::ConnectionTrait::execute_unprepared(&db, sql).await?;
+    }
+    let again = plan_with(&db, PastryDiffColumnsOnly, &Default::default()).await?;
     assert!(
-        !sql_all.contains("RENAME") && !sql_all.contains("DROP COLUMN") && !sql_all.contains("ADD COLUMN"),
-        "unresolved rename must withhold its statements; got: {sql_all}"
+        again.sql.is_empty() && again.plan.is_complete(),
+        "{again:?}"
     );
-
-    let resolved =
-        sea_orm::interpret_changes(&change_set, backend, &[(0, Resolution::Rename(0))].into())?;
-    let sql_all = sql_upper(&resolved);
-    assert!(sql_all.contains("RENAME COLUMN"), "got: {sql_all}");
-    assert!(
-        !sql_all.contains("DROP COLUMN") && !sql_all.contains("ADD COLUMN"),
-        "got: {sql_all}"
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_discover_no_rename_candidate_when_types_differ() -> Result<(), DbErr> {
-    let db = connect().await?;
-
-    sea_orm::Schema::new(db.get_database_backend())
-        .builder()
-        .register(common::entity_common::cake_v1::Entity)
-        .sync(&db)
-        .await?;
-
-    let builder = CakeTypeChangeOnly.register(Schema::new(db.get_database_backend()).builder());
-    let change_set = builder.discover(&db).await?;
-    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
-
-    assert!(
-        result.unresolved.is_empty(),
-        "should not report rename when types differ, got: {:?}",
-        result.unresolved
-    );
-
-    let sql_all: String = result
-        .statements
-        .iter()
-        .map(|planned| planned.stmt.sql.clone())
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(
-        sql_all.contains("count"),
-        "should ADD COLUMN count, got: {sql_all}"
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_ambiguous_rename_in_unresolved() -> Result<(), DbErr> {
-    use sea_orm::Unresolved;
-    let db = connect().await?;
-
-    sea_orm::Schema::new(db.get_database_backend())
-        .builder()
-        .register(common::entity_common::cake_v1::Entity)
-        .sync(&db)
-        .await?;
-
-    let builder = CakeAmbiguousOnly.register(Schema::new(db.get_database_backend()).builder());
-    let change_set = builder.discover(&db).await?;
-    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
-
-    assert!(
-        matches!(&result.unresolved[..], [Unresolved::Column { from, candidates, .. }]
-            if from == "name" && candidates.len() >= 2),
-        "expected name with multiple candidates, got: {:?}",
-        result.unresolved
-    );
-    assert!(
-        !sql_upper(&result).contains("RENAME COLUMN"),
-        "should not generate RENAME COLUMN for unresolved rename"
-    );
-
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Table-level rename/move detection — full discover -> interpret pipeline
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn test_table_rename_unresolved_via_full_pipeline() -> Result<(), DbErr> {
-    use sea_orm::{Resolution, Unresolved};
-    let db = connect().await?;
-    let backend = db.get_database_backend();
-
-    sea_orm::Schema::new(backend)
-        .builder()
-        .register(common::entity_common::cake_v1::Entity)
-        .sync(&db)
-        .await?;
-
-    let builder = PastryRenamedOnly.register(Schema::new(backend).builder());
-    let change_set = builder.discover(&db).await?;
-    let result = sea_orm::interpret_changes(&change_set, backend, &Default::default())?;
-
-    assert!(
-        matches!(&result.unresolved[..], [Unresolved::Table { from, candidates }]
-            if from.name == "cake" && candidates.len() == 1 && candidates[0].name == "pastry"),
-        "expected unresolved cake -> pastry, got: {:?}",
-        result.unresolved
-    );
-    let sql_all = sql_upper(&result);
-    assert!(
-        !sql_all.contains("TABLE \"CAKE\"") && !sql_all.contains("TABLE \"PASTRY\""),
-        "unresolved table move must withhold CREATE/DROP; got: {sql_all}"
-    );
-
-    let renamed =
-        sea_orm::interpret_changes(&change_set, backend, &[(0, Resolution::Rename(0))].into())?;
-    let sql_all = sql_upper(&renamed);
-    assert!(sql_all.contains("RENAME"), "got: {sql_all}");
-    assert!(
-        !sql_all.contains("DROP TABLE") && !sql_all.contains("CREATE TABLE"),
-        "got: {sql_all}"
-    );
-
-    let unrelated =
-        sea_orm::interpret_changes(&change_set, backend, &[(0, Resolution::Unrelated)].into())?;
-    let sql_all = sql_upper(&unrelated);
-    assert!(!sql_all.contains("RENAME"), "got: {sql_all}");
-    assert!(
-        sql_all.contains("CREATE TABLE") && sql_all.contains("DROP TABLE"),
-        "got: {sql_all}"
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_table_rename_not_detected_when_columns_differ() -> Result<(), DbErr> {
-    let db = connect().await?;
-
-    sea_orm::Schema::new(db.get_database_backend())
-        .builder()
-        .register(common::entity_common::cake_v1::Entity)
-        .sync(&db)
-        .await?;
-
-    let builder = PastryDiffColumnsOnly.register(Schema::new(db.get_database_backend()).builder());
-    let change_set = builder.discover(&db).await?;
-    let result = sea_orm::interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
-
-    assert!(
-        result.unresolved.is_empty(),
-        "a differing column set must not be reported as rename, got: {:?}",
-        result.unresolved
-    );
-    let sql_all = sql_upper(&result);
-    assert!(
-        sql_all.contains("CREATE TABLE") && sql_all.contains("DROP TABLE"),
-        "should be plain CREATE+DROP, got: {sql_all}"
-    );
-
     Ok(())
 }
 
 #[tokio::test]
 async fn test_table_rename_with_multiple_candidates() -> Result<(), DbErr> {
-    use sea_orm::{Resolution, Unresolved};
     let db = connect().await?;
-    let backend = db.get_database_backend();
+    create(
+        &db,
+        builder(&db).register(common::entity_common::cake_v1::Entity),
+    )
+    .await?;
 
-    sea_orm::Schema::new(backend)
-        .builder()
-        .register(common::entity_common::cake_v1::Entity)
-        .sync(&db)
-        .await?;
-
-    let builder = PastryAmbiguousSet.register(Schema::new(backend).builder());
-    let change_set = builder.discover(&db).await?;
-    let result = sea_orm::interpret_changes(&change_set, backend, &Default::default())?;
-
+    let planned = plan_with(&db, PastryAmbiguousSet, &Default::default()).await?;
     assert!(
-        matches!(&result.unresolved[..], [Unresolved::Table { candidates, .. }] if candidates.len() == 2),
+        matches!(&planned.plan.questions[..], [q] if q.choices.len() == 3),
         "expected cake with two candidates, got: {:?}",
-        result.unresolved
+        planned.plan.questions
     );
 
-    let unrelated =
-        sea_orm::interpret_changes(&change_set, backend, &[(0, Resolution::Unrelated)].into())?;
-    let sql_all = sql_upper(&unrelated);
+    let unrelated = plan_with(&db, PastryAmbiguousSet, &planned.unrelated()).await?;
+    let sql = unrelated.sql_upper();
     assert!(
-        sql_all.contains("CREATE TABLE \"PASTRY_A\"")
-            && sql_all.contains("CREATE TABLE \"PASTRY_B\""),
-        "both candidates should be created plainly, got: {sql_all}"
+        sql.contains("CREATE TABLE \"PASTRY_A\"") && sql.contains("CREATE TABLE \"PASTRY_B\""),
+        "{sql}"
     );
-    assert!(
-        sql_all.contains("DROP TABLE"),
-        "cake should be dropped plainly, got: {sql_all}"
-    );
-
+    assert!(sql.contains("DROP TABLE"), "{sql}");
     Ok(())
-}
-
-/// A table rename/move must never be proposed by `ChangeSet::statements()` —
-/// it filters out every `Drop` kind, so there is no drop candidate left to
-/// pair with the create.
-#[tokio::test]
-async fn test_table_rename_requires_dangerous_discover() -> Result<(), DbErr> {
-    let db = connect().await?;
-
-    sea_orm::Schema::new(db.get_database_backend())
-        .builder()
-        .register(common::entity_common::cake_v1::Entity)
-        .sync(&db)
-        .await?;
-
-    let builder = PastryRenamedOnly.register(Schema::new(db.get_database_backend()).builder());
-    let change_set = builder.discover(&db).await?;
-    let stmts = change_set.statements();
-
-    let sql_all: String = stmts
-        .iter()
-        .map(|s| s.sql.to_uppercase())
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(
-        sql_all.contains("CREATE TABLE") && sql_all.contains("PASTRY"),
-        "should still propose creating pastry, got: {sql_all}"
-    );
-    assert!(
-        !sql_all.contains("DROP") && !sql_all.contains("RENAME"),
-        "safe discover must never drop or rename cake, got: {sql_all}"
-    );
-
-    Ok(())
-}
-
-#[cfg(test)]
-mod enum_warning_tests {
-    use sea_orm::schema::extract_enum_type_name;
-
-    #[test]
-    fn test_extract_enum_type_name_postgres() {
-        let sql = r#"CREATE TYPE "mood" AS ENUM ('happy', 'sad', 'neutral')"#;
-        assert_eq!(extract_enum_type_name(sql), Some("mood".to_string()));
-    }
-
-    #[test]
-    fn test_extract_enum_type_name_no_match() {
-        let sql = r#"CREATE TABLE "cake" ( "id" integer NOT NULL )"#;
-        assert_eq!(extract_enum_type_name(sql), None);
-    }
-
-    #[test]
-    fn test_enum_same_name_different_variants_detected() {
-        let existing_sql = r#"CREATE TYPE "mood" AS ENUM ('happy', 'sad')"#;
-        let new_sql = r#"CREATE TYPE "mood" AS ENUM ('happy', 'sad', 'neutral')"#;
-
-        let existing_name = extract_enum_type_name(existing_sql);
-        let new_name = extract_enum_type_name(new_sql);
-
-        assert_eq!(existing_name, new_name);
-        assert_ne!(existing_sql, new_sql);
-    }
-}
-
-#[cfg(test)]
-mod warning_type_tests {
-    use sea_orm::schema::{DiscoverWarning, WarningKind};
-
-    #[test]
-    fn test_warning_kinds_are_eq() {
-        assert_eq!(
-            WarningKind::CheckConstraintDiff,
-            WarningKind::CheckConstraintDiff
-        );
-        assert_ne!(
-            WarningKind::CheckConstraintDiff,
-            WarningKind::NotNullNoDefault
-        );
-    }
-
-    #[test]
-    fn test_warning_debug_format() {
-        let w = DiscoverWarning {
-            kind: WarningKind::CheckConstraintDiff,
-            message: "CHECK constraint cannot be diffed".to_string(),
-            related_changes: vec![],
-        };
-        let debug = format!("{w:?}");
-        assert!(debug.contains("CheckConstraintDiff"));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -846,7 +614,10 @@ mod warning_type_tests {
 mod session_tests {
     use super::{connect, temp_migration_dir};
     use crate::common::entity_common::{CakeRenamedOnly, CakeV1Only};
-    use sea_orm::{ChoiceId, Decisions, QuestionId, Schema, TableId};
+    use crate::common::entity_common::{FullSchema, PastryAmbiguousSet, cake_v1, fruit_v1};
+    use sea_orm::{
+        ChoiceId, ConnectionTrait, DatabaseConnection, Decisions, QuestionId, Schema, TableId,
+    };
     use sea_orm_migration::entity_cli::{Engine, run_session};
     use sea_orm_migration::protocol::{PREFIX, Planned, Response};
     use sea_orm_migration::{EntitySet, MigrationTrait, MigratorTrait};
@@ -862,26 +633,46 @@ mod session_tests {
 
     /// Live `cake(id, name)`, entities `cake(id, title)`.
     async fn session(requests: &[serde_json::Value]) -> Vec<Response> {
+        session_on(cake_v1_db().await, CakeRenamedOnly, requests).await
+    }
+
+    async fn cake_v1_db() -> DatabaseConnection {
         let db = connect().await.unwrap();
         CakeV1Only
             .register(Schema::new(db.get_database_backend()).builder())
             .apply(&db)
             .await
             .unwrap();
+        db
+    }
+
+    async fn session_on(
+        db: DatabaseConnection,
+        entities: impl EntitySet,
+        requests: &[serde_json::Value],
+    ) -> Vec<Response> {
+        raw_session(db, entities, requests)
+            .await
+            .lines()
+            .map(|l| serde_json::from_str(l.strip_prefix(PREFIX).expect("prefixed")).unwrap())
+            .collect()
+    }
+
+    async fn raw_session(
+        db: DatabaseConnection,
+        entities: impl EntitySet,
+        requests: &[serde_json::Value],
+    ) -> String {
         let input: String = requests.iter().map(|r| format!("{r}\n")).collect();
         let mut output = Vec::new();
         run_session(
-            || Engine::new(CakeRenamedOnly, &NoMigrations, db),
+            || Engine::new(entities, &NoMigrations, db),
             input.as_bytes(),
             &mut output,
         )
         .await
         .unwrap();
-        String::from_utf8(output)
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str(l.strip_prefix(PREFIX).expect("prefixed")).unwrap())
-            .collect()
+        String::from_utf8(output).unwrap()
     }
 
     fn hello() -> serde_json::Value {
@@ -948,7 +739,13 @@ mod session_tests {
                 "migration_dir": dir.path().to_str().unwrap(),
             })
         };
-        let out = session(&[hello(), generate("stale"), generate(&answered.plan_hash)]).await;
+        let db = cake_v1_db().await;
+        let out = session_on(
+            db.clone(),
+            CakeRenamedOnly,
+            &[hello(), generate("stale"), generate(&answered.plan_hash)],
+        )
+        .await;
         assert!(
             matches!(&out[1], Response::Error { message } if message.contains("Plan changed")),
             "{out:?}"
@@ -957,8 +754,55 @@ mod session_tests {
             panic!("{out:?}");
         };
         let content = std::fs::read_to_string(filepath).unwrap();
-        assert!(content.contains(r#"RENAME COLUMN "name" TO "title""#), "{content}");
-        assert!(content.contains(r#"// decision: {"RenameColumn""#), "{content}");
+        assert!(
+            content.contains(r#"RENAME COLUMN "name" TO "title""#),
+            "{content}"
+        );
+        assert!(
+            content.contains(r#"// decision: {"RenameColumn""#),
+            "{content}"
+        );
+
+        // Apply generated file's SQL, then nothing left to plan
+        for sql in content.split("execute_unprepared(r#\"").skip(1) {
+            db.execute_unprepared(sql.split("\"#)").next().unwrap())
+                .await
+                .unwrap();
+        }
+        let out = session_on(db, CakeRenamedOnly, &[hello(), json!({"type": "plan"})]).await;
+        let after = planned(&out[1]);
+        assert!(
+            after.operations.is_empty() && after.questions.is_empty(),
+            "{after:?}"
+        );
+    }
+
+    /// Same inputs ⇒ byte-identical responses: summaries, SQL, plan hash.
+    #[tokio::test]
+    async fn deterministic() {
+        let requests = [hello(), json!({"type": "plan"})];
+        let live = connect().await.unwrap();
+        live.get_schema_builder()
+            .register(cake_v1::Entity)
+            .register(fruit_v1::Entity)
+            .apply(&live)
+            .await
+            .unwrap();
+        let empty = connect().await.unwrap();
+
+        let first = (
+            raw_session(live.clone(), PastryAmbiguousSet, &requests).await,
+            raw_session(empty.clone(), FullSchema, &requests).await,
+        );
+        assert!(first.0.contains("\"questions\":[{"), "{}", first.0);
+        assert!(first.1.contains("CREATE TABLE"), "{}", first.1);
+        for _ in 0..100 {
+            let again = (
+                raw_session(live.clone(), PastryAmbiguousSet, &requests).await,
+                raw_session(empty.clone(), FullSchema, &requests).await,
+            );
+            assert_eq!(again, first);
+        }
     }
 
     #[tokio::test]

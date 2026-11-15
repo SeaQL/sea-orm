@@ -1,6 +1,6 @@
 // ---------------------------------------------------------------------------
 // Entity definitions — realistic schema with relations, unique constraints,
-// foreign keys, and versioned variants for testing discover() scenarios.
+// foreign keys, and versioned variants for testing planner scenarios.
 // ---------------------------------------------------------------------------
 
 /// `cake` — has a unique name, owns many `fruit`s.

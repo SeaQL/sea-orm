@@ -36,7 +36,9 @@ pub fn scan_entities(builder: &SchemaBuilder, current_namespace: Option<&str>) -
         if opts.excludes(&table.id) {
             continue;
         }
-        table.indexes.extend(entity.indexes().iter().map(index_from_stmt));
+        table
+            .indexes
+            .extend(entity.indexes().iter().map(index_from_stmt));
         sort_indexes(&mut table.indexes);
         if backend == DbBackend::Postgres {
             if let Some(ns) = &table.id.namespace {
@@ -110,9 +112,15 @@ where
         #[cfg(feature = "sqlx-mysql")]
         DbBackend::MySql => {
             use sea_schema::mysql::discovery::SchemaDiscovery;
-            let current = current.expect("MySQL has a current database");
+            let current =
+                current.ok_or_else(|| DbErr::Custom("No current MySQL database".into()))?;
             let mut namespaces: Vec<&str> = vec![current.as_str()];
-            namespaces.extend(entities.tables.keys().filter_map(|t| t.namespace.as_deref()));
+            namespaces.extend(
+                entities
+                    .tables
+                    .keys()
+                    .filter_map(|t| t.namespace.as_deref()),
+            );
             namespaces.sort_unstable();
             namespaces.dedup();
             for ns in namespaces {
@@ -132,7 +140,8 @@ where
         #[cfg(feature = "sqlx-postgres")]
         DbBackend::Postgres => {
             use sea_schema::postgres::discovery::SchemaDiscovery;
-            let current = current.expect("Postgres has a current schema");
+            let current =
+                current.ok_or_else(|| DbErr::Custom("No current Postgres schema".into()))?;
             let mut namespaces = pg_list_namespaces(db, &opts.excluded_namespaces).await?;
             namespaces.sort_unstable();
             for ns in &namespaces {
@@ -331,7 +340,10 @@ fn table_from_stmt(
     // MySQL creates an index named after each FK
     if live && backend == DbBackend::MySql {
         indexes.retain(|idx: &Index| {
-            idx.unique || !foreign_keys.iter().any(|fk: &ForeignKey| fk.name == idx.name)
+            idx.unique
+                || !foreign_keys
+                    .iter()
+                    .any(|fk: &ForeignKey| fk.name == idx.name)
         });
     }
     sort_indexes(&mut indexes);

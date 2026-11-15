@@ -1,16 +1,13 @@
 //! MySQL analogue of `entity_first_multi_schema.rs`. On MySQL, `schema_name`
 //! addresses a separate *database* on the same server rather than a
 //! namespace inside one database, so these tests exercise the
-//! cross-database discovery path added alongside the PostgreSQL support,
-//! live against a real MySQL server.
+//! cross-database scan, live against a real MySQL server.
 //!
-//! Unlike PostgreSQL, `discover`/`sync` do not auto-create a missing
-//! `schema_name` database on MySQL (creating a database is out of scope for
-//! a table-sync tool) — so unlike the Postgres suite, there is no
-//! "create missing schema from scratch" test here; every database an entity
-//! references must already exist.
+//! Unlike PostgreSQL, planning does not create a missing `schema_name`
+//! database on MySQL, so there is no "create missing schema from scratch"
+//! test here; every database an entity references must already exist.
 //!
-//! Also unlike PostgreSQL, dangerous discovery never scans every database on
+//! Also unlike PostgreSQL, scanning never covers every database on
 //! the server: a MySQL server commonly hosts other applications'/tests'
 //! databases, and there is no safe way to tell those apart from ones this
 //! app used to own. So MySQL orphan detection is limited to databases a
@@ -22,6 +19,14 @@
 
 use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbErr, Schema};
 use sea_orm_migration::{EntitySet, SchemaBuilder};
+
+#[path = "common/plan.rs"]
+mod plan;
+use plan::{apply_plan, plan_builder};
+
+fn builder(db: &DatabaseConnection) -> SchemaBuilder {
+    Schema::new(db.get_database_backend()).builder()
+}
 
 // ---------------------------------------------------------------------------
 // Entities
@@ -245,223 +250,141 @@ async fn table_exists_in_schema(
 // Tests
 // ---------------------------------------------------------------------------
 
-/// `discover` on empty (but pre-created) databases must propose creating
-/// every table, each qualified against its entity's own `schema_name` database.
+/// Plan on empty (but pre-created) databases creates every table, each
+/// qualified against its entity's own `schema_name` database.
 #[tokio::test]
 #[cfg(feature = "sqlx-mysql")]
-async fn test_discover_multi_schema_creates_tables_in_correct_databases() -> Result<(), DbErr> {
+async fn test_plan_creates_tables_in_correct_databases() -> Result<(), DbErr> {
     let _guard = SCHEMA_LOCK.lock().await;
     let db = fresh_multi_schema_db("entity_first_mysql_multi_schema_discover").await?;
 
-    let builder = FullSet.register(Schema::new(db.get_database_backend()).builder());
-    let change_set = builder.discover(&db).await?;
-    let stmts = change_set.statements();
-
-    let creates: Vec<_> = stmts
+    let planned = plan_builder(&db, &FullSet.register(builder(&db)), &Default::default()).await?;
+    let creates = planned
+        .sql
         .iter()
-        .filter(|s| s.sql.to_uppercase().contains("CREATE TABLE"))
-        .collect();
-    assert_eq!(
-        creates.len(),
-        3,
-        "should create widget + gadget + thing, got: {:?}",
-        stmts.iter().map(|s| &s.sql).collect::<Vec<_>>()
-    );
+        .filter(|s| s.contains("CREATE TABLE"))
+        .count();
+    assert_eq!(creates, 3, "widget + gadget + thing: {:?}", planned.sql);
 
-    let sql_all: String = stmts
-        .iter()
-        .map(|s| s.sql.clone())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let sql_all = planned.sql.join(" ");
     assert!(
         sql_all.contains(&format!("`{SCHEMA_A}`.`widget`")),
-        "widget should be qualified with schema_a: {sql_all}"
+        "{sql_all}"
     );
     assert!(
         sql_all.contains(&format!("`{SCHEMA_B}`.`gadget`")),
-        "gadget should be qualified with schema_b: {sql_all}"
+        "{sql_all}"
     );
 
     Ok(())
 }
 
-/// Regression test: syncing an entity set spanning multiple non-default
-/// "schema" databases twice must not fail with "table already exists".
+/// Applying a multi-database plan twice: second plan sees the first's tables.
 #[tokio::test]
 #[cfg(feature = "sqlx-mysql")]
-async fn test_sync_multi_schema_twice_is_idempotent() -> Result<(), DbErr> {
+async fn test_apply_multi_schema_twice_is_idempotent() -> Result<(), DbErr> {
     let _guard = SCHEMA_LOCK.lock().await;
     let db = fresh_multi_schema_db("entity_first_mysql_multi_schema_sync").await?;
 
-    FullSet
-        .register(Schema::new(db.get_database_backend()).builder())
-        .sync(&db)
-        .await?;
-
-    // Must not error with "table already exists" for the schema_a/schema_b tables.
-    FullSet
-        .register(Schema::new(db.get_database_backend()).builder())
-        .sync(&db)
-        .await?;
+    apply_plan(&db, &FullSet.register(builder(&db))).await?;
+    let second = apply_plan(&db, &FullSet.register(builder(&db))).await?;
+    assert!(second.sql.is_empty(), "{:?}", second.sql);
 
     assert!(table_exists_in_schema(&db, SCHEMA_A, "widget").await?);
     assert!(table_exists_in_schema(&db, SCHEMA_B, "gadget").await?);
     assert!(table_exists_in_schema(&db, "entity_first_mysql_multi_schema_sync", "thing").await?);
 
-    let builder = FullSet.register(Schema::new(db.get_database_backend()).builder());
-    let change_set = builder.discover(&db).await?;
-    let stmts = change_set.statements();
-    assert!(
-        stmts.is_empty(),
-        "no changes expected after two syncs, got: {:?}",
-        stmts.iter().map(|s| &s.sql).collect::<Vec<_>>()
-    );
-
     Ok(())
 }
 
-/// A column added to an entity pinned to a non-default "schema" database
-/// must be detected as an `ADD COLUMN` against the existing table, not as a
-/// brand new `CREATE TABLE`.
+/// Column added to an entity in another database is `ADD COLUMN`, not `CREATE TABLE`.
 #[tokio::test]
 #[cfg(feature = "sqlx-mysql")]
-async fn test_discover_detects_added_column_in_non_default_schema() -> Result<(), DbErr> {
+async fn test_plan_detects_added_column_in_non_default_schema() -> Result<(), DbErr> {
     let _guard = SCHEMA_LOCK.lock().await;
     let db = fresh_multi_schema_db("entity_first_mysql_multi_schema_column").await?;
+    builder(&db).register(widget_v1::Entity).apply(&db).await?;
 
-    Schema::new(db.get_database_backend())
-        .builder()
-        .register(widget_v1::Entity)
-        .sync(&db)
-        .await?;
-
-    let builder = FullSetV2.register(Schema::new(db.get_database_backend()).builder());
-    let change_set = builder.discover(&db).await?;
-    let stmts = change_set.statements();
-
-    let sql_all: String = stmts
-        .iter()
-        .map(|s| s.sql.clone())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let planned = plan_builder(&db, &FullSetV2.register(builder(&db)), &Default::default()).await?;
+    let sql_all = planned.sql.join(" ");
     assert!(
-        sql_all.to_uppercase().contains("ADD COLUMN") && sql_all.contains("description"),
-        "should ADD COLUMN description on the existing schema_a.widget, got: {sql_all}"
+        sql_all.contains("ADD COLUMN") && sql_all.contains("description"),
+        "should ADD COLUMN description on schema_a.widget: {sql_all}"
     );
     assert!(
-        !stmts
+        !planned
+            .sql
             .iter()
-            .any(|s| s.sql.to_uppercase().contains("CREATE TABLE") && s.sql.contains("widget")),
-        "widget must not be re-created, only altered: {sql_all}"
+            .any(|s| s.contains("CREATE TABLE") && s.contains("widget")),
+        "widget must not be re-created: {sql_all}"
     );
 
     Ok(())
 }
 
-/// Regression test: renaming an entity's `schema_name` (schema_a -> schema_b)
-/// leaves a table behind that no registered entity references anymore.
-/// Unlike PostgreSQL, dangerous discovery must NOT scan every database on
-/// the server looking for it — schema_a is a database that could belong to
-/// another application entirely, so it must be left untouched rather than
-/// scanned (and potentially proposed for a drop).
+/// Entity's `schema_name` changed (schema_a -> schema_b). Unlike PostgreSQL,
+/// schema_a is no longer referenced, so it is not scanned: no question, no
+/// drop, old table untouched.
 #[tokio::test]
 #[cfg(feature = "sqlx-mysql")]
-async fn test_discover_dangerous_ignores_orphan_after_schema_rename() -> Result<(), DbErr> {
-    use sea_orm::interpret_changes;
-
+async fn test_plan_ignores_orphan_after_schema_rename() -> Result<(), DbErr> {
     let _guard = SCHEMA_LOCK.lock().await;
     let db = fresh_multi_schema_db("entity_first_mysql_multi_schema_rename").await?;
-
-    // widget starts out in schema_a.
-    Schema::new(db.get_database_backend())
-        .builder()
-        .register(widget_v1::Entity)
-        .sync(&db)
-        .await?;
+    builder(&db).register(widget_v1::Entity).apply(&db).await?;
     assert!(table_exists_in_schema(&db, SCHEMA_A, "widget").await?);
 
-    // The entity now points at schema_b instead (same table name, simulating
-    // a `schema_name` rename) — schema_a's copy is no longer referenced by
-    // any entity.
-    let builder = Schema::new(db.get_database_backend())
-        .builder()
-        .register(widget_in_schema_b::Entity);
-    let change_set = builder.discover(&db).await?;
-    let result = interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
-    let sql_all: String = result
-        .statements
-        .iter()
-        .map(|planned| planned.stmt.sql.clone())
-        .collect::<Vec<_>>()
-        .join(" ");
-
+    let planned = plan_builder(
+        &db,
+        &builder(&db).register(widget_in_schema_b::Entity),
+        &Default::default(),
+    )
+    .await?;
+    assert!(planned.plan.is_complete(), "{:?}", planned.plan.questions);
     assert!(
-        !sql_all.to_uppercase().contains("DROP TABLE") || !sql_all.contains(SCHEMA_A),
-        "schema_a is no longer referenced by any entity and must not be scanned or dropped, got: {sql_all}"
+        !planned.sql.iter().any(|s| s.contains(SCHEMA_A)),
+        "schema_a must not be scanned or dropped: {:?}",
+        planned.sql
     );
-    // The old table is still there, untouched.
     assert!(table_exists_in_schema(&db, SCHEMA_A, "widget").await?);
 
     Ok(())
 }
 
-/// A table renamed within the same (default) database, with an identical
-/// column signature, must be detected via MySQL's `RENAME TABLE` syntax
-/// rather than falling back to DROP + CREATE.
+/// Table renamed within one database ⇒ MySQL `RENAME TABLE`, no CREATE+DROP.
 #[tokio::test]
 #[cfg(feature = "sqlx-mysql")]
-async fn test_table_rename_detected_same_database() -> Result<(), DbErr> {
-    use sea_orm::{Resolution, Unresolved, interpret_changes};
-
+async fn test_table_rename_same_database() -> Result<(), DbErr> {
     let _guard = SCHEMA_LOCK.lock().await;
     let db = fresh_multi_schema_db("entity_first_mysql_rename").await?;
+    builder(&db).register(origin_v1::Entity).apply(&db).await?;
 
-    Schema::new(db.get_database_backend())
-        .builder()
-        .register(origin_v1::Entity)
-        .sync(&db)
-        .await?;
-
-    let builder = Schema::new(db.get_database_backend())
-        .builder()
-        .register(destination::Entity);
-    let change_set = builder.discover(&db).await?;
-    let result = interpret_changes(&change_set, db.get_database_backend(), &Default::default())?;
-
+    let target = builder(&db).register(destination::Entity);
+    let planned = plan_builder(&db, &target, &Default::default()).await?;
     assert!(
-        matches!(&result.unresolved[..], [Unresolved::Table { from, candidates }]
-            if from.to_string() == "origin" && candidates.len() == 1 && candidates[0].to_string() == "destination"),
-        "expected unresolved origin -> destination, got: {:?}",
-        result.unresolved
+        matches!(
+            &planned.plan.questions[..],
+            [q] if q.choices[0].id == sea_orm::ChoiceId::RenameTable(sea_orm::TableId::new("destination"))
+        ),
+        "{:?}",
+        planned.plan.questions
     );
-    let result = interpret_changes(
-        &change_set,
-        db.get_database_backend(),
-        &[(0, Resolution::Rename(0))].into(),
-    )?;
 
-    let sql_all: String = result
-        .statements
-        .iter()
-        .map(|planned| planned.stmt.sql.to_uppercase())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let renamed = plan_builder(&db, &target, &planned.first_choice()).await?;
+    assert_eq!(renamed.sql, ["RENAME TABLE `origin` TO `destination`"]);
+    for sql in &renamed.sql {
+        db.execute_unprepared(sql).await?;
+    }
+    let again = plan_builder(&db, &target, &Default::default()).await?;
     assert!(
-        sql_all.contains("RENAME TABLE") && sql_all.contains("DESTINATION"),
-        "should produce a MySQL RENAME TABLE statement, got: {sql_all}"
-    );
-    assert!(
-        !sql_all.contains("DROP TABLE") && !sql_all.contains("CREATE TABLE"),
-        "should not fall back to CREATE+DROP, got: {sql_all}"
+        again.sql.is_empty() && again.plan.is_complete(),
+        "{again:?}"
     );
 
     Ok(())
 }
 
-/// A database that no registered entity ever references (via `schema_name`)
-/// must never be scanned for orphans — even without `.exclude_schema(...)`.
-/// This protects a database belonging to another application/tenant sharing
-/// the same MySQL server from being touched at all.
+/// A database no registered entity references is never scanned, even
+/// without `.exclude_schema(...)`.
 #[tokio::test]
 #[cfg(feature = "sqlx-mysql")]
 async fn test_unreferenced_schema_never_scanned_for_orphans() -> Result<(), DbErr> {
@@ -487,23 +410,16 @@ async fn test_unreferenced_schema_never_scanned_for_orphans() -> Result<(), DbEr
         .await?;
     assert!(schema_exists(&db, "entity_first_mysql_foreign_schema").await?);
 
-    // No entity references the foreign database, so it must never be scanned,
-    // dangerous discovery or not.
-    let change_set = Schema::new(db.get_database_backend())
-        .builder()
-        .register(thing::Entity)
-        .discover(&db)
-        .await?;
-    let sql_all: String = change_set
-        .tables
-        .iter()
-        .map(|tc| format!("{:?}", tc.kind))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let planned = plan_builder(
+        &db,
+        &builder(&db).register(thing::Entity),
+        &Default::default(),
+    )
+    .await?;
     assert!(
-        !sql_all.contains("entity_first_mysql_foreign_schema")
-            && !sql_all.contains("foreign_table"),
-        "a database no entity references must never be scanned, got: {sql_all}"
+        !format!("{:?}", planned.plan).contains("entity_first_mysql_foreign_schema"),
+        "a database no entity references must never be scanned: {:?}",
+        planned.plan
     );
 
     Ok(())

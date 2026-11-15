@@ -56,12 +56,6 @@ pub struct ApiMeta {
     /// are added or removed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub migrations_hash: Option<String>,
-
-    /// For entity-first commands: FNV64 hex digest of the SQL statements
-    /// produced by the entity set's schema builder (backend-independent
-    /// representation). Changes whenever entity definitions change.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub schema_hash: Option<String>,
 }
 
 /// Compute a stable hex string from an iterator of string slices.
