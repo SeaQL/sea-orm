@@ -5,8 +5,10 @@ pub struct MigrationMetadata<'a> {
     pub generated_at: &'a str,
     pub backend: &'a str,
     pub changes: &'a [String],
-    /// Decision log lines, JSON payloads.
+    /// Answered rename questions, readable.
     pub decisions: &'a [String],
+    /// Changes left out by the user, readable.
+    pub excluded: &'a [String],
 }
 
 /// Render a complete migration `.rs` file from a list of SQL statements.
@@ -47,7 +49,12 @@ fn render_comment_header(meta: &MigrationMetadata<'_>) -> String {
         "// Changes:".to_string(),
     ];
     lines.extend(meta.changes.iter().map(|c| format!("//   - {c}")));
-    lines.extend(meta.decisions.iter().map(|d| format!("// {d}")));
+    for (title, items) in [("Decisions", meta.decisions), ("Excluded", meta.excluded)] {
+        if !items.is_empty() {
+            lines.push(format!("// {title}:"));
+            lines.extend(items.iter().map(|i| format!("//   - {i}")));
+        }
+    }
     lines.join("\n")
 }
 

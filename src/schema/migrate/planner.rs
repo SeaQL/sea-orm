@@ -60,6 +60,27 @@ pub struct Decisions {
 }
 
 impl Decisions {
+    /// One line per answer, e.g. ``Column `cake.name` renamed to `title` ``.
+    pub fn describe(&self) -> Vec<String> {
+        self.answers
+            .iter()
+            .map(|(q, c)| {
+                let what = match q {
+                    QuestionId::RenameTable { from } => format!("Table `{from}`"),
+                    QuestionId::RenameColumn { table, from } => format!("Column `{table}.{from}`"),
+                    QuestionId::RenameEnum { from } => format!("Enum `{from}`"),
+                };
+                let to = match c {
+                    ChoiceId::RenameTable(to) => to.to_string(),
+                    ChoiceId::RenameColumn(to) => to.clone(),
+                    ChoiceId::RenameEnum(to) => to.to_string(),
+                    ChoiceId::Unrelated => return format!("{what} not renamed: dropped"),
+                };
+                format!("{what} renamed to `{to}`")
+            })
+            .collect()
+    }
+
     /// Rename answers as mappings. Errors on choice not fitting its question.
     pub fn mappings(&self) -> Result<Mappings, DbErr> {
         let mut m = Mappings::default();

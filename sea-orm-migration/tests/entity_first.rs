@@ -69,6 +69,7 @@ mod codegen_tests {
             backend: "SQLite",
             changes,
             decisions: &[],
+            excluded: &[],
         }
     }
 
@@ -85,6 +86,26 @@ mod codegen_tests {
         assert!(out.contains("// Backend: SQLite"));
         assert!(out.contains("//   - Created table: cake"));
         assert!(out.contains("//   - Created table: fruit"));
+    }
+
+    #[test]
+    fn test_renders_decisions_and_excluded() {
+        let decisions = ["Column `cake.name` renamed to `title`".to_owned()];
+        let excluded = ["Add column `cake.extra`".to_owned()];
+        let out = render_migration_file(
+            &[cake_create_stmt()],
+            &MigrationMetadata {
+                decisions: &decisions,
+                excluded: &excluded,
+                ..meta(&[])
+            },
+        );
+        assert!(out.contains(
+            "// Decisions:\n//   - Column `cake.name` renamed to `title`\n\
+             // Excluded:\n//   - Add column `cake.extra`"
+        ));
+        let empty = render_migration_file(&[cake_create_stmt()], &meta(&[]));
+        assert!(!empty.contains("// Decisions") && !empty.contains("// Excluded"));
     }
 
     #[test]
@@ -147,6 +168,7 @@ mod fs_tests {
             backend: "SQLite",
             changes,
             decisions: &[],
+            excluded: &[],
         }
     }
 
@@ -407,6 +429,7 @@ async fn test_generate_pipeline_for_full_schema() -> Result<(), DbErr> {
         backend: "SQLite",
         changes: &changes,
         decisions: &[],
+        excluded: &[],
     };
     let filepath = sea_orm_migration::fs::write_migration(
         dir.path().to_str().unwrap(),
@@ -759,7 +782,7 @@ mod session_tests {
             "{content}"
         );
         assert!(
-            content.contains(r#"// decision: {"RenameColumn""#),
+            content.contains("// Decisions:\n//   - Column `cake.name` renamed to `title`"),
             "{content}"
         );
 

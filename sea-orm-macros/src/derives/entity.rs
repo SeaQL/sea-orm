@@ -16,6 +16,8 @@ struct DeriveEntity {
     relation_ident: syn::Ident,
     schema_name: Option<syn::LitStr>,
     table_name: Option<syn::LitStr>,
+    /// Non-unit entities (e.g. dynamic table name) can't be registered statically.
+    is_unit: bool,
 }
 
 impl DeriveEntity {
@@ -23,6 +25,13 @@ impl DeriveEntity {
         let sea_attr = derive_attr::SeaOrm::try_from_attributes(&input.attrs)?.unwrap_or_default();
 
         let ident = input.ident;
+        let is_unit = matches!(
+            input.data,
+            syn::Data::Struct(syn::DataStruct {
+                fields: syn::Fields::Unit,
+                ..
+            })
+        );
         let column_ident = sea_attr.column.unwrap_or_else(|| format_ident!("Column"));
         let model_ident = sea_attr.model.unwrap_or_else(|| format_ident!("Model"));
         let model_ex_ident = sea_attr.model_ex.unwrap_or_else(|| format_ident!("Model"));
@@ -53,6 +62,7 @@ impl DeriveEntity {
             relation_ident,
             schema_name,
             table_name,
+            is_unit,
         })
     }
 
@@ -161,7 +171,7 @@ impl DeriveEntity {
     }
 
     fn impl_entity_registry(&self) -> TokenStream {
-        if cfg!(feature = "entity-registry") {
+        if cfg!(feature = "entity-registry") && self.is_unit {
             quote! {
                 sea_orm::register_entity! {
                     sea_orm::EntityRegistry {

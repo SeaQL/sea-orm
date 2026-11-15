@@ -11,6 +11,7 @@ use std::{
 
 #[cfg(feature = "cli")]
 use crate::MigrateSubcommands;
+#[cfg(feature = "cli")]
 use crate::commands::subprocess::{
     AppliedData, LifecycleData, RolledBackData, StatusData, SubprocessError, manifest_path,
     run_subprocess_json,
@@ -43,6 +44,7 @@ pub fn run_migrate_command(
     Ok(())
 }
 
+#[cfg(feature = "cli")]
 fn run_migrate_json(
     command: Option<MigrateSubcommands>,
     migration_dir: &str,
@@ -151,6 +153,7 @@ fn run_migrate_json(
     }
 }
 
+#[cfg(feature = "cli")]
 fn render_subprocess_error(e: SubprocessError) -> String {
     match e {
         SubprocessError::VersionMismatch { expected, got } => {
@@ -163,6 +166,7 @@ fn render_subprocess_error(e: SubprocessError) -> String {
     }
 }
 
+#[cfg(feature = "cli")]
 fn print_status(data: &StatusData) {
     println!();
     if data.migrations.is_empty() {
@@ -191,6 +195,7 @@ fn print_status(data: &StatusData) {
     println!();
 }
 
+#[cfg(feature = "cli")]
 fn print_applied(data: &AppliedData) {
     println!();
     if data.applied.is_empty() {
@@ -208,6 +213,7 @@ fn print_applied(data: &AppliedData) {
     println!();
 }
 
+#[cfg(feature = "cli")]
 fn print_rolled_back(data: &RolledBackData) {
     println!();
     if data.rolled_back.is_empty() {
@@ -225,6 +231,7 @@ fn print_rolled_back(data: &RolledBackData) {
     println!();
 }
 
+#[cfg(feature = "cli")]
 fn print_lifecycle(data: &LifecycleData) {
     println!();
     if !data.rolled_back.is_empty() {

@@ -306,17 +306,7 @@ impl Engine {
             .iter()
             .map(|o| sea_orm::summarize(&o.op))
             .collect();
-        let mut log = Vec::new();
-        for (q, c) in &decisions.answers {
-            log.push(format!(
-                "decision: {} => {}",
-                serde_json::to_string(q)?,
-                serde_json::to_string(c)?
-            ));
-        }
-        for k in excluded {
-            log.push(format!("excluded: {}", serde_json::to_string(k)?));
-        }
+        let excluded: Vec<String> = excluded.iter().map(ToString::to_string).collect();
 
         let now = if local_time {
             chrono::Local::now().fixed_offset()
@@ -334,7 +324,8 @@ impl Engine {
             generated_at: &generated_at,
             backend: backend_name(backend),
             changes: &changes,
-            decisions: &log,
+            decisions: &decisions.describe(),
+            excluded: &excluded,
         };
         let filepath = write_migration(migration_dir, &migration_name, &stmts, &meta)?;
         Ok(Response::Generated {

@@ -159,6 +159,42 @@ pub enum ChangeKey {
     },
 }
 
+/// E.g. ``Add column `cake.extra` ``; renames name old object.
+impl std::fmt::Display for ChangeKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Namespace(ns) => write!(f, "Add namespace `{ns}`"),
+            Self::Enum { op, id } => write!(f, "{op:?} enum `{id}`"),
+            Self::Table { op, id } => write!(f, "{op:?} table `{id}`"),
+            Self::Column { op, table, column } => write!(f, "{op:?} column `{table}.{column}`"),
+            Self::ForeignKey {
+                op,
+                table,
+                columns,
+                ref_table,
+            } => write!(
+                f,
+                "{op:?} foreign key `{table}` ({}) → `{ref_table}`",
+                columns.join(", ")
+            ),
+            Self::Index {
+                op,
+                table,
+                columns,
+                unique,
+            } => {
+                let unique = if *unique { "unique " } else { "" };
+                write!(
+                    f,
+                    "{op:?} {unique}index on `{table}` ({})",
+                    columns.join(", ")
+                )
+            }
+            Self::Check { table, column } => write!(f, "Check on `{table}.{column}`"),
+        }
+    }
+}
+
 impl Change {
     pub fn key(&self) -> ChangeKey {
         use ChangeKey as K;
@@ -449,6 +485,23 @@ mod tests {
 
     fn keys(diff: &Diff) -> Vec<ChangeKey> {
         diff.changes.iter().map(Change::key).collect()
+    }
+
+    #[test]
+    fn change_key_readable() {
+        let column = ChangeKey::Column {
+            op: Op::Add,
+            table: TableId::new("cake"),
+            column: "extra".into(),
+        };
+        assert_eq!(column.to_string(), "Add column `cake.extra`");
+        let index = ChangeKey::Index {
+            op: Op::Remove,
+            table: TableId::new("cake"),
+            columns: vec!["a".into(), "b".into()],
+            unique: true,
+        };
+        assert_eq!(index.to_string(), "Remove unique index on `cake` (a, b)");
     }
 
     #[test]
