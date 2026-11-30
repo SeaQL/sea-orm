@@ -3,6 +3,7 @@ members = [".", "sea-orm-macros", "sea-orm-codegen", "sea-orm-arrow"]
 
 [workspace.lints.clippy]
 large_futures = "warn"
+manual_async_fn = "allow"
 
 [package]
 authors       = ["Chris Tsang <chris.2y3@outlook.com>"]

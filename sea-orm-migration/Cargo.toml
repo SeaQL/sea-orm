@@ -15,6 +15,9 @@ repository    = "https://github.com/SeaQL/sea-orm"
 rust-version  = "1.85.0"
 version       = "2.0.4"
 
+[lints.clippy]
+manual_async_fn = "allow"
+
 [lib]
 name = "sea_orm_migration"
 path = "src/lib.rs"
