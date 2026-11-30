@@ -9,8 +9,8 @@ use sea_orm::sea_query::{
     Alias, Expr, ExprTrait, ForeignKey, IntoIden, Order, Query, Table, extension::postgres::Type,
 };
 use sea_orm::{
-    ActiveValue, ConnectionTrait, DbBackend, DbErr, DynIden, EntityTrait, FromQueryResult,
-    Iterable, QueryFilter, Schema, Statement, TransactionSession, TransactionTrait,
+    ActiveValue, ConnectionTrait, DatabaseExecutor, DbBackend, DbErr, DynIden, EntityTrait,
+    FromQueryResult, Iterable, QueryFilter, Schema, Statement, TransactionTrait,
 };
 
 pub async fn get_migration_models<C>(
@@ -150,27 +150,16 @@ where
     Ok(())
 }
 
-pub async fn uninstall(
+pub fn uninstall(
     manager: &SchemaManager<'_>,
     migration_table_name: DynIden,
-) -> Result<(), DbErr> {
+) -> impl Future<Output = Result<(), DbErr>> {
     let mut stmt = Table::drop();
     stmt.table(migration_table_name).if_exists().cascade();
-    manager.drop_table(stmt).await?;
-    Ok(())
+    manager.drop_table(stmt)
 }
 
-pub async fn drop_everything<C: ConnectionTrait + TransactionTrait>(db: &C) -> Result<(), DbErr> {
-    if db.get_database_backend() == DbBackend::Postgres {
-        let transaction = db.begin().await?;
-        drop_everything_impl(&transaction).await?;
-        transaction.commit().await
-    } else {
-        drop_everything_impl(db).await
-    }
-}
-
-async fn drop_everything_impl<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
+async fn drop_everything_impl(db: &DatabaseExecutor<'_>) -> Result<(), DbErr> {
     let db_backend = db.get_database_backend();
 
     // Temporarily disable the foreign key check
@@ -187,8 +176,8 @@ async fn drop_everything_impl<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
     // Drop all foreign keys
     if db_backend == DbBackend::MySql {
         info!("Dropping all foreign keys");
-        let stmt = query_mysql_foreign_keys(db);
-        let rows = db.query_all(&stmt).await?;
+        let stmt = db.build(&query_mysql_foreign_keys(db));
+        let rows = db.query_all_raw(stmt).await?;
         for row in rows.into_iter() {
             let constraint_name: String = row.try_get("", "CONSTRAINT_NAME")?;
             let table_name: String = row.try_get("", "TABLE_NAME")?;
@@ -196,40 +185,48 @@ async fn drop_everything_impl<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
                 "Dropping foreign key '{}' from table '{}'",
                 constraint_name, table_name
             );
-            let mut stmt = ForeignKey::drop();
-            stmt.table(Alias::new(table_name.as_str()))
-                .name(constraint_name.as_str());
-            db.execute(&stmt).await?;
+            let stmt = db.build(
+                ForeignKey::drop()
+                    .table(Alias::new(table_name.as_str()))
+                    .name(constraint_name.as_str()),
+            );
+            db.execute_raw(stmt).await?;
             info!("Foreign key '{}' has been dropped", constraint_name);
         }
         info!("All foreign keys dropped");
     }
 
     // Drop all tables
-    let stmt = query_tables(db)?;
-    let rows = db.query_all(&stmt).await?;
+    let stmt = db.build(&query_tables(db)?);
+    let rows = db.query_all_raw(stmt).await?;
     for row in rows.into_iter() {
         let table_name: String = row.try_get("", "table_name")?;
         info!("Dropping table '{}'", table_name);
-        let mut stmt = Table::drop();
-        stmt.table(Alias::new(table_name.as_str()))
-            .if_exists()
-            .cascade();
-        db.execute(&stmt).await?;
+        let stmt = db.build(
+            Table::drop()
+                .table(Alias::new(table_name.as_str()))
+                .if_exists()
+                .cascade(),
+        );
+        db.execute_raw(stmt).await?;
         info!("Table '{}' has been dropped", table_name);
     }
 
     // Drop all types
     if db_backend == DbBackend::Postgres {
         info!("Dropping all types");
-        let stmt = query_pg_types(db);
-        let rows = db.query_all(&stmt).await?;
+        let stmt = db.build(&query_pg_types(db));
+        let rows = db.query_all_raw(stmt).await?;
         for row in rows {
             let type_name: String = row.try_get("", "typname")?;
             info!("Dropping type '{}'", type_name);
-            let mut stmt = Type::drop();
-            stmt.name(Alias::new(&type_name)).if_exists().cascade();
-            db.execute(&stmt).await?;
+            let stmt = db.build(
+                Type::drop()
+                    .name(Alias::new(&type_name))
+                    .if_exists()
+                    .cascade(),
+            );
+            db.execute_raw(stmt).await?;
             info!("Type '{}' has been dropped", type_name);
         }
     }
@@ -246,6 +243,17 @@ async fn drop_everything_impl<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
     }
 
     Ok(())
+}
+
+pub async fn drop_everything(db: &DatabaseExecutor<'_>) -> Result<(), DbErr> {
+    if db.get_database_backend() == DbBackend::Postgres {
+        let transaction = db.begin().await?;
+        let executor = DatabaseExecutor::from(&transaction);
+        drop_everything_impl(&executor).await?;
+        transaction.commit().await
+    } else {
+        drop_everything_impl(db).await
+    }
 }
 
 fn should_use_transaction(migration: &dyn crate::MigrationTrait, backend: DbBackend) -> bool {

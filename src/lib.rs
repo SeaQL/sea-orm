@@ -1,5 +1,21 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
+#![cfg_attr(
+    not(any(
+        feature = "sqlx-mysql",
+        feature = "sqlx-postgres",
+        feature = "sqlx-sqlite",
+        feature = "rusqlite"
+    )),
+    allow(
+        dead_code,
+        unreachable_code,
+        unused_imports,
+        unused_macros,
+        unused_mut,
+        unused_variables
+    )
+)]
 #![deny(
     missing_debug_implementations,
     clippy::missing_panics_doc,
@@ -706,10 +722,11 @@ mod unused_async_trait_impl;
 #[doc(hidden)]
 #[cfg(all(feature = "macros", feature = "tests-cfg"))]
 pub mod tests_cfg;
+
 mod util;
 
 pub use database::*;
-#[allow(unused_imports)]
+#[cfg(any(feature = "sqlx-dep", feature = "mock", feature = "proxy"))]
 pub use driver::*;
 pub use entity::*;
 pub use error::*;

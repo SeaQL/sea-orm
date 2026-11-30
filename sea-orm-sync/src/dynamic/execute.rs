@@ -85,10 +85,10 @@ where
         C: ConnectionTrait,
     {
         self.query.limit(1);
-        let row = db.query_one(&self.query)?;
-        match row {
-            Some(row) => Ok(Some(self.selector.from_raw_query_result(row)?)),
-            None => Ok(None),
+        {
+            let row = db.query_one(&self.query)?;
+            row.map(|row| self.selector.from_raw_query_result(row))
+                .transpose()
         }
     }
 
@@ -97,9 +97,12 @@ where
     where
         C: ConnectionTrait,
     {
-        db.query_all(&self.query)?
-            .into_iter()
-            .map(|row| self.selector.from_raw_query_result(row))
-            .try_collect()
+        let Self { query, selector } = self;
+        {
+            let rows = db.query_all(&query)?;
+            rows.into_iter()
+                .map(|row| selector.from_raw_query_result(row))
+                .try_collect()
+        }
     }
 }

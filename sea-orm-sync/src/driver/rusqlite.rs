@@ -22,7 +22,7 @@ use sea_query_rusqlite::{RusqliteValue, RusqliteValues, rusqlite};
 use crate::{
     AccessMode, ColIdx, ConnectOptions, DatabaseConnection, DatabaseConnectionType,
     DatabaseTransaction, InnerConnection, IsolationLevel, SqliteTransactionMode, Statement,
-    TransactionError, error::*, executor::*,
+    TransactionConnection, TransactionError, error::*, executor::*,
 };
 
 #[cfg(feature = "stream")]
@@ -37,7 +37,7 @@ const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(60);
 /// A shared SQLite connection for synchronous contexts.
 ///
 /// Unlike sqlx's connection pool, which maintains multiple connections that can
-/// be checked out concurrently by different tasks, this holds a single
+/// be checked out concurrently by different async tasks, this holds a single
 /// [`RusqliteConnection`] behind an `Arc<Mutex<State>>`. All callers contend on
 /// the same mutex; [`acquire`](Self::acquire) spins with `try_lock` until the
 /// mutex is available or the `acquire_timeout` deadline expires.
@@ -433,7 +433,7 @@ impl RusqliteSharedConnection {
     ) -> Result<DatabaseTransaction, DbErr> {
         let conn = self.loan()?;
         DatabaseTransaction::begin(
-            Arc::new(Mutex::new(InnerConnection::Rusqlite(conn))),
+            TransactionConnection::new(Mutex::new(InnerConnection::Rusqlite(conn))),
             crate::DbBackend::Sqlite,
             self.metric_callback.clone(),
             self.record_stmt_in_spans,
@@ -662,7 +662,10 @@ impl RusqliteInnerConnection {
 
 impl Drop for RusqliteInnerConnection {
     fn drop(&mut self) {
-        let mut loan = self.loan.lock().unwrap();
+        let Ok(mut loan) = self.loan.lock() else {
+            // acquire() reports a poisoned connection as closed.
+            return;
+        };
         loan.return_(self.conn.loan());
     }
 }
@@ -714,10 +717,7 @@ pub(crate) fn sql_values(stmt: &Statement) -> RusqliteValues {
 }
 
 fn column_names(sql: &CachedStatement) -> Vec<Arc<str>> {
-    sql.column_names()
-        .into_iter()
-        .map(|r| Arc::from(r))
-        .collect()
+    sql.column_names().into_iter().map(Arc::from).collect()
 }
 
 #[cfg(feature = "sqlite-use-returning-for-3_35")]

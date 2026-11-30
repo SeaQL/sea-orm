@@ -5,15 +5,35 @@ use std::{sync::Arc, time::Duration};
 ///
 /// This mirrors the signature accepted by SQLx's
 /// [`PoolOptions::before_acquire`][sqlx::pool::PoolOptions::before_acquire] for the given
-/// database backend `DB`. Note the fully-qualified [`futures_util::future::BoxFuture`]: the
-/// crate-local `BoxFuture` alias collapses to `T` under the `sync` feature, which would not
-/// match SQLx's signature.
+/// database backend `DB`.
 pub(crate) type BeforeAcquireFn<DB> = Arc<
     dyn for<'c> Fn(
         &'c mut <DB as sqlx::Database>::Connection,
         sqlx::pool::PoolConnectionMetadata,
     ) -> futures_util::future::BoxFuture<'c, Result<bool, sqlx::Error>>,
 >;
+
+pub(crate) fn collect_exec_results<Q, R>(
+    mut stream: futures_util::stream::BoxStream<'_, Result<sqlx::Either<Q, R>, sqlx::Error>>,
+) -> Result<Q, sqlx::Error>
+where
+    Q: Default + Extend<Q>,
+{
+    use std::{
+        future::poll_fn,
+        task::{Poll, ready},
+    };
+
+    let mut result = Q::default();
+    poll_fn(move |cx| {
+        while let Some(step) = ready!(stream.as_mut().poll_next(cx)) {
+            if let sqlx::Either::Left(done) = step? {
+                result.extend([done]);
+            }
+        }
+        Poll::Ready(Ok(std::mem::take(&mut result)))
+    })
+}
 
 /// Converts an [sqlx::error] execution error to a [DbErr]
 pub fn sqlx_error_to_exec_err(err: sqlx::Error) -> DbErr {
@@ -31,7 +51,7 @@ pub fn sqlx_error_to_conn_err(err: sqlx::Error) -> DbErr {
 }
 
 /// Converts an [sqlx::error] error to a [DbErr]
-pub fn sqlx_map_err_ignore_not_found<T: std::fmt::Debug>(
+pub fn sqlx_optional_row_result<T: std::fmt::Debug>(
     err: Result<Option<T>, sqlx::Error>,
 ) -> Result<Option<T>, DbErr> {
     if let Err(sqlx::Error::RowNotFound) = err {

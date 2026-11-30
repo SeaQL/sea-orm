@@ -41,6 +41,20 @@ pub struct ItemsAndPagesNumber {
     pub number_of_pages: u64,
 }
 
+fn count_rows<C: ConnectionTrait>(db: &C, mut select: SelectStatement) -> Result<u64, DbErr> {
+    select.clear_order_by();
+    let mut query = SelectStatement::new();
+    query
+        .expr(Expr::cust("COUNT(*) AS num_items"))
+        .from_subquery(select, "sub_query");
+    {
+        let Some(row) = db.query_one(&query)? else {
+            return Ok(0);
+        };
+        Ok(row.try_get::<i64>("", "num_items")? as u64)
+    }
+}
+
 // LINT: warn if paginator is used without an order by clause
 
 impl<'db, C, S> Paginator<'db, C, S>
@@ -50,27 +64,28 @@ where
 {
     /// Fetch a specific page; page index starts from zero
     pub fn fetch_page(&self, page: u64) -> Result<Vec<S::Item>, DbErr> {
-        let query = self
-            .query
-            .clone()
-            .limit(self.page_size)
-            .offset(self.page_size * page)
-            .to_owned();
+        let mut query = self.query.clone();
+        let offset = self.page_size * page;
+        query.limit(self.page_size).offset(offset);
         #[cfg(not(feature = "sync"))]
-        let buffer = self
-            .db
-            .query_rows(&query)?
-            .collect(S::from_raw_query_result)?;
+        {
+            use futures_util::{StreamExt, TryStreamExt};
+
+            self.db
+                .query_stream(query)
+                .map(|row| row.and_then(S::from_raw_query_result))
+                .try_collect()
+                .fuse()
+        }
         #[cfg(feature = "sync")]
-        let buffer = {
+        {
             let rows = self.db.query_all(&query)?;
             let mut buffer = Vec::with_capacity(rows.len());
             for row in rows.into_iter() {
                 buffer.push(S::from_raw_query_result(row)?);
             }
-            buffer
-        };
-        Ok(buffer)
+            Ok(buffer)
+        }
     }
 
     /// Fetch the current page
@@ -80,47 +95,29 @@ where
 
     /// Get the total number of items
     pub fn num_items(&self) -> Result<u64, DbErr> {
-        let query = SelectStatement::new()
-            .expr(Expr::cust("COUNT(*) AS num_items"))
-            .from_subquery(
-                self.query
-                    .clone()
-                    .reset_limit()
-                    .reset_offset()
-                    .clear_order_by()
-                    .to_owned(),
-                "sub_query",
-            )
-            .to_owned();
-        let result = match self.db.query_one(&query)? {
-            Some(res) => res,
-            None => return Ok(0),
-        };
-        Ok(result.try_get::<i64>("", "num_items")? as u64)
+        let mut query = self.query.clone();
+        query.reset_limit().reset_offset();
+        count_rows(self.db, query)
     }
 
     /// Get the total number of pages
     pub fn num_pages(&self) -> Result<u64, DbErr> {
-        let num_items = self.num_items()?;
-        let num_pages = self.compute_pages_number(num_items);
-        Ok(num_pages)
+        Result::map(self.num_items(), |num_items| {
+            self.compute_pages_number(num_items)
+        })
     }
 
     /// Get the total number of items and pages
     pub fn num_items_and_pages(&self) -> Result<ItemsAndPagesNumber, DbErr> {
-        let number_of_items = self.num_items()?;
-        let number_of_pages = self.compute_pages_number(number_of_items);
-
-        Ok(ItemsAndPagesNumber {
+        Result::map(self.num_items(), |number_of_items| ItemsAndPagesNumber {
             number_of_items,
-            number_of_pages,
+            number_of_pages: self.compute_pages_number(number_of_items),
         })
     }
 
     /// Number of pages needed to cover `num_items` at the configured page size.
-    #[allow(clippy::manual_is_multiple_of)]
     fn compute_pages_number(&self, num_items: u64) -> u64 {
-        (num_items / self.page_size) + (num_items % self.page_size > 0) as u64
+        num_items.div_ceil(self.page_size)
     }
 
     /// Increment the page counter
@@ -170,13 +167,15 @@ where
     /// # }
     /// ```
     pub fn fetch_and_next(&mut self) -> Result<Option<Vec<S::Item>>, DbErr> {
-        let vec = self.fetch()?;
-        self.next();
-        let opt = if !vec.is_empty() { Some(vec) } else { None };
-        Ok(opt)
+        {
+            let vec = self.fetch()?;
+            self.next();
+            let opt = if !vec.is_empty() { Some(vec) } else { None };
+            Ok(opt)
+        }
     }
 
-    /// Convert self into an stream
+    /// Stream the pages of this paginator.
     ///
     /// ```
     /// # use sea_orm::{error::*, tests_cfg::*, *};
@@ -245,8 +244,13 @@ where
         {
             let mut streamer = self;
             Box::new(stream! {
-                while let Some(vec) = streamer.fetch_and_next()? {
-                    yield Ok(vec);
+                loop {
+                    let items = streamer.fetch()?;
+                    streamer.next();
+                    if items.is_empty() {
+                        break;
+                    }
+                    yield Ok(items);
                 }
             })
         }
@@ -289,23 +293,29 @@ where
     /// to report the grand total for pagination. `count` wraps the query as-is in
     /// a `SELECT COUNT(*) FROM (..)` subquery, so a query with a `limit` counts at
     /// most that many rows.
+    #[cfg(not(feature = "sync"))]
+    fn count<'task>(self, db: &'db C) -> Result<u64, DbErr>
+    where
+        'db: 'task,
+        Self: Sized + 'task,
+    {
+        // TODO: Replace the boxed future with an opaque future in the next breaking release.
+        count_rows(db, self.paginate(db, 1).query).boxed()
+    }
+
+    /// Count the number of rows this query selects, honoring any `limit` and
+    /// `offset` set on it.
+    ///
+    /// This differs from [`Paginator::num_items`], which resets `limit`/`offset`
+    /// to report the grand total for pagination. `count` wraps the query as-is in
+    /// a `SELECT COUNT(*) FROM (..)` subquery, so a query with a `limit` counts at
+    /// most that many rows.
+    #[cfg(feature = "sync")]
     fn count(self, db: &'db C) -> Result<u64, DbErr>
     where
         Self: Sized,
     {
-        let paginator = self.paginate(db, 1);
-        let query = SelectStatement::new()
-            .expr(Expr::cust("COUNT(*) AS num_items"))
-            .from_subquery(
-                paginator.query.clone().clear_order_by().to_owned(),
-                "sub_query",
-            )
-            .to_owned();
-        let result = match db.query_one(&query)? {
-            Some(res) => res,
-            None => return Ok(0),
-        };
-        Ok(result.try_get::<i64>("", "num_items")? as u64)
+        count_rows(db, self.paginate(db, 1).query)
     }
 }
 

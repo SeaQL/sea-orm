@@ -5,10 +5,13 @@ pub use serde_json::Value as JsonValue;
 impl FromQueryResult for JsonValue {
     /// # Warnings
     /// If the database does not provide a data type for a value, that value may be lost.
-    #[allow(unused_variables, unused_mut)]
     fn from_query_result(res: &QueryResult, pre: &str) -> Result<Self, DbErr> {
         let mut map = Map::new();
-        #[allow(unused_macros)]
+        #[cfg(any(
+            feature = "sqlx-mysql",
+            feature = "sqlx-postgres",
+            feature = "sqlx-sqlite"
+        ))]
         macro_rules! try_get_type {
             ( $type: ty, $col: ident ) => {
                 if let Ok(v) = res.try_get::<Option<$type>>(pre, &$col) {
@@ -17,9 +20,9 @@ impl FromQueryResult for JsonValue {
                 }
             };
         }
-        match &res.row {
+        match res.row {
             #[cfg(feature = "sqlx-mysql")]
-            crate::QueryResultRow::SqlxMySql(row) => {
+            crate::QueryResultRow::SqlxMySql(ref row) => {
                 use serde_json::json;
                 use sqlx::{Column, MySql, Row, Type, TypeInfo};
                 for column in row.columns() {
@@ -89,7 +92,7 @@ impl FromQueryResult for JsonValue {
                 Ok(JsonValue::Object(map))
             }
             #[cfg(feature = "sqlx-postgres")]
-            crate::QueryResultRow::SqlxPostgres(row) => {
+            crate::QueryResultRow::SqlxPostgres(ref row) => {
                 use serde_json::json;
                 use sqlx::{Column, Postgres, Row, Type, postgres::types::Oid};
 
@@ -220,7 +223,7 @@ impl FromQueryResult for JsonValue {
                 Ok(JsonValue::Object(map))
             }
             #[cfg(feature = "sqlx-sqlite")]
-            crate::QueryResultRow::SqlxSqlite(row) => {
+            crate::QueryResultRow::SqlxSqlite(ref row) => {
                 use serde_json::json;
                 use sqlx::{Column, Row, Sqlite, Type};
                 for column in row.columns() {
@@ -272,7 +275,7 @@ impl FromQueryResult for JsonValue {
                 Ok(JsonValue::Object(map))
             }
             #[cfg(feature = "rusqlite")]
-            crate::QueryResultRow::Rusqlite(row) => {
+            crate::QueryResultRow::Rusqlite(ref row) => {
                 use crate::driver::rusqlite::RusqliteOwnedValue;
                 use serde_json::json;
 
@@ -296,7 +299,7 @@ impl FromQueryResult for JsonValue {
                 Ok(JsonValue::Object(map))
             }
             #[cfg(feature = "mock")]
-            crate::QueryResultRow::Mock(row) => {
+            crate::QueryResultRow::Mock(ref row) => {
                 for (column, value) in row.clone().into_column_value_tuples() {
                     let col = if !column.starts_with(pre) {
                         continue;
@@ -308,7 +311,7 @@ impl FromQueryResult for JsonValue {
                 Ok(JsonValue::Object(map))
             }
             #[cfg(feature = "proxy")]
-            crate::QueryResultRow::Proxy(row) => {
+            crate::QueryResultRow::Proxy(ref row) => {
                 for (column, value) in row.clone().into_column_value_tuples() {
                     let col = if !column.starts_with(pre) {
                         continue;
@@ -319,8 +322,6 @@ impl FromQueryResult for JsonValue {
                 }
                 Ok(JsonValue::Object(map))
             }
-            #[allow(unreachable_patterns)]
-            _ => unreachable!(),
         }
     }
 }

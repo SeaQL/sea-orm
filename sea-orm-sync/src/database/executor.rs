@@ -1,14 +1,14 @@
 use super::transaction::run_async_transaction_callback;
-#[cfg(not(feature = "sync"))]
-use crate::StatementBuilder;
 use crate::{
     AccessMode, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr,
     ExecResult, IsolationLevel, QueryResult, Statement, TransactionError, TransactionOptions,
     TransactionTrait,
 };
 use crate::{Schema, SchemaBuilder};
-use std::future::Future;
+#[cfg(not(feature = "sync"))]
 use std::pin::Pin;
+#[cfg(not(feature = "sync"))]
+use {sea_query::SelectStatement, std::borrow::Borrow};
 
 /// Either a borrowed [`DatabaseConnection`] / [`DatabaseTransaction`], or an
 /// owned [`DatabaseTransaction`].
@@ -40,7 +40,7 @@ impl<'c> From<&'c DatabaseTransaction> for DatabaseExecutor<'c> {
     }
 }
 
-impl ConnectionTrait for DatabaseExecutor<'_> {
+impl<'c> ConnectionTrait for DatabaseExecutor<'c> {
     fn get_database_backend(&self) -> DbBackend {
         match self {
             DatabaseExecutor::Connection(conn) => conn.get_database_backend(),
@@ -49,6 +49,20 @@ impl ConnectionTrait for DatabaseExecutor<'_> {
         }
     }
 
+    #[cfg(not(feature = "sync"))]
+    fn execute_raw<'conn, 'task>(&'conn self, stmt: Statement) -> Result<ExecResult, DbErr>
+    where
+        'conn: 'task,
+        Self: 'task,
+    {
+        match self {
+            DatabaseExecutor::Connection(conn) => conn.execute_raw(stmt),
+            DatabaseExecutor::Transaction(trans) => trans.execute_raw(stmt),
+            DatabaseExecutor::OwnedTransaction(trans) => trans.execute_raw(stmt),
+        }
+    }
+
+    #[cfg(feature = "sync")]
     fn execute_raw(&self, stmt: Statement) -> Result<ExecResult, DbErr> {
         match self {
             DatabaseExecutor::Connection(conn) => conn.execute_raw(stmt),
@@ -57,6 +71,24 @@ impl ConnectionTrait for DatabaseExecutor<'_> {
         }
     }
 
+    #[cfg(not(feature = "sync"))]
+    fn execute_unprepared<'conn, 'sql, 'task>(
+        &'conn self,
+        sql: &'sql str,
+    ) -> Result<ExecResult, DbErr>
+    where
+        'conn: 'task,
+        'sql: 'task,
+        Self: 'task,
+    {
+        match self {
+            DatabaseExecutor::Connection(conn) => conn.execute_unprepared(sql),
+            DatabaseExecutor::Transaction(trans) => trans.execute_unprepared(sql),
+            DatabaseExecutor::OwnedTransaction(trans) => trans.execute_unprepared(sql),
+        }
+    }
+
+    #[cfg(feature = "sync")]
     fn execute_unprepared(&self, sql: &str) -> Result<ExecResult, DbErr> {
         match self {
             DatabaseExecutor::Connection(conn) => conn.execute_unprepared(sql),
@@ -65,6 +97,23 @@ impl ConnectionTrait for DatabaseExecutor<'_> {
         }
     }
 
+    #[cfg(not(feature = "sync"))]
+    fn query_one_raw<'conn, 'task>(
+        &'conn self,
+        stmt: Statement,
+    ) -> Result<Option<QueryResult>, DbErr>
+    where
+        'conn: 'task,
+        Self: 'task,
+    {
+        match self {
+            DatabaseExecutor::Connection(conn) => conn.query_one_raw(stmt),
+            DatabaseExecutor::Transaction(trans) => trans.query_one_raw(stmt),
+            DatabaseExecutor::OwnedTransaction(trans) => trans.query_one_raw(stmt),
+        }
+    }
+
+    #[cfg(feature = "sync")]
     fn query_one_raw(&self, stmt: Statement) -> Result<Option<QueryResult>, DbErr> {
         match self {
             DatabaseExecutor::Connection(conn) => conn.query_one_raw(stmt),
@@ -73,7 +122,12 @@ impl ConnectionTrait for DatabaseExecutor<'_> {
         }
     }
 
-    fn query_all_raw(&self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr> {
+    #[cfg(not(feature = "sync"))]
+    fn query_all_raw<'conn, 'task>(&'conn self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr>
+    where
+        'conn: 'task,
+        Self: 'task,
+    {
         match self {
             DatabaseExecutor::Connection(conn) => conn.query_all_raw(stmt),
             DatabaseExecutor::Transaction(trans) => trans.query_all_raw(stmt),
@@ -81,21 +135,12 @@ impl ConnectionTrait for DatabaseExecutor<'_> {
         }
     }
 
-    #[cfg(not(feature = "sync"))]
-    fn query_rows_raw(&self, stmt: Statement) -> Result<crate::QueryRows<'_>, DbErr> {
+    #[cfg(feature = "sync")]
+    fn query_all_raw(&self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr> {
         match self {
-            DatabaseExecutor::Connection(conn) => conn.query_rows_raw(stmt),
-            DatabaseExecutor::Transaction(trans) => trans.query_rows_raw(stmt),
-            DatabaseExecutor::OwnedTransaction(trans) => trans.query_rows_raw(stmt),
-        }
-    }
-
-    #[cfg(not(feature = "sync"))]
-    fn query_rows<S: StatementBuilder>(&self, stmt: &S) -> Result<crate::QueryRows<'_>, DbErr> {
-        match self {
-            DatabaseExecutor::Connection(conn) => conn.query_rows(stmt),
-            DatabaseExecutor::Transaction(trans) => trans.query_rows(stmt),
-            DatabaseExecutor::OwnedTransaction(trans) => trans.query_rows(stmt),
+            DatabaseExecutor::Connection(conn) => conn.query_all_raw(stmt),
+            DatabaseExecutor::Transaction(trans) => trans.query_all_raw(stmt),
+            DatabaseExecutor::OwnedTransaction(trans) => trans.query_all_raw(stmt),
         }
     }
 }
@@ -103,6 +148,20 @@ impl ConnectionTrait for DatabaseExecutor<'_> {
 impl TransactionTrait for DatabaseExecutor<'_> {
     type Transaction = DatabaseTransaction;
 
+    #[cfg(not(feature = "sync"))]
+    fn begin<'conn, 'task>(&'conn self) -> Result<DatabaseTransaction, DbErr>
+    where
+        'conn: 'task,
+        Self: 'task,
+    {
+        match self {
+            DatabaseExecutor::Connection(conn) => conn.begin(),
+            DatabaseExecutor::Transaction(trans) => trans.begin(),
+            DatabaseExecutor::OwnedTransaction(trans) => trans.begin(),
+        }
+    }
+
+    #[cfg(feature = "sync")]
     fn begin(&self) -> Result<DatabaseTransaction, DbErr> {
         match self {
             DatabaseExecutor::Connection(conn) => conn.begin(),
@@ -111,6 +170,30 @@ impl TransactionTrait for DatabaseExecutor<'_> {
         }
     }
 
+    #[cfg(not(feature = "sync"))]
+    fn begin_with_config<'conn, 'task>(
+        &'conn self,
+        isolation_level: Option<IsolationLevel>,
+        access_mode: Option<AccessMode>,
+    ) -> Result<DatabaseTransaction, DbErr>
+    where
+        'conn: 'task,
+        Self: 'task,
+    {
+        match self {
+            DatabaseExecutor::Connection(conn) => {
+                conn.begin_with_config(isolation_level, access_mode)
+            }
+            DatabaseExecutor::Transaction(trans) => {
+                trans.begin_with_config(isolation_level, access_mode)
+            }
+            DatabaseExecutor::OwnedTransaction(trans) => {
+                trans.begin_with_config(isolation_level, access_mode)
+            }
+        }
+    }
+
+    #[cfg(feature = "sync")]
     fn begin_with_config(
         &self,
         isolation_level: Option<IsolationLevel>,
@@ -129,6 +212,23 @@ impl TransactionTrait for DatabaseExecutor<'_> {
         }
     }
 
+    #[cfg(not(feature = "sync"))]
+    fn begin_with_options<'conn, 'task>(
+        &'conn self,
+        options: TransactionOptions,
+    ) -> Result<DatabaseTransaction, DbErr>
+    where
+        'conn: 'task,
+        Self: 'task,
+    {
+        match self {
+            DatabaseExecutor::Connection(conn) => conn.begin_with_options(options),
+            DatabaseExecutor::Transaction(trans) => trans.begin_with_options(options),
+            DatabaseExecutor::OwnedTransaction(trans) => trans.begin_with_options(options),
+        }
+    }
+
+    #[cfg(feature = "sync")]
     fn begin_with_options(
         &self,
         options: TransactionOptions,
@@ -140,6 +240,26 @@ impl TransactionTrait for DatabaseExecutor<'_> {
         }
     }
 
+    #[cfg(not(feature = "sync"))]
+    fn transaction<'conn, 'task, F, T, E>(
+        &'conn self,
+        callback: F,
+    ) -> Result<T, TransactionError<E>>
+    where
+        F: for<'c> FnOnce(&'c DatabaseTransaction) -> Result<T, E> + 'task,
+        T: 'task,
+        E: std::fmt::Display + std::fmt::Debug + 'task,
+        'conn: 'task,
+        Self: 'task,
+    {
+        match self {
+            DatabaseExecutor::Connection(conn) => conn.transaction(callback),
+            DatabaseExecutor::Transaction(trans) => trans.transaction(callback),
+            DatabaseExecutor::OwnedTransaction(trans) => trans.transaction(callback),
+        }
+    }
+
+    #[cfg(feature = "sync")]
     fn transaction<F, T, E>(&self, callback: F) -> Result<T, TransactionError<E>>
     where
         F: for<'c> FnOnce(&'c DatabaseTransaction) -> Result<T, E>,
@@ -152,6 +272,34 @@ impl TransactionTrait for DatabaseExecutor<'_> {
         }
     }
 
+    #[cfg(not(feature = "sync"))]
+    fn transaction_with_config<'conn, 'task, F, T, E>(
+        &'conn self,
+        callback: F,
+        isolation_level: Option<IsolationLevel>,
+        access_mode: Option<AccessMode>,
+    ) -> Result<T, TransactionError<E>>
+    where
+        F: for<'c> FnOnce(&'c DatabaseTransaction) -> Result<T, E> + 'task,
+        T: 'task,
+        E: std::fmt::Display + std::fmt::Debug + 'task,
+        'conn: 'task,
+        Self: 'task,
+    {
+        match self {
+            DatabaseExecutor::Connection(conn) => {
+                conn.transaction_with_config(callback, isolation_level, access_mode)
+            }
+            DatabaseExecutor::Transaction(trans) => {
+                trans.transaction_with_config(callback, isolation_level, access_mode)
+            }
+            DatabaseExecutor::OwnedTransaction(trans) => {
+                trans.transaction_with_config(callback, isolation_level, access_mode)
+            }
+        }
+    }
+
+    #[cfg(feature = "sync")]
     fn transaction_with_config<F, T, E>(
         &self,
         callback: F,

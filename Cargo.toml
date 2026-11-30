@@ -1,6 +1,10 @@
 [workspace]
 members = [".", "sea-orm-macros", "sea-orm-codegen", "sea-orm-arrow"]
 
+[workspace.lints.clippy]
+large_futures   = "warn"
+manual_async_fn = "allow"
+
 [package]
 authors       = ["Chris Tsang <chris.2y3@outlook.com>"]
 categories    = ["database"]
@@ -14,6 +18,9 @@ name          = "sea-orm"
 repository    = "https://github.com/SeaQL/sea-orm"
 rust-version  = "1.94.0"
 version       = "2.0.4"
+
+[lints]
+workspace = true
 
 [package.metadata.docs.rs]
 features = [
@@ -63,6 +70,7 @@ log = { version = "0.4", default-features = false }
 mac_address = { version = "1.1", default-features = false, optional = true }
 ouroboros = { version = "0.18", default-features = false, optional = true }
 pgvector = { version = "~0.4", default-features = false, optional = true }
+pin-project-lite = "0.2.17"
 rust_decimal = { version = "1", default-features = false, features = [
     "std",
 ], optional = true }

@@ -2,7 +2,6 @@ use std::{sync::Arc, time::Duration};
 
 pub(crate) type Callback = Arc<dyn Fn(&Info<'_>) + Send + Sync>;
 
-#[allow(unused_imports)]
 pub(crate) use inner::metric;
 
 #[derive(Debug)]
@@ -18,7 +17,6 @@ pub struct Info<'a> {
 }
 
 mod inner {
-    #[allow(unused_macros)]
     macro_rules! metric {
         ($metric_callback:expr, $stmt:expr, $code:block) => {{
             let _start = $metric_callback.is_some().then(std::time::SystemTime::now);

@@ -42,6 +42,14 @@ impl std::fmt::Debug for EntitySchemaInfo {
     }
 }
 
+fn get_table_name(table_ref: Option<&TableRef>) -> &TableName {
+    match table_ref {
+        Some(TableRef::Table(table_name, _)) => table_name,
+        None => panic!("Expect TableCreateStatement is properly built"),
+        _ => unreachable!("Unexpected {table_ref:?}"),
+    }
+}
+
 impl SchemaBuilder {
     /// Creates a new schema builder
     pub fn new(schema: Schema) -> Self {
@@ -91,7 +99,7 @@ impl SchemaBuilder {
     where
         C: ConnectionTrait + sea_schema::Connection,
     {
-        let _existing =
+        let existing =
             match db.get_database_backend() {
                 #[cfg(feature = "sqlx-mysql")]
                 DbBackend::MySql => {
@@ -225,7 +233,11 @@ impl SchemaBuilder {
                         enums_by_schema: Default::default(),
                     }
                 }
-                #[allow(unreachable_patterns)]
+                #[cfg(not(all(
+                    feature = "sqlx-mysql",
+                    feature = "sqlx-postgres",
+                    any(feature = "sqlx-sqlite", feature = "rusqlite")
+                )))]
                 other => {
                     return Err(DbErr::BackendNotSupported {
                         db: other.as_str(),
@@ -234,17 +246,15 @@ impl SchemaBuilder {
                 }
             };
 
-        #[allow(unreachable_code)]
         let mut created_enums: Vec<Statement> = Default::default();
 
-        #[allow(unreachable_code)]
         for table_name in self.sorted_tables() {
-            if let Some(entity) = self
-                .entities
-                .iter()
-                .find(|entity| table_name == get_table_name(entity.table.get_table_name()))
-            {
-                entity.sync(db, &_existing, &mut created_enums).await?;
+            if let Some(entity) = {
+                self.entities.iter().find(move |entity| {
+                    &table_name == get_table_name(entity.table.get_table_name())
+                })
+            } {
+                entity.sync(db, &existing, &mut created_enums).await?;
             }
         }
 
@@ -258,11 +268,11 @@ impl SchemaBuilder {
         let mut created_enums: Vec<Statement> = Default::default();
 
         for table_name in self.sorted_tables() {
-            if let Some(entity) = self
-                .entities
-                .iter()
-                .find(|entity| table_name == get_table_name(entity.table.get_table_name()))
-            {
+            if let Some(entity) = {
+                self.entities.iter().find(move |entity| {
+                    &table_name == get_table_name(entity.table.get_table_name())
+                })
+            } {
                 entity.apply(db, &mut created_enums).await?;
             }
         }
@@ -286,7 +296,7 @@ impl SchemaBuilder {
 
         for entity in self.entities.iter() {
             let table_name = get_table_name(entity.table.get_table_name());
-            sorter.insert(table_name);
+            sorter.insert(table_name.clone());
         }
         for entity in self.entities.iter() {
             let self_table = get_table_name(entity.table.get_table_name());
@@ -295,7 +305,7 @@ impl SchemaBuilder {
                 let ref_table = get_table_name(fk.get_ref_table());
                 if self_table != ref_table {
                     // self cycle is okay
-                    sorter.add_dependency(ref_table, self_table.clone());
+                    sorter.add_dependency(ref_table.clone(), self_table.clone());
                 }
             }
         }
@@ -307,8 +317,8 @@ impl SchemaBuilder {
             // push leftover tables
             for entity in self.entities.iter() {
                 let table_name = get_table_name(entity.table.get_table_name());
-                if !sorted.contains(&table_name) {
-                    sorted.push(table_name);
+                if !sorted.contains(table_name) {
+                    sorted.push(table_name.clone());
                 }
             }
         }
@@ -347,7 +357,7 @@ impl DiscoveredSchema {
         let bare_entity_name = TableName(None, entity_table_name.1.clone());
         schema_tables
             .iter()
-            .find(|tbl| get_table_name(tbl.get_table_name()) == bare_entity_name)
+            .find(|tbl| get_table_name(tbl.get_table_name()) == &bare_entity_name)
     }
 
     fn find_enums(&self, entity_schema: Option<&str>) -> &[TypeCreateStatement] {
@@ -418,7 +428,7 @@ impl EntitySchemaInfo {
         }
         let table_name = get_table_name(self.table.get_table_name());
         // Use schema-aware lookup: find existing table in the correct schema
-        let existing_table = existing.find_table(self.schema_name.as_deref(), &table_name);
+        let existing_table = existing.find_table(self.schema_name.as_deref(), table_name);
         if let Some(existing_table) = existing_table {
             for column_def in self.table.get_columns() {
                 let existing_column = existing_table
@@ -536,11 +546,10 @@ impl EntitySchemaInfo {
                     if !already_unique {
                         let table_name =
                             self.table.get_table_name().expect("table must have a name");
-                        let tbl_str = table_name.sea_orm_table().to_string();
                         let table_ref = index_table_ref(table_name.clone(), db_backend);
                         db.execute(
                             Index::create()
-                                .name(format!("idx-{tbl_str}-{col_name}"))
+                                .name(format!("idx-{}-{col_name}", table_name.sea_orm_table()))
                                 .table(table_ref)
                                 .col(col_name.into_iden())
                                 .unique()
@@ -646,14 +655,6 @@ impl EntitySchemaInfo {
         }
         write!(f, " ]")?;
         write!(f, " }}")
-    }
-}
-
-fn get_table_name(table_ref: Option<&TableRef>) -> TableName {
-    match table_ref {
-        Some(TableRef::Table(table_name, _)) => table_name.clone(),
-        None => panic!("Expect TableCreateStatement is properly built"),
-        _ => unreachable!("Unexpected {table_ref:?}"),
     }
 }
 
