@@ -86,7 +86,8 @@ impl RelationColumns {
 #[derive(Clone)]
 pub(crate) struct Junction {
     pub(crate) module: Ident,
-    pub(crate) relation: Option<Ident>,
+    pub(crate) source_relation: Option<Ident>,
+    pub(crate) target_relation: Option<Ident>,
 }
 
 impl Junction {
@@ -110,9 +111,42 @@ impl Junction {
 
         let mut segments = path.segments.into_iter();
         let module = segments.next().expect("validated junction path").ident;
-        let relation = segments.next().map(|segment| segment.ident);
+        let source_relation = segments.next().map(|segment| segment.ident);
 
-        Ok(Self { module, relation })
+        Ok(Self {
+            module,
+            source_relation,
+            target_relation: None,
+        })
+    }
+
+    pub(crate) fn from_many_to_many(via: &LitStr, via_to: Option<&LitStr>) -> syn::Result<Self> {
+        let mut junction = Self::from_lit(via)?;
+        junction.target_relation = via_to.map(LitStr::parse).transpose()?;
+        Ok(junction)
+    }
+
+    pub(crate) fn source_def(&self) -> TokenStream {
+        if let Some(relation) = &self.source_relation {
+            self.relation_def(relation)
+        } else {
+            let module = &self.module;
+            quote!(<super::#module::Entity as sea_orm::Related<Entity>>::to())
+        }
+    }
+
+    pub(crate) fn target_def(&self, entity: &TypePath, fallback: Option<&Ident>) -> TokenStream {
+        if let Some(relation) = self.target_relation.as_ref().or(fallback) {
+            self.relation_def(relation)
+        } else {
+            let module = &self.module;
+            quote!(<super::#module::Entity as sea_orm::Related<#entity>>::to())
+        }
+    }
+
+    fn relation_def(&self, relation: &Ident) -> TokenStream {
+        let module = &self.module;
+        quote!(sea_orm::RelationTrait::def(&super::#module::Relation::#relation))
     }
 }
 
