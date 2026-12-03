@@ -175,7 +175,6 @@
 //! # }
 //! ```
 //!
-//! AI-generated:
 //! If a many-to-many junction has multiple foreign keys to the same entity, specify which relation to use:
 //!
 //! - Use `via = "junction::Relation"` to select the source relation.
