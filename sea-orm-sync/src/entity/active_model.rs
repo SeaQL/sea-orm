@@ -12,6 +12,20 @@ use crate::{
 use sea_query::ValueTuple;
 use std::fmt::Debug;
 
+fn check_junction_relation<J: EntityTrait, E: EntityTrait>(
+    role: &str,
+    relation: &RelationDef,
+) -> Result<(), DbErr> {
+    let junction = J::default().table_ref();
+    let endpoint = E::default().table_ref();
+    if relation.is_owner || relation.from_tbl != junction || relation.to_tbl != endpoint {
+        return Err(DbErr::Type(format!(
+            "Many-to-many {role} relation must be a belongs-to from {junction:?} to {endpoint:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// The editable counterpart of a [`Model`](crate::ModelTrait), used to build
 /// `INSERT` and `UPDATE` statements.
 ///
@@ -944,6 +958,28 @@ pub trait ActiveModelTrait: Clone + Debug {
         establish_links::<_, J, _, C>(self, related_models, delete_leftover, db, left, right)
     }
 
+    #[doc(hidden)]
+    fn establish_links_with_defs<J, R, RM, C>(
+        &self,
+        _: J,
+        (source, target): (RelationDef, RelationDef),
+        related_models: &[RM],
+        delete_leftover: bool,
+        db: &C,
+    ) -> Result<(), DbErr>
+    where
+        R: EntityTrait,
+        RM: ActiveModelTrait<Entity = R>,
+        J: EntityTrait,
+        J::Model: IntoActiveModel<J::ActiveModel>,
+        J::ActiveModel: ActiveModelBehavior,
+        C: ConnectionTrait,
+    {
+        check_junction_relation::<J, Self::Entity>("source", &source)?;
+        check_junction_relation::<J, R>("target", &target)?;
+        establish_links::<_, J, _, C>(self, related_models, delete_leftover, db, source, target)
+    }
+
     /// Establish links for self-referencing many-to-many relation
     #[doc(hidden)]
     fn establish_links_self<J, RM, C>(
@@ -990,14 +1026,29 @@ pub trait ActiveModelTrait: Clone + Debug {
 
     /// Inverse of establish link, break links between two many-to-many models
     #[doc(hidden)]
-    #[cfg_attr(not(feature = "sync"), expect(clippy::large_futures))]
-    fn delete_links<J, C>(&self, _: J, db: &C) -> Result<DeleteResult, DbErr>
+    fn delete_links<J, C>(&self, junction: J, db: &C) -> Result<DeleteResult, DbErr>
     where
         J: EntityTrait + Related<Self::Entity>,
         C: ConnectionTrait,
     {
+        let rel_def = <J as Related<Self::Entity>>::to();
+        self.delete_links_with_def(junction, rel_def, db)
+    }
+
+    #[doc(hidden)]
+    #[cfg_attr(not(feature = "sync"), expect(clippy::large_futures))]
+    fn delete_links_with_def<J, C>(
+        &self,
+        _: J,
+        rel_def: RelationDef,
+        db: &C,
+    ) -> Result<DeleteResult, DbErr>
+    where
+        J: EntityTrait,
+        C: ConnectionTrait,
+    {
         let query = {
-            let rel_def = <J as Related<Self::Entity>>::to();
+            check_junction_relation::<J, Self::Entity>("source", &rel_def)?;
             let id = get_key_from_active_model(&rel_def.to_col, self)?;
 
             J::delete_many().filter(

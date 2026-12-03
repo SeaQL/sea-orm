@@ -882,6 +882,134 @@ fn test_belongs_to_duplicate_target() -> Result<(), DbErr> {
     Ok(())
 }
 
+mod many_to_many_junction_relations {
+    use super::*;
+    use crate::common::blogger::user;
+
+    mod post {
+        use sea_orm::entity::prelude::*;
+
+        #[sea_orm::model]
+        #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+        #[sea_orm(table_name = "post")]
+        pub struct Model {
+            #[sea_orm(primary_key)]
+            pub id: i32,
+            #[sea_orm(
+                has_many,
+                via = "post_view::ViewedPost",
+                via_to = "Viewer",
+                relation_enum = "Viewers"
+            )]
+            pub viewers: HasMany<super::user::Entity>,
+        }
+
+        impl ActiveModelBehavior for ActiveModel {}
+    }
+
+    mod post_view {
+        use sea_orm::entity::prelude::*;
+
+        #[sea_orm::model]
+        #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+        #[sea_orm(table_name = "post_view")]
+        pub struct Model {
+            #[sea_orm(primary_key, auto_increment = false)]
+            pub post_id: i32,
+            #[sea_orm(primary_key, auto_increment = false)]
+            pub viewer_id: i32,
+            pub reposted_post_id: Option<i32>,
+            pub recorded_by_id: Option<i32>,
+            #[sea_orm(belongs_to, relation_enum = "ViewedPost", from = "post_id", to = "id")]
+            pub post: BelongsTo<super::post::Entity>,
+            #[sea_orm(
+                belongs_to,
+                relation_enum = "RepostedPost",
+                from = "reposted_post_id",
+                to = "id",
+                on_delete = "SetNull"
+            )]
+            pub reposted_post: BelongsTo<Option<super::post::Entity>>,
+            #[sea_orm(belongs_to, relation_enum = "Viewer", from = "viewer_id", to = "id")]
+            pub viewer: BelongsTo<super::user::Entity>,
+            #[sea_orm(
+                belongs_to,
+                relation_enum = "RecordedBy",
+                from = "recorded_by_id",
+                to = "id"
+            )]
+            pub recorded_by: BelongsTo<Option<super::user::Entity>>,
+        }
+
+        impl ActiveModelBehavior for ActiveModel {}
+    }
+
+    #[sea_orm_macros::test]
+    fn reads_and_writes_use_the_selected_foreign_keys() -> Result<(), DbErr> {
+        let ctx = TestContext::new("test_many_to_many_junction_relations");
+        let db = &ctx.db;
+
+        db.get_schema_builder()
+            .register(user::Entity)
+            .register(post::Entity)
+            .register(post_view::Entity)
+            .apply(db)?;
+
+        let alice = user::ActiveModel::builder()
+            .set_name("Alice")
+            .set_email("alice@sea-ql.org")
+            .insert(db)?;
+        let bob = user::ActiveModel::builder()
+            .set_name("Bob")
+            .set_email("bob@sea-ql.org")
+            .insert(db)?;
+        let post = post::ActiveModel::builder().insert(db)?;
+        let other_post = post::ActiveModel::builder().insert(db)?;
+        let other_view = post_view::Model {
+            post_id: other_post.id,
+            viewer_id: bob.id,
+            reposted_post_id: Some(post.id),
+            recorded_by_id: Some(alice.id),
+        };
+        other_view.clone().into_active_model().insert(db)?;
+
+        let mut edit = post.clone().into_active_model();
+        edit.viewers.append(alice.clone());
+        let mut edit = edit.save(db)?;
+        let new_view = post_view::Entity::find_by_id((post.id, alice.id))
+            .one(db)?
+            .expect("view for this post and user");
+        assert_eq!(
+            (new_view.reposted_post_id, new_view.recorded_by_id),
+            (None, None)
+        );
+
+        assert_eq!(
+            post.find_related(user::Entity).all(db)?,
+            [user::Model::from(alice)]
+        );
+
+        edit.viewers.replace_all([]);
+        let edit = edit.save(db)?;
+        assert_eq!(post_view::Entity::find().all(db)?, [other_view.clone()]);
+
+        new_view.into_active_model().insert(db)?;
+        edit.delete(db)?;
+        assert!(post::Entity::find_by_id(post.id).one(db)?.is_none());
+        assert_eq!(
+            post_view::Entity::find().all(db)?,
+            [post_view::Model {
+                reposted_post_id: None,
+                ..other_view
+            }]
+        );
+
+        ctx.delete();
+
+        Ok(())
+    }
+}
+
 #[sea_orm_macros::test]
 fn test_clear_belongs_to_clears_unset_fk() -> Result<(), DbErr> {
     use common::bakery_dense::{bakery, cake};

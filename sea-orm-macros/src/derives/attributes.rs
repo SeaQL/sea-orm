@@ -54,6 +54,7 @@ pub mod compound_attr {
         pub self_ref: Option<()>,
         pub skip_fk: Option<()>,
         pub via: Option<syn::LitStr>,
+        pub via_to: Option<syn::LitStr>,
         pub via_rel: Option<syn::LitStr>,
         pub from: Option<syn::LitStr>,
         pub to: Option<syn::LitStr>,

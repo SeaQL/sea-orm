@@ -1,6 +1,6 @@
 use super::active_model::ActiveModelFields;
 use super::attributes::compound_attr;
-use super::model_ex::infer_relation_name_from_entity;
+use super::model_ex::{infer_relation_name_from_entity, relation_variant_ident};
 use super::util::{
     CardinalityKind, CompoundKind, CompoundType, Junction, RelationColumns, async_body,
     async_return_type, await_token, clone_with_mixed_site_span, consume_meta, escape_rust_keyword,
@@ -23,6 +23,7 @@ enum RelationAttr {
     },
     ManyToMany {
         junction: Junction,
+        relation_enum: Option<LitStr>,
     },
     ManyToManySelf {
         junction_module: Ident,
@@ -51,7 +52,7 @@ impl RelationAttr {
                     ));
                 }
                 let junction = Junction::from_lit(via)?;
-                if junction.relation.is_some() {
+                if junction.source_relation.is_some() {
                     return Err(syn::Error::new(
                         via.span(),
                         "`self_ref` via must name a junction entity",
@@ -138,6 +139,24 @@ impl RelationAttr {
                 }))
             }
             compound_attr::SeaOrm {
+                has_many: Some(_),
+                via: Some(via),
+                via_to,
+                relation_enum,
+                ..
+            } => {
+                if compound_type.kind != CompoundKind::HasMany {
+                    return Err(syn::Error::new_spanned(
+                        field_ident,
+                        "has_many via must be paired with HasMany",
+                    ));
+                }
+                Ok(Some(Self::ManyToMany {
+                    junction: Junction::from_many_to_many(via, via_to.as_ref())?,
+                    relation_enum: relation_enum.clone(),
+                }))
+            }
+            compound_attr::SeaOrm {
                 relation_enum: Some(_),
                 ..
             } => Ok(None),
@@ -164,21 +183,6 @@ impl RelationAttr {
                     ));
                 }
                 Ok(Some(Self::HasMany))
-            }
-            compound_attr::SeaOrm {
-                has_many: Some(_),
-                via: Some(via),
-                ..
-            } => {
-                if compound_type.kind != CompoundKind::HasMany {
-                    return Err(syn::Error::new_spanned(
-                        field_ident,
-                        "has_many via must be paired with HasMany",
-                    ));
-                }
-                Ok(Some(Self::ManyToMany {
-                    junction: Junction::from_lit(via)?,
-                }))
             }
             _ => Ok(None),
         }
@@ -640,11 +644,32 @@ impl ActiveModelActionTokens {
                             entity: &compound_type.entity,
                         }))
                     }
-                    RelationAttr::ManyToMany { junction } if is_unique_relation_target => {
+                    RelationAttr::ManyToMany {
+                        junction,
+                        relation_enum,
+                    } => {
+                        // When a named path has a generated `Related` impl, preserve
+                        // the junction target variant that impl historically selects.
+                        let use_query_variant = is_unique_relation_target
+                            && (relation_enum.is_some() || junction.source_relation.is_some());
+                        let kind = if use_query_variant
+                            || junction.source_relation.is_some()
+                            || junction.target_relation.is_some()
+                        {
+                            let target = &compound_type.entity;
+                            let query_variant = use_query_variant
+                                .then(|| relation_variant_ident(target, relation_enum.as_ref()));
+                            ManyToManyKind::ByDefinition {
+                                source: junction.source_def(),
+                                target: junction.target_def(target, query_variant.as_ref()),
+                            }
+                        } else {
+                            ManyToManyKind::ByRelatedEntity
+                        };
                         Some(Relation::ManyToMany(ManyToManyField {
                             ident,
                             junction_module: &junction.module,
-                            kind: ManyToManyKind::Standard,
+                            kind,
                         }))
                     }
                     RelationAttr::ManyToManySelf {
@@ -1291,8 +1316,14 @@ impl HasManySelfField<'_> {
 }
 
 enum ManyToManyKind {
-    Standard,
-    SelfRef { reverse: bool },
+    ByRelatedEntity,
+    ByDefinition {
+        source: TokenStream,
+        target: TokenStream,
+    },
+    SelfRef {
+        reverse: bool,
+    },
 }
 
 struct ManyToManyField<'a> {
@@ -1313,17 +1344,28 @@ impl ManyToManyField<'_> {
         let field_binding = clone_with_mixed_site_span(ident);
         let junction_module = self.junction_module;
         let junction_entity = quote!(super::#junction_module::Entity);
-        let (establish_links, delete_links) = match &self.kind {
-            ManyToManyKind::Standard => ("establish_links", "delete_links"),
-            ManyToManyKind::SelfRef { reverse: false } => {
-                ("establish_links_self", "delete_links_self")
-            }
-            ManyToManyKind::SelfRef { reverse: true } => {
-                ("establish_links_self_rev", "delete_links_self")
+        let save_args = quote!(model.#ident.as_slice(), model.#ident.is_replace(), db);
+        let (save_links, delete_links) = match &self.kind {
+            ManyToManyKind::ByRelatedEntity => (
+                quote!(model.establish_links(#junction_entity, #save_args)),
+                quote!(self.delete_links(#junction_entity, db)),
+            ),
+            ManyToManyKind::ByDefinition { source, target } => (
+                quote!(model.establish_links_with_defs(#junction_entity, (#source, #target), #save_args)),
+                quote!(self.delete_links_with_def(#junction_entity, #source, db)),
+            ),
+            ManyToManyKind::SelfRef { reverse } => {
+                let establish_links = if *reverse {
+                    quote!(establish_links_self_rev)
+                } else {
+                    quote!(establish_links_self)
+                };
+                (
+                    quote!(model.#establish_links(#junction_entity, #save_args)),
+                    quote!(self.delete_links_self(#junction_entity, db)),
+                )
             }
         };
-        let establish_links = Ident::new(establish_links, ident.span());
-        let delete_links = Ident::new(delete_links, ident.span());
 
         let many_to_many_before_action = quote! {
             let #field_binding = self.#ident.take();
@@ -1340,16 +1382,11 @@ impl ManyToManyField<'_> {
                 };
                 model.#ident.push(item);
             }
-            model.#establish_links(
-                #junction_entity,
-                model.#ident.as_slice(),
-                model.#ident.is_replace(),
-                db
-            )#await_?;
+            #save_links #await_?;
         };
 
         let many_to_many_delete = quote! {
-            deleted.merge(self.#delete_links(#junction_entity, db)#await_?);
+            deleted.merge(#delete_links #await_?);
         };
 
         output

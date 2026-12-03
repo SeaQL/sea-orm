@@ -13,6 +13,15 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 - Support invoking `sea-orm-cli` as a Cargo subcommand (`cargo sea generate entity`, `cargo sea migrate`) https://github.com/SeaQL/sea-orm/pull/3187
 
+- Add the `via_to` model attribute to select the target relation when a many-to-many junction has multiple foreign keys to the target entity. Use `via = "junction::Relation"` to select the source relation.
+
+    For example, on the `post` model, select `post_view::Relation::ViewedPost` for the post and `post_view::Relation::Viewer` for the user:
+
+    ```rust
+    #[sea_orm(has_many, via = "post_view::ViewedPost", via_to = "Viewer")]
+    pub viewers: HasMany<super::user::Entity>,
+    ```
+
 - Add the opt-in `feat-sqlite-transactional-migrations` feature to `sea-orm-migration` to run SQLite migrations in transactions by default
 
 - Add `MigratorTrait::ignore_missing_migrations` to let an older build migrate a database that a newer one has already migrated, instead of failing on the migrations it does not know
@@ -134,6 +143,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 - Return a connection error when executing raw queries or unprepared statements on a disconnected connection with `tracing-spans` enabled
 
 - Fix concurrent `Migrator::up` / `Migrator::down` on PostgreSQL failing or applying a migration twice when several processes migrate the same database at once
+
+- Fix nested `ActiveModel` saves silently skipping many-to-many changes when another relation targets the same entity. Deleting the source record now also cleans up its junction rows. https://github.com/SeaQL/sea-orm/issues/3276
 
 ### Compatibility Notes
 

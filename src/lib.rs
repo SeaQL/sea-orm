@@ -175,6 +175,16 @@
 //! # }
 //! ```
 //!
+//! If a many-to-many junction has multiple foreign keys to the same entity, specify which relation to use:
+//!
+//! - Use `via = "junction::Relation"` to select the source relation.
+//! - Use `via_to = "Relation"` to select the target relation.
+//!
+//! ```ignore
+//! #[sea_orm(has_many, via = "post_view::ViewedPost", via_to = "Viewer")]
+//! pub viewers: HasMany<super::user::Entity>,
+//! ```
+//!
 //! ## Smart Entity Loader
 //! The Entity Loader intelligently uses join for 1-1 and data loader for 1-N relations,
 //! eliminating the N+1 problem even when performing nested queries.
