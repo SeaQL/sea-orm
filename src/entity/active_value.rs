@@ -370,7 +370,7 @@ where
     /// assert_eq!(value, ActiveValue::Set("old"));
     ///
     /// // since `value` is Some, we replace the set value
-    /// value.set_ne_and(Some("new"));
+    /// value.set_some(Some("new"));
     /// assert_eq!(value, ActiveValue::Set("new"));
     /// ```
     pub fn set_some(&mut self, value: Option<V>)
