@@ -1318,7 +1318,16 @@ where
         };
 
         let leftover = if delete_leftover || needs_conflict_check {
-            J::ActiveModel::find_belongs_to_model(&left, model, db.get_database_backend())?
+            let mut query =
+                J::ActiveModel::find_belongs_to_model(&left, model, db.get_database_backend())?;
+            for column in right.from_col.iter() {
+                use sea_query::{Expr, ExprTrait};
+                query = query.filter(
+                    Expr::col((right.from_tbl.sea_orm_table().clone(), column.clone()))
+                        .is_not_null(),
+                );
+            }
+            query
                 .all(db)?
                 .into_iter()
                 .map(|item| {

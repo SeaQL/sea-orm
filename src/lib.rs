@@ -177,11 +177,11 @@
 //!
 //! If a many-to-many junction has multiple foreign keys to the same entity, specify which relation to use:
 //!
-//! - Use `via = "junction::Relation"` to select the source relation.
-//! - Use `via_to = "Relation"` to select the target relation.
+//! - Use `from` to select the junction's relation to the source entity.
+//! - Use `to` to select the junction's relation to the target entity.
 //!
 //! ```ignore
-//! #[sea_orm(has_many, via = "post_view::ViewedPost", via_to = "Viewer")]
+//! #[sea_orm(has_many, via = "post_view", from = "ViewedPost", to = "Viewer")]
 //! pub viewers: HasMany<super::user::Entity>,
 //! ```
 //!

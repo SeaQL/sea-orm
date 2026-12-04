@@ -246,6 +246,13 @@ pub(crate) fn relation_variant_ident(entity: &TypePath, name: Option<&LitStr>) -
     }
 }
 
+pub(super) fn relation_load_name(entity: &TypePath, name: Option<&LitStr>) -> String {
+    name.map_or_else(
+        || relation_variant_ident(entity, None).to_string(),
+        LitStr::value,
+    )
+}
+
 enum RelationVariants {
     Inferred,
     Named(LitStr),
@@ -315,6 +322,7 @@ impl RelationVariants {
 struct ModelExRelationOutput {
     relation_enum_variants: Punctuated<TokenStream, Comma>,
     related_entity_enum_variants: Punctuated<TokenStream, Comma>,
+    related_entity_load_targets: TokenStream,
     impl_related_trait: TokenStream,
 }
 
@@ -380,14 +388,6 @@ impl RelationAttr {
         field: &Field,
         compound_type: &CompoundType,
     ) -> syn::Result<Self> {
-        if let Some(via_to) = &attrs.via_to
-            && !(attrs.has_many.is_some() && attrs.via.is_some() && attrs.self_ref.is_none())
-        {
-            return Err(syn::Error::new_spanned(
-                via_to,
-                "`via_to` requires a non-self-referencing `has_many` with `via`",
-            ));
-        }
         match &attrs {
             compound_attr::SeaOrm {
                 belongs_to: Some(_),
@@ -486,6 +486,45 @@ impl CompoundField {
     }
 }
 
+fn has_many_loader_relation(
+    attr: &HasManyAttr,
+    entity: &TypePath,
+) -> (Option<LitStr>, EntityLoaderFieldKind) {
+    match attr {
+        HasManyAttr::Standard {
+            relation_variants,
+            has_many,
+            via,
+            reverse,
+            ..
+        } => {
+            let kind = match (is_self_entity(entity), via) {
+                (true, Some(junction)) => EntityLoaderFieldKind::ManyToManySelf {
+                    junction_module: junction.module.clone(),
+                    reverse: *reverse,
+                },
+                (true, None) => EntityLoaderFieldKind::HasManySelf,
+                (false, Some(junction)) => EntityLoaderFieldKind::ManyToMany {
+                    declared_junction: has_many.then(|| junction.clone()),
+                },
+                (false, None) => EntityLoaderFieldKind::HasMany,
+            };
+            (relation_variants.explicit_name().cloned(), kind)
+        }
+        HasManyAttr::ManyToManySelf {
+            relation_enum,
+            junction_module,
+            direction,
+        } => (
+            relation_enum.clone(),
+            EntityLoaderFieldKind::ManyToManySelf {
+                junction_module: junction_module.clone(),
+                reverse: matches!(direction, ManyToManySelfDirection::Reverse),
+            },
+        ),
+    }
+}
+
 fn entity_loader_field(field: &Ident, compound: &CompoundField) -> EntityLoaderField {
     let entity = &compound.compound_type.entity;
     let self_entity = is_self_entity(entity);
@@ -506,44 +545,7 @@ fn entity_loader_field(field: &Ident, compound: &CompoundField) -> EntityLoaderF
                 EntityLoaderFieldKind::HasOne
             },
         ),
-        Some(RelationAttr::HasMany(attr)) => {
-            let (relation_enum, junction_module, reverse) = match attr {
-                HasManyAttr::Standard {
-                    relation_variants,
-                    via,
-                    reverse,
-                    ..
-                } => (
-                    relation_variants.explicit_name().cloned(),
-                    via.as_ref().map(|junction| junction.module.clone()),
-                    *reverse,
-                ),
-                HasManyAttr::ManyToManySelf {
-                    relation_enum,
-                    junction_module,
-                    direction,
-                } => (
-                    relation_enum.clone(),
-                    Some(junction_module.clone()),
-                    matches!(direction, ManyToManySelfDirection::Reverse),
-                ),
-            };
-            let kind = if self_entity {
-                if let Some(junction_module) = junction_module {
-                    EntityLoaderFieldKind::ManyToManySelf {
-                        junction_module,
-                        reverse,
-                    }
-                } else {
-                    EntityLoaderFieldKind::HasManySelf
-                }
-            } else if junction_module.is_some() {
-                EntityLoaderFieldKind::ManyToMany
-            } else {
-                EntityLoaderFieldKind::HasMany
-            };
-            (relation_enum, kind)
-        }
+        Some(RelationAttr::HasMany(attr)) => has_many_loader_relation(attr, entity),
         None => (
             None,
             match compound.compound_type.kind {
@@ -605,6 +607,10 @@ fn expand_related_entity_variants_into(
         #[sea_orm(entity = #related_entity_lit #extra)]
         #relation_enum
     });
+    let name = relation_load_name(entity, relation_variants.explicit_name());
+    output.related_entity_load_targets.extend(quote! {
+        Self::#relation_enum => (sea_orm::compound::LoadTarget::Relation(#name.to_owned()), None),
+    });
 
     if let Some(relation_enum_ref) = relation_variants.reverse_ident(&relation_enum) {
         let relation_def = format!("Relation::{relation_enum}.def().rev()");
@@ -612,6 +618,9 @@ fn expand_related_entity_variants_into(
             #[doc = " Generated by sea-orm-macros"]
             #[sea_orm(entity = #related_entity_lit def = #relation_def)]
             #relation_enum_ref
+        });
+        output.related_entity_load_targets.extend(quote! {
+            Self::#relation_enum_ref => (sea_orm::compound::LoadTarget::Relation(stringify!(#relation_enum_ref).to_owned()), None),
         });
     }
 }
@@ -1063,7 +1072,6 @@ impl HasManyAttr {
             belongs_to,
             self_ref,
             via,
-            via_to,
             via_rel,
             from,
             to,
@@ -1090,7 +1098,13 @@ impl HasManyAttr {
         }
         let junction = match via
             .as_ref()
-            .map(|via| Junction::from_many_to_many(via, via_to.as_ref()))
+            .map(|via| {
+                if has_many.is_some() && !is_self_ref {
+                    Junction::from_many_to_many(via, from.as_ref(), to.as_ref())
+                } else {
+                    Junction::from_lit(via)
+                }
+            })
             .transpose()
         {
             Ok(junction) => junction,
@@ -1355,6 +1369,7 @@ pub fn expand_derive_model_ex(
     let ModelExRelationOutput {
         relation_enum_variants,
         related_entity_enum_variants,
+        related_entity_load_targets,
         impl_related_trait,
     } = ModelExRelationOutput::from_schema(&schema);
 
@@ -1377,6 +1392,12 @@ pub fn expand_derive_model_ex(
             #[derive(Copy, Clone, Debug, EnumIter, DeriveRelatedEntity)]
             #vis enum RelatedEntity {
                 #related_entity_enum_variants
+            }
+
+            impl EntityLoaderWithParam for RelatedEntity {
+                fn into_with_param(self) -> (sea_orm::compound::LoadTarget, Option<sea_orm::compound::LoadTarget>) {
+                    match self { #related_entity_load_targets }
+                }
             }
         }
     } else {
