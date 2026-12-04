@@ -80,12 +80,24 @@ fn sync(session: &mut Session, args: &EntitySyncArgs) -> Result<Option<Generated
 
     let mut excluded = Vec::new();
     if args.review_all {
-        let Some(rejected) = review(&planned)? else {
-            return Ok(aborted());
+        let full = planned;
+        // Rejections conflicting with kept changes ⇒ explain, review again
+        planned = loop {
+            let Some(rejected) = review(&full)? else {
+                return Ok(aborted());
+            };
+            if rejected.is_empty() {
+                break full;
+            }
+            match session.plan(&decisions, &rejected) {
+                Ok(p) => {
+                    excluded = rejected;
+                    break p;
+                }
+                Err(e) => println!("\n{}\n{}", e.to_string().red(), "Review again.".yellow()),
+            }
         };
-        if !rejected.is_empty() {
-            excluded = rejected;
-            planned = session.plan(&decisions, &excluded)?;
+        if !excluded.is_empty() {
             if planned.operations.is_empty() {
                 println!("{}", "Every change excluded. Nothing to migrate.".yellow());
                 return Ok(None);

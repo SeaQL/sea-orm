@@ -3,7 +3,7 @@
 use super::snapshot::NormalizedType;
 use crate::DbBackend;
 use sea_query::{
-    ColumnType, Expr, MysqlQueryBuilder, PostgresQueryBuilder, Query, SqliteQueryBuilder,
+    ColumnType, Expr, MysqlQueryBuilder, PostgresQueryBuilder, Query, RcOrArc, SqliteQueryBuilder,
     TableBuilder,
 };
 
@@ -12,7 +12,9 @@ pub(crate) fn normalize_type(backend: DbBackend, ty: &ColumnType) -> NormalizedT
     let mut sql = String::new();
     match backend {
         DbBackend::MySql => MysqlQueryBuilder.prepare_column_type(ty, &mut sql),
-        DbBackend::Postgres => PostgresQueryBuilder.prepare_column_type(ty, &mut sql),
+        DbBackend::Postgres => {
+            PostgresQueryBuilder.prepare_column_type(&enum_as_custom(ty), &mut sql)
+        }
         DbBackend::Sqlite => TableBuilder::prepare_column_type(&SqliteQueryBuilder, ty, &mut sql),
     }
     let sql = match (backend, sql.as_str()) {
@@ -35,6 +37,15 @@ pub(crate) fn normalize_type(backend: DbBackend, ty: &ColumnType) -> NormalizedT
     NormalizedType {
         sql,
         raw: ty.clone(),
+    }
+}
+
+/// Live Postgres enums are `Enum`, entity ones `Custom`; sea-query may quote only `Enum`.
+fn enum_as_custom(ty: &ColumnType) -> ColumnType {
+    match ty {
+        ColumnType::Enum { name, .. } => ColumnType::Custom(name.clone()),
+        ColumnType::Array(inner) => ColumnType::Array(RcOrArc::new(enum_as_custom(inner))),
+        _ => ty.clone(),
     }
 }
 
@@ -71,4 +82,22 @@ pub(crate) fn normalize_default(backend: DbBackend, expr: &Expr) -> String {
         _ => sql,
     };
     sql.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_query::{Alias, IntoIden};
+
+    /// Live Postgres enums are `Enum`, entity ones `Custom`; newer sea-query quotes only `Enum`.
+    #[test]
+    fn postgres_enum_spelled_like_custom() {
+        let live = ColumnType::Enum {
+            name: Alias::new("mood").into_iden(),
+            variants: vec![],
+        };
+        let sql = |ty| normalize_type(DbBackend::Postgres, &ty).sql;
+        assert_eq!(sql(live.clone()), "mood");
+        assert_eq!(sql(ColumnType::Array(RcOrArc::new(live))), "mood[]");
+    }
 }

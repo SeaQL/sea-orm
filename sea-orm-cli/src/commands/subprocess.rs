@@ -133,10 +133,12 @@ pub fn cargo_run(
         cmd.env("DATABASE_SCHEMA", schema);
     }
 
-    // Append to any existing RUSTFLAGS rather than clobbering them
+    // Append to existing RUSTFLAGS; unchanged flags reuse user's build artifacts
     let existing = std::env::var("RUSTFLAGS").unwrap_or_default();
     let new_flags = if existing.is_empty() {
         "-A warnings".to_string()
+    } else if existing.contains("-A warnings") {
+        existing
     } else {
         format!("{existing} -A warnings")
     };

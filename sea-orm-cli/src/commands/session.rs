@@ -117,7 +117,15 @@ impl Session {
             stdout: BufReader::new(child.stdout.take().expect("piped")),
             child,
         };
-        let hello = session.call(&Request::Hello { protocol: PROTOCOL })?;
+        let hello = session
+            .call(&Request::Hello { protocol: PROTOCOL })
+            .map_err(|e| {
+                format!(
+                    "{e}\nIf it says `unrecognized subcommand 'session'`, sea-orm-migration is \
+                     older than sea-orm-cli {}; upgrade it to match.",
+                    env!("CARGO_PKG_VERSION")
+                )
+            })?;
         check_hello(hello)?;
         Ok(session)
     }

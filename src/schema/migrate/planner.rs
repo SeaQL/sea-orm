@@ -4,7 +4,7 @@
 use super::compat;
 use super::diff::{Change, ChangeKey, ColumnAspects, Diff, Mappings, diff};
 use super::operation::Operation;
-use super::snapshot::{Column, EnumId, Snapshot, Table};
+use super::snapshot::{Column, EnumId, ForeignKey, Snapshot, Table};
 use crate::{DbBackend, DbErr, TableId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
@@ -186,12 +186,24 @@ pub fn plan(
 
     let mut operations = Vec::new();
     let mut warnings = Vec::new();
+    // Objects referenced by FKs that only got a warning
+    let mut kept = BTreeSet::new();
     for change in diff.changes {
         let key = change.key();
-        if !asker.withheld.contains(&key) {
-            convert(change, key, backend, &mut operations, &mut warnings);
+        if asker.withheld.contains(&key) {
+            continue;
+        }
+        let refs = match &change {
+            Change::ForeignKeyRemoved { table, fk } => fk_refs(table, fk),
+            _ => vec![],
+        };
+        let before = operations.len();
+        convert(change, key, backend, &mut operations, &mut warnings);
+        if operations.len() == before {
+            kept.extend(refs);
         }
     }
+    keep_referenced(&mut operations, kept, &mut warnings);
     check_exclusions(&operations, excluded)?;
     operations.retain(|o| !excluded.contains(&o.key));
     warnings.retain(|w| !excluded.contains(&w.key));
@@ -619,14 +631,29 @@ fn provides(op: &Operation) -> Vec<Object> {
     }
 }
 
+fn table_obj(t: &TableId) -> Object {
+    Object::Table(t.clone())
+}
+
+fn column_objs(t: &TableId, cs: &[String]) -> Vec<Object> {
+    cs.iter()
+        .map(|c| Object::Column(t.clone(), c.clone()))
+        .collect()
+}
+
+fn enum_of(c: &Column) -> Object {
+    Object::Enum(c.ty.sql.trim_end_matches("[]").to_owned())
+}
+
+/// FK columns plus target table and columns.
+fn fk_refs(t: &TableId, fk: &ForeignKey) -> Vec<Object> {
+    let mut out = column_objs(t, &fk.columns);
+    out.push(table_obj(&fk.ref_table));
+    out.extend(column_objs(&fk.ref_table, &fk.ref_columns));
+    out
+}
+
 fn requires(op: &Operation) -> Vec<Object> {
-    let table = |t: &TableId| Object::Table(t.clone());
-    let columns = |t: &TableId, cs: &[String]| {
-        cs.iter()
-            .map(|c| Object::Column(t.clone(), c.clone()))
-            .collect::<Vec<_>>()
-    };
-    let enum_of = |c: &Column| Object::Enum(c.ty.sql.trim_end_matches("[]").to_owned());
     let namespace = |t: &TableId| t.namespace.clone().map(Object::Namespace);
     let mut out = Vec::new();
     match op {
@@ -634,29 +661,27 @@ fn requires(op: &Operation) -> Vec<Object> {
             out.extend(namespace(&t.id));
             out.extend(t.columns.iter().map(enum_of));
             for fk in t.foreign_keys.iter().filter(|fk| fk.ref_table != t.id) {
-                out.push(table(&fk.ref_table));
-                out.extend(columns(&fk.ref_table, &fk.ref_columns));
+                out.push(table_obj(&fk.ref_table));
+                out.extend(column_objs(&fk.ref_table, &fk.ref_columns));
             }
         }
         Operation::RenameTable { to, .. } => out.extend(namespace(to)),
         Operation::AddColumn { table: t, column } => {
-            out.push(table(t));
+            out.push(table_obj(t));
             out.push(enum_of(column));
         }
         Operation::AddForeignKey { table: t, fk } => {
-            out.push(table(t));
-            out.extend(columns(t, &fk.columns));
-            out.push(table(&fk.ref_table));
-            out.extend(columns(&fk.ref_table, &fk.ref_columns));
+            out.push(table_obj(t));
+            out.extend(fk_refs(t, fk));
         }
         Operation::CreateIndex { table: t, index } => {
-            out.push(table(t));
-            out.extend(columns(t, &index.columns));
+            out.push(table_obj(t));
+            out.extend(column_objs(t, &index.columns));
         }
         Operation::RenameColumn { table: t, .. }
         | Operation::DropColumn { table: t, .. }
         | Operation::DropForeignKey { table: t, .. }
-        | Operation::DropIndex { table: t, .. } => out.push(table(t)),
+        | Operation::DropIndex { table: t, .. } => out.push(table_obj(t)),
         Operation::CreateNamespace(_)
         | Operation::CreateEnum(_)
         | Operation::RenameEnum { .. }
@@ -666,22 +691,88 @@ fn requires(op: &Operation) -> Vec<Object> {
     out
 }
 
+/// Objects still referenced when this drop is skipped.
+fn retains(op: &Operation) -> Vec<Object> {
+    match op {
+        Operation::DropForeignKey { table: t, fk } => fk_refs(t, fk),
+        Operation::DropTable(t) => t
+            .foreign_keys
+            .iter()
+            .filter(|fk| fk.ref_table != t.id)
+            .flat_map(|fk| fk_refs(&t.id, fk))
+            .chain(t.columns.iter().map(enum_of))
+            .collect(),
+        Operation::DropColumn { column, .. } => vec![enum_of(column)],
+        _ => vec![],
+    }
+}
+
+/// Objects this drop removes; fails while still referenced.
+fn removes(op: &Operation) -> Vec<Object> {
+    match op {
+        Operation::DropTable(t) => vec![table_obj(&t.id)],
+        Operation::DropColumn { table: t, column } => {
+            vec![Object::Column(t.clone(), column.name.clone())]
+        }
+        Operation::DropEnum(e) => vec![Object::Enum(e.id.name.clone())],
+        _ => vec![],
+    }
+}
+
+/// Withholds drops of `kept` objects, transitively, with warning.
+fn keep_referenced(
+    operations: &mut Vec<PlannedOperation>,
+    mut kept: BTreeSet<Object>,
+    warnings: &mut Vec<Warning>,
+) {
+    loop {
+        let (blocked, rest): (Vec<_>, Vec<_>) = operations
+            .drain(..)
+            .partition(|o| removes(&o.op).iter().any(|obj| kept.contains(obj)));
+        *operations = rest;
+        if blocked.is_empty() {
+            return;
+        }
+        for o in blocked {
+            kept.extend(retains(&o.op));
+            warnings.push(Warning {
+                message: format!(
+                    "{} kept: still used by foreign key that must be dropped manually",
+                    o.key
+                ),
+                key: o.key,
+            });
+        }
+    }
+}
+
 /// Excluded operation a kept one relies on ⇒ error listing dependents.
+/// Skipped create leaves object missing; skipped drop leaves it referenced.
 fn check_exclusions(
     operations: &[PlannedOperation],
     excluded: &BTreeSet<ChangeKey>,
 ) -> Result<(), DbErr> {
-    let provided: BTreeMap<Object, &ChangeKey> = operations
-        .iter()
-        .filter(|o| excluded.contains(&o.key))
-        .flat_map(|o| provides(&o.op).into_iter().map(move |obj| (obj, &o.key)))
-        .collect();
+    let (skipped, kept): (Vec<_>, Vec<_>) =
+        operations.iter().partition(|o| excluded.contains(&o.key));
+    let by_object = |f: fn(&Operation) -> Vec<Object>| -> BTreeMap<Object, &ChangeKey> {
+        skipped
+            .iter()
+            .flat_map(|o| f(&o.op).into_iter().map(move |obj| (obj, &o.key)))
+            .collect()
+    };
+    let (missing, referenced) = (by_object(provides), by_object(retains));
     let mut dependents: BTreeMap<&ChangeKey, BTreeSet<&ChangeKey>> = BTreeMap::new();
-    for o in operations.iter().filter(|o| !excluded.contains(&o.key)) {
-        for obj in requires(&o.op) {
-            if let Some(&key) = provided.get(&obj) {
-                dependents.entry(key).or_default().insert(&o.key);
-            }
+    for o in kept {
+        let blocked = requires(&o.op)
+            .into_iter()
+            .filter_map(|obj| missing.get(&obj))
+            .chain(
+                removes(&o.op)
+                    .into_iter()
+                    .filter_map(|obj| referenced.get(&obj)),
+            );
+        for &key in blocked {
+            dependents.entry(key).or_default().insert(&o.key);
         }
     }
     if dependents.is_empty() {
@@ -689,10 +780,13 @@ fn check_exclusions(
     }
     let list: Vec<String> = dependents
         .iter()
-        .map(|(k, d)| format!("{k:?} is required by {d:?}"))
+        .map(|(k, d)| {
+            let d: Vec<String> = d.iter().map(ToString::to_string).collect();
+            format!("{k} is needed by: {}", d.join(", "))
+        })
         .collect();
     Err(DbErr::Custom(format!(
-        "Excluded changes have dependents: {}",
+        "Can't exclude changes kept ones depend on. {}",
         list.join("; ")
     )))
 }
@@ -1285,6 +1379,91 @@ mod tests {
         )
         .unwrap();
         assert!(p.operations.is_empty());
+    }
+
+    fn excluding(live: &Snapshot, entities: &Snapshot, keys: &[ChangeKey]) -> Result<Plan, DbErr> {
+        plan(
+            live,
+            entities,
+            &Decisions::default(),
+            &keys.iter().cloned().collect(),
+        )
+    }
+
+    /// Kept FK still references parent; parent drop would fail.
+    #[test]
+    fn excluded_fk_drop_blocks_parent_drop() {
+        let mut live = parent_child();
+        live.tables.get_mut(&t("child")).unwrap().foreign_keys[0].name = Some("fk-child".into());
+        let entities = snap(vec![table(t("child"), vec![int("id")])]);
+        let drop_fk = ChangeKey::ForeignKey {
+            op: Op::Remove,
+            table: t("child"),
+            columns: vec!["parent_id".into()],
+            ref_table: t("parent"),
+        };
+        let drop_col = ChangeKey::Column {
+            op: Op::Remove,
+            table: t("child"),
+            column: "parent_id".into(),
+        };
+        let drop_parent = ChangeKey::Table {
+            op: Op::Remove,
+            id: t("parent"),
+        };
+        let err = excluding(&live, &entities, &[drop_fk.clone()]).unwrap_err();
+        let err = err.to_string();
+        assert!(
+            err.contains("Remove table `parent`")
+                && err.contains("Remove column `child.parent_id`"),
+            "{err}"
+        );
+        assert!(excluding(&live, &entities, &[drop_fk.clone(), drop_col.clone()]).is_err());
+        let p = excluding(&live, &entities, &[drop_fk, drop_col, drop_parent]).unwrap();
+        assert!(p.operations.is_empty());
+    }
+
+    #[test]
+    fn excluded_child_drop_blocks_parent_drop() {
+        let child = ChangeKey::Table {
+            op: Op::Remove,
+            id: t("child"),
+        };
+        let err = excluding(&parent_child(), &snap(vec![]), &[child]).unwrap_err();
+        assert!(err.to_string().contains("Remove table `parent`"), "{err}");
+    }
+
+    #[test]
+    fn excluded_column_drop_blocks_enum_drop() {
+        let live = with_enum(
+            snap(vec![table(
+                t("cake"),
+                vec![int("id"), enum_col("kind", "mood")],
+            )]),
+            enum_type("mood", &["a"]),
+        );
+        let entities = snap(vec![table(t("cake"), vec![int("id")])]);
+        let column = ChangeKey::Column {
+            op: Op::Remove,
+            table: t("cake"),
+            column: "kind".into(),
+        };
+        let err = excluding(&live, &entities, &[column]).unwrap_err();
+        assert!(err.to_string().contains("Remove enum `mood`"), "{err}");
+    }
+
+    /// Unnamed FK can't be dropped, so its column and target stay too.
+    #[test]
+    fn undroppable_fk_keeps_its_references() {
+        let entities = snap(vec![table(t("child"), vec![int("id")])]);
+        let p = run(&parent_child(), &entities, &[]);
+        assert_eq!(ops(&p), Vec::<String>::new());
+        let warnings: Vec<&str> = p.warnings.iter().map(|w| w.message.as_str()).collect();
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(
+            warnings[1..].iter().all(|w| w.contains("kept")),
+            "{warnings:?}"
+        );
     }
 
     #[test]
