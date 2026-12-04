@@ -1,4 +1,7 @@
-use super::util::{async_body, async_return_type, await_token, clone_with_mixed_site_span};
+use super::model_ex::relation_load_name;
+use super::util::{
+    Junction, async_body, async_return_type, await_token, clone_with_mixed_site_span,
+};
 use proc_macro2::TokenStream;
 use quote::quote;
 use std::collections::{HashMap, HashSet};
@@ -14,7 +17,9 @@ pub enum EntityLoaderFieldKind {
     HasOneSelf,
     HasMany,
     HasManySelf,
-    ManyToMany,
+    ManyToMany {
+        declared_junction: Option<Junction>,
+    },
     ManyToManySelf {
         junction_module: Ident,
         reverse: bool,
@@ -29,6 +34,89 @@ pub struct EntityLoaderField {
     pub kind: EntityLoaderFieldKind,
 }
 
+enum Selector<'a> {
+    TargetEntity,
+    Role(String),
+    SelfJunction { module: &'a Ident, reverse: bool },
+}
+
+impl Selector<'_> {
+    fn matches(&self, target: &Ident, entity: &TypePath) -> TokenStream {
+        match self {
+            Self::TargetEntity => {
+                quote!(#target == sea_orm::compound::LoadTarget::TableRef(#entity.table_ref()))
+            }
+            Self::Role(role) => quote!(matches!(
+                &#target,
+                sea_orm::compound::LoadTarget::Relation(name) if name == #role
+            )),
+            Self::SelfJunction { module, reverse } => {
+                let variant = if *reverse {
+                    quote!(TableRefRev)
+                } else {
+                    quote!(TableRef)
+                };
+                quote!(#target == sea_orm::compound::LoadTarget::#variant(super::#module::Entity.table_ref()))
+            }
+        }
+    }
+}
+
+enum ReadRoute<'a> {
+    Related,
+    LocalRelation(Ident),
+    Junction(&'a Junction),
+    SelfRelation(Ident),
+    SelfVia { module: &'a Ident, reverse: bool },
+}
+
+struct FieldLoad<'a> {
+    field: &'a EntityLoaderField,
+    selectors: Vec<Selector<'a>>,
+    route: ReadRoute<'a>,
+}
+
+impl<'a> FieldLoad<'a> {
+    fn resolve(field: &'a EntityLoaderField, unique_target: bool) -> Option<Self> {
+        use EntityLoaderFieldKind::*;
+
+        let name = field.relation_enum.as_ref();
+        let local_relation = |name: &syn::LitStr| Ident::new(&name.value(), name.span());
+        let route = match &field.kind {
+            HasOne | HasMany | ManyToMany { .. } if unique_target => ReadRoute::Related,
+            HasOne | HasMany => ReadRoute::LocalRelation(local_relation(name?)),
+            ManyToMany { declared_junction } => ReadRoute::Junction(declared_junction.as_ref()?),
+            HasOneSelf | HasManySelf => ReadRoute::SelfRelation(local_relation(name?)),
+            ManyToManySelf {
+                junction_module,
+                reverse,
+            } => ReadRoute::SelfVia {
+                module: junction_module,
+                reverse: *reverse,
+            },
+        };
+
+        let mut selectors = Vec::new();
+        match &route {
+            ReadRoute::Related => selectors.push(Selector::TargetEntity),
+            ReadRoute::SelfVia { module, reverse } => selectors.push(Selector::SelfJunction {
+                module,
+                reverse: *reverse,
+            }),
+            _ => {}
+        }
+        if name.is_some() || !matches!(&route, ReadRoute::SelfVia { .. }) {
+            selectors.push(Selector::Role(relation_load_name(&field.entity, name)));
+        }
+
+        Some(Self {
+            field,
+            selectors,
+            route,
+        })
+    }
+}
+
 #[derive(Default)]
 struct EntityLoaderOutput {
     loader_with_fields: Punctuated<TokenStream, Comma>,
@@ -36,6 +124,7 @@ struct EntityLoaderOutput {
     select_tuple_fields: Punctuated<TokenStream, Comma>,
     loader_with_set_impl: TokenStream,
     loader_with_2_impl: TokenStream,
+    unavailable_roles: TokenStream,
     fetch_select_impl: TokenStream,
     assemble_one: TokenStream,
     load_one: TokenStream,
@@ -45,6 +134,62 @@ struct EntityLoaderOutput {
     load_one_nest_nest: TokenStream,
     load_many_nest_nest: TokenStream,
     with_param_impls: TokenStream,
+}
+
+impl FieldLoad<'_> {
+    fn expand_selection_into(&self, output: &mut EntityLoaderOutput) {
+        let field = &self.field.field;
+        let entity = &self.field.entity;
+        let target = Ident::new("target", field.span());
+        let left = Ident::new("left", field.span());
+        let supports_nested = !matches!(&self.route, ReadRoute::SelfRelation(_));
+
+        for selector in &self.selectors {
+            let matches_target = selector.matches(&target, entity);
+            output.loader_with_set_impl.extend(quote! {
+                if #matches_target {
+                    self.#field = true;
+                }
+            });
+            if supports_nested {
+                let matches_left = selector.matches(&left, entity);
+                output.loader_with_2_impl.extend(quote! {
+                    if #matches_left {
+                        self.with.#field = true;
+                        self.load_error = self.load_error.or_else(|| self.nest.#field.unavailable_relation(&right));
+                        self.nest.#field.set(right);
+                        return self;
+                    }
+                });
+            }
+        }
+    }
+
+    fn expand_load_into(&self, output: &mut EntityLoaderOutput) {
+        let field = self.field;
+        let loads_one = matches!(
+            &field.kind,
+            EntityLoaderFieldKind::HasOne | EntityLoaderFieldKind::HasOneSelf
+        );
+        match &self.route {
+            ReadRoute::Related if loads_one => field.expand_load_one_into(output, None),
+            ReadRoute::Related => field.expand_load_many_into(output, None),
+            ReadRoute::LocalRelation(relation) if loads_one => {
+                field.expand_load_one_into(output, Some(relation));
+            }
+            ReadRoute::LocalRelation(relation) => {
+                field.expand_load_many_into(output, Some(relation))
+            }
+            ReadRoute::Junction(junction) => field.expand_load_many_via_into(output, junction),
+            ReadRoute::SelfRelation(relation) if loads_one => {
+                field.expand_load_one_self_into(output, relation);
+            }
+            ReadRoute::SelfRelation(relation) => field.expand_load_many_self_into(output, relation),
+            ReadRoute::SelfVia { module, reverse } => {
+                field.expand_load_many_to_many_self_into(output, module, *reverse);
+            }
+        }
+    }
 }
 
 impl EntityLoaderField {
@@ -62,7 +207,7 @@ impl EntityLoaderField {
         let nest_type = match &self.kind {
             EntityLoaderFieldKind::HasOne
             | EntityLoaderFieldKind::HasMany
-            | EntityLoaderFieldKind::ManyToMany => {
+            | EntityLoaderFieldKind::ManyToMany { .. } => {
                 let mut entity_module = self.entity.path.clone();
                 entity_module.segments.pop();
                 entity_module
@@ -150,122 +295,6 @@ impl EntityLoaderField {
         });
     }
 
-    fn expand_loader_with_set_impl_into(
-        &self,
-        output: &mut EntityLoaderOutput,
-        duplicate_entity: bool,
-    ) {
-        let field = &self.field;
-        let entity = &self.entity;
-
-        match &self.kind {
-            EntityLoaderFieldKind::HasOne
-            | EntityLoaderFieldKind::HasMany
-            | EntityLoaderFieldKind::ManyToMany => {
-                if !duplicate_entity {
-                    output.loader_with_set_impl.extend(quote! {
-                        if target == sea_orm::compound::LoadTarget::TableRef(#entity.table_ref()) {
-                            self.#field = true;
-                        }
-                    });
-                } else if let Some(relation_enum) = &self.relation_enum {
-                    output.loader_with_set_impl.extend(quote! {
-                        if let sea_orm::compound::LoadTarget::Relation(relation_enum) = &target {
-                            if relation_enum == #relation_enum {
-                                self.#field = true;
-                            }
-                        }
-                    });
-                }
-            }
-            EntityLoaderFieldKind::HasOneSelf
-            | EntityLoaderFieldKind::HasManySelf
-            | EntityLoaderFieldKind::ManyToManySelf { .. } => {
-                if let Some(relation_enum) = &self.relation_enum {
-                    output.loader_with_set_impl.extend(quote! {
-                        if let sea_orm::compound::LoadTarget::Relation(relation_enum) = &target {
-                            if relation_enum == #relation_enum {
-                                self.#field = true;
-                            }
-                        }
-                    });
-                }
-
-                if let EntityLoaderFieldKind::ManyToManySelf {
-                    junction_module,
-                    reverse,
-                } = &self.kind
-                {
-                    let target_type = if !reverse {
-                        Ident::new("TableRef", junction_module.span())
-                    } else {
-                        Ident::new("TableRefRev", junction_module.span())
-                    };
-
-                    output.loader_with_set_impl.extend(quote! {
-                        if target == sea_orm::compound::LoadTarget::#target_type(super::#junction_module::Entity.table_ref()) {
-                            self.#field = true;
-                        }
-                    });
-                }
-            }
-        }
-    }
-
-    fn expand_loader_with_2_impl_into(
-        &self,
-        output: &mut EntityLoaderOutput,
-        duplicate_entity: bool,
-    ) {
-        let field = &self.field;
-        let entity = &self.entity;
-
-        match &self.kind {
-            EntityLoaderFieldKind::HasOne
-            | EntityLoaderFieldKind::HasMany
-            | EntityLoaderFieldKind::ManyToMany => {
-                if !duplicate_entity {
-                    output.loader_with_2_impl.extend(quote! {
-                        if left == sea_orm::compound::LoadTarget::TableRef(#entity.table_ref()) {
-                            self.with.#field = true;
-                            self.nest.#field.set(right);
-                            return self;
-                        }
-                    });
-                } else if let Some(relation_enum) = &self.relation_enum {
-                    output.loader_with_2_impl.extend(quote! {
-                        if let sea_orm::compound::LoadTarget::Relation(relation_enum) = &left {
-                            if relation_enum == #relation_enum {
-                                self.with.#field = true;
-                                self.nest.#field.set(right);
-                                return self;
-                            }
-                        }
-                    });
-                }
-            }
-            EntityLoaderFieldKind::HasOneSelf | EntityLoaderFieldKind::HasManySelf => {}
-            EntityLoaderFieldKind::ManyToManySelf {
-                junction_module,
-                reverse,
-            } => {
-                let target_type = if !reverse {
-                    Ident::new("TableRef", junction_module.span())
-                } else {
-                    Ident::new("TableRefRev", junction_module.span())
-                };
-
-                output.loader_with_2_impl.extend(quote! {
-                    if left == sea_orm::compound::LoadTarget::#target_type(super::#junction_module::Entity.table_ref()) {
-                        self.with.#field = true;
-                        self.nest.#field.set(right);
-                        return self;
-                    }
-                });
-            }
-        }
-    }
-
     fn expand_select_one_into(&self, output: &mut EntityLoaderOutput) {
         let field = &self.field;
         let field_binding = clone_with_mixed_site_span(field);
@@ -288,17 +317,12 @@ impl EntityLoaderField {
         });
     }
 
-    fn expand_load_one_into(
-        &self,
-        output: &mut EntityLoaderOutput,
-        relation_enum: Option<&syn::LitStr>,
-    ) {
+    fn expand_load_one_into(&self, output: &mut EntityLoaderOutput, relation_enum: Option<&Ident>) {
         let field = &self.field;
         let field_binding = clone_with_mixed_site_span(field);
         let entity = &self.entity;
         let await_ = await_token();
         let load = if let Some(relation_enum) = relation_enum {
-            let relation_enum = Ident::new(&relation_enum.value(), relation_enum.span());
             quote! {
                 models.as_slice().load_one_ex_with_rel(
                     #entity,
@@ -350,14 +374,13 @@ impl EntityLoaderField {
     fn expand_load_many_into(
         &self,
         output: &mut EntityLoaderOutput,
-        relation_enum: Option<&syn::LitStr>,
+        relation_enum: Option<&Ident>,
     ) {
         let field = &self.field;
         let field_binding = clone_with_mixed_site_span(field);
         let entity = &self.entity;
         let await_ = await_token();
         let load = if let Some(relation_enum) = relation_enum {
-            let relation_enum = Ident::new(&relation_enum.value(), relation_enum.span());
             quote! {
                 models.as_slice().load_many_ex_with_rel(
                     #entity,
@@ -406,15 +429,44 @@ impl EntityLoaderField {
         });
     }
 
-    fn expand_load_one_self_into(
-        &self,
-        output: &mut EntityLoaderOutput,
-        relation_enum: &syn::LitStr,
-    ) {
+    fn expand_load_many_via_into(&self, output: &mut EntityLoaderOutput, junction: &Junction) {
         let field = &self.field;
         let field_binding = clone_with_mixed_site_span(field);
         let entity = &self.entity;
-        let relation_enum = Ident::new(&relation_enum.value(), relation_enum.span());
+        let source = junction.source_def();
+        let target = junction.target_def(entity, None);
+        let await_ = await_token();
+        let mut entity_module = entity.path.clone();
+        entity_module.segments.pop();
+        entity_module.segments.push(syn::parse_quote!(EntityLoader));
+
+        output.load_many.extend(quote! {
+            if with.#field {
+                let #field_binding = sea_orm::load_many_via_ex(models.iter(), #entity, (#source, #target), db)#await_?;
+                let #field_binding = <#entity_module>::load_nest_nest(#field_binding, &nest.#field, db)#await_?;
+
+                for (model, #field_binding) in models.iter_mut().zip(#field_binding) {
+                    model.#field = #field_binding.into();
+                }
+            }
+        });
+        let nested = quote! {
+            if with.#field {
+                let #field_binding = sea_orm::load_many_via_ex(models.iter().flatten(), #entity, (#source, #target), db)#await_?;
+
+                for (model, #field_binding) in models.iter_mut().flatten().zip(#field_binding) {
+                    model.#field = #field_binding.into();
+                }
+            }
+        };
+        output.load_many_nest.extend(nested.clone());
+        output.load_many_nest_nest.extend(nested);
+    }
+
+    fn expand_load_one_self_into(&self, output: &mut EntityLoaderOutput, relation_enum: &Ident) {
+        let field = &self.field;
+        let field_binding = clone_with_mixed_site_span(field);
+        let entity = &self.entity;
         let await_ = if cfg!(feature = "async") {
             quote!(.await)
         } else {
@@ -432,15 +484,10 @@ impl EntityLoaderField {
         });
     }
 
-    fn expand_load_many_self_into(
-        &self,
-        output: &mut EntityLoaderOutput,
-        relation_enum: &syn::LitStr,
-    ) {
+    fn expand_load_many_self_into(&self, output: &mut EntityLoaderOutput, relation_enum: &Ident) {
         let field = &self.field;
         let field_binding = clone_with_mixed_site_span(field);
         let entity = &self.entity;
-        let relation_enum = Ident::new(&relation_enum.value(), relation_enum.span());
         let await_ = if cfg!(feature = "async") {
             quote!(.await)
         } else {
@@ -505,49 +552,6 @@ impl EntityLoaderField {
             }
         });
     }
-
-    fn expand_load_into(&self, output: &mut EntityLoaderOutput, duplicate_entity: bool) {
-        match &self.kind {
-            EntityLoaderFieldKind::HasOne if !duplicate_entity => {
-                self.expand_load_one_into(output, None);
-            }
-            EntityLoaderFieldKind::HasOne => {
-                if let Some(relation_enum) = &self.relation_enum {
-                    self.expand_load_one_into(output, Some(relation_enum));
-                }
-            }
-            EntityLoaderFieldKind::HasMany | EntityLoaderFieldKind::ManyToMany
-                if !duplicate_entity =>
-            {
-                self.expand_load_many_into(output, None);
-            }
-            EntityLoaderFieldKind::HasMany => {
-                if let Some(relation_enum) = &self.relation_enum {
-                    self.expand_load_many_into(output, Some(relation_enum));
-                }
-            }
-            EntityLoaderFieldKind::ManyToMany => {}
-            EntityLoaderFieldKind::HasOneSelf => {
-                if let Some(relation_enum) = &self.relation_enum {
-                    self.expand_load_one_self_into(output, relation_enum);
-                }
-            }
-            EntityLoaderFieldKind::HasManySelf => {
-                if let Some(relation_enum) = &self.relation_enum {
-                    self.expand_load_many_self_into(output, relation_enum);
-                }
-            }
-            EntityLoaderFieldKind::ManyToManySelf {
-                junction_module,
-                reverse,
-            } => {
-                if let Some(relation_enum) = &self.relation_enum {
-                    self.expand_load_many_self_into(output, relation_enum);
-                }
-                self.expand_load_many_to_many_self_into(output, junction_module, *reverse);
-            }
-        }
-    }
 }
 
 impl EntityLoaderOutput {
@@ -560,48 +564,67 @@ impl EntityLoaderOutput {
             },
         );
         let mut relation_tuple_impls = HashSet::<&TypePath>::new();
+        let mut handled_roles = HashSet::new();
+        let mut unavailable_fields = Vec::new();
         let mut select_arity = 1;
         let mut output = Self::default();
         output.select_tuple_fields.push(quote!(model));
 
         for field in &schema.fields {
-            let duplicate_entity = total_count
-                .get(&field.entity)
-                .is_some_and(|count| *count != 1);
-
             field.expand_loader_with_field_into(&mut output);
             field.expand_loader_nest_field_into(&mut output);
-            field.expand_loader_with_set_impl_into(&mut output, duplicate_entity);
-            field.expand_loader_with_2_impl_into(&mut output, duplicate_entity);
-            if let EntityLoaderFieldKind::ManyToManySelf {
-                junction_module,
-                reverse,
-            } = &field.kind
-            {
-                field.expand_many_to_many_self_with_param_into(
-                    &mut output,
-                    junction_module,
-                    *reverse,
-                );
+
+            let unique_target = total_count[&field.entity] == 1;
+            let Some(load) = FieldLoad::resolve(field, unique_target) else {
+                unavailable_fields.push(field);
+                continue;
+            };
+            handled_roles.extend(load.selectors.iter().filter_map(|selector| match selector {
+                Selector::Role(role) => Some(role.clone()),
+                _ => None,
+            }));
+            load.expand_selection_into(&mut output);
+
+            match &load.route {
+                ReadRoute::SelfVia { module, reverse } => {
+                    field.expand_many_to_many_self_with_param_into(&mut output, module, *reverse);
+                }
+                ReadRoute::LocalRelation(_) | ReadRoute::Junction(_)
+                    if relation_tuple_impls.insert(&field.entity) =>
+                {
+                    field.expand_relation_tuple_with_param_into(&mut output);
+                }
+                _ => {}
             }
-            if matches!(
-                &field.kind,
-                EntityLoaderFieldKind::HasOne
-                    | EntityLoaderFieldKind::HasMany
-                    | EntityLoaderFieldKind::ManyToMany
-            ) && duplicate_entity
-                && field.relation_enum.is_some()
-                && relation_tuple_impls.insert(&field.entity)
+            if matches!(&field.kind, EntityLoaderFieldKind::HasOne)
+                && matches!(&load.route, ReadRoute::Related)
             {
-                field.expand_relation_tuple_with_param_into(&mut output);
-            }
-            if matches!(&field.kind, EntityLoaderFieldKind::HasOne) && !duplicate_entity {
                 select_arity += 1;
                 if select_arity <= 3 {
                     field.expand_select_one_into(&mut output);
                 }
             }
-            field.expand_load_into(&mut output, duplicate_entity);
+            load.expand_load_into(&mut output);
+        }
+
+        for field in unavailable_fields {
+            let role = relation_load_name(&field.entity, field.relation_enum.as_ref());
+            if !handled_roles.insert(role.clone()) {
+                continue;
+            }
+            let reason = match &field.kind {
+                EntityLoaderFieldKind::ManyToMany { .. } => {
+                    "no junction read path is declared for this field"
+                }
+                _ => "no local relation variant is configured for this field",
+            };
+            let field_name = &field.field;
+            output.unavailable_roles.extend(quote! {
+                #role => Some(concat!(
+                    "EntityLoader cannot load `", module_path!(), "::", stringify!(#field_name),
+                    "`: ", #reason
+                )),
+            });
         }
 
         output
@@ -615,6 +638,7 @@ pub fn expand_entity_loader(vis: &Visibility, schema: EntityLoaderSchema) -> Tok
         select_tuple_fields,
         loader_with_set_impl,
         loader_with_2_impl,
+        unavailable_roles,
         fetch_select_impl,
         assemble_one,
         load_one,
@@ -653,6 +677,7 @@ pub fn expand_entity_loader(vis: &Visibility, schema: EntityLoaderSchema) -> Tok
         let query = select.all(db);
     };
     let fetch_models = quote! {
+        let (query, loaded) = prepared?;
         let models = query #await_?;
 
         let models = models.into_iter().map(|(#select_tuple_fields)| {
@@ -766,6 +791,7 @@ pub fn expand_entity_loader(vis: &Visibility, schema: EntityLoaderSchema) -> Tok
         select: sea_orm::Select<Entity>,
         with: EntityLoaderWith,
         nest: EntityLoaderNest,
+        load_error: Option<&'static str>,
     }
 
     #[doc = " Generated by sea-orm-macros"]
@@ -801,6 +827,17 @@ pub fn expand_entity_loader(vis: &Visibility, schema: EntityLoaderSchema) -> Tok
         #[doc = " Generated by sea-orm-macros"]
         pub fn set(&mut self, target: sea_orm::compound::LoadTarget) {
             #loader_with_set_impl
+        }
+
+        #[doc(hidden)]
+        pub fn unavailable_relation(&self, target: &sea_orm::compound::LoadTarget) -> Option<&'static str> {
+            match target {
+                sea_orm::compound::LoadTarget::Relation(role) => match role.as_str() {
+                    #unavailable_roles
+                    _ => None,
+                },
+                _ => None,
+            }
         }
     }
 
@@ -955,6 +992,7 @@ pub fn expand_entity_loader(vis: &Visibility, schema: EntityLoaderSchema) -> Tok
                 select: Entity::find(),
                 with: Default::default(),
                 nest: Default::default(),
+                load_error: None,
             }
         }
     }
@@ -980,11 +1018,13 @@ pub fn expand_entity_loader(vis: &Visibility, schema: EntityLoaderSchema) -> Tok
         }
 
         fn with_1(mut self, load_target: sea_orm::compound::LoadTarget) -> Self {
+            self.load_error = self.load_error.or_else(|| self.with.unavailable_relation(&load_target));
             self.with.set(load_target);
             self
         }
 
         fn with_2(mut self, left: sea_orm::compound::LoadTarget, right: sea_orm::compound::LoadTarget) -> Self {
+            self.load_error = self.load_error.or_else(|| self.with.unavailable_relation(&left));
             #loader_with_2_impl
             self
         }
@@ -995,8 +1035,14 @@ pub fn expand_entity_loader(vis: &Visibility, schema: EntityLoaderSchema) -> Tok
             C: sea_orm::ConnectionTrait,
             M: ::std::ops::FnOnce(Vec<ModelEx>) -> R + ::std::marker::Send,
         {
-            let Self { select, mut with, nest } = self;
-            #fetch_query
+            let Self { select, mut with, nest, load_error } = self;
+            let prepared = match load_error {
+                Some(error) => Err(sea_orm::DbErr::Query(sea_orm::RuntimeErr::Internal(error.to_owned()))),
+                None => {
+                    #fetch_query
+                    Ok((query, loaded))
+                }
+            };
             #fetch_body
         }
 

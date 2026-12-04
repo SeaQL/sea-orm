@@ -141,7 +141,8 @@ impl RelationAttr {
             compound_attr::SeaOrm {
                 has_many: Some(_),
                 via: Some(via),
-                via_to,
+                from,
+                to,
                 relation_enum,
                 ..
             } => {
@@ -152,7 +153,7 @@ impl RelationAttr {
                     ));
                 }
                 Ok(Some(Self::ManyToMany {
-                    junction: Junction::from_many_to_many(via, via_to.as_ref())?,
+                    junction: Junction::from_many_to_many(via, from.as_ref(), to.as_ref())?,
                     relation_enum: relation_enum.clone(),
                 }))
             }

@@ -120,9 +120,22 @@ impl Junction {
         })
     }
 
-    pub(crate) fn from_many_to_many(via: &LitStr, via_to: Option<&LitStr>) -> syn::Result<Self> {
+    pub(crate) fn from_many_to_many(
+        via: &LitStr,
+        from: Option<&LitStr>,
+        to: Option<&LitStr>,
+    ) -> syn::Result<Self> {
         let mut junction = Self::from_lit(via)?;
-        junction.target_relation = via_to.map(LitStr::parse).transpose()?;
+        if let Some(from) = from {
+            if junction.source_relation.is_some() {
+                return Err(syn::Error::new_spanned(
+                    from,
+                    "source relation already specified by `via`; use either `via = \"junction::Relation\"` or `from`",
+                ));
+            }
+            junction.source_relation = Some(from.parse()?);
+        }
+        junction.target_relation = to.map(LitStr::parse).transpose()?;
         Ok(junction)
     }
 

@@ -819,6 +819,29 @@ where
     prepare()?.unwrap_or_else(|| Ok(Vec::new()))
 }
 
+#[doc(hidden)]
+pub fn load_many_via_ex<'a, M, R, C>(
+    models: impl Iterator<Item = &'a M> + 'a,
+    target: R,
+    (source_def, target_def): (RelationDef, RelationDef),
+    db: &C,
+) -> impl Future<Output = Result<Vec<Vec<R::ModelEx>>, DbErr>>
+where
+    M: ModelTrait + Sync + 'a,
+    R: EntityTrait,
+    R::Model: Send + Sync,
+    R::ModelEx: From<R::Model>,
+    C: ConnectionTrait,
+{
+    load_with_relation(
+        models,
+        target.select(),
+        target_def,
+        Some(source_def.rev()),
+        db,
+    )
+}
+
 fn load_related<'a, Model, Iter, R, C, T>(
     items: Iter,
     stmt: Select<R>,

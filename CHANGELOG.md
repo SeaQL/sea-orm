@@ -13,12 +13,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 - Support invoking `sea-orm-cli` as a Cargo subcommand (`cargo sea generate entity`, `cargo sea migrate`) https://github.com/SeaQL/sea-orm/pull/3187
 
-- Add the `via_to` model attribute to select the target relation when a many-to-many junction has multiple foreign keys to the target entity. Use `via = "junction::Relation"` to select the source relation.
+- Add `from` and `to` to `#[sea_orm(has_many, via = "...")]` to choose which junction relations to use
 
-    For example, on the `post` model, select `post_view::Relation::ViewedPost` for the post and `post_view::Relation::Viewer` for the user:
+    If the junction has more than one foreign key to an entity, name the relation variant for that side. For example, use `ViewedPost` for `Post` and `Viewer` for `User`:
 
     ```rust
-    #[sea_orm(has_many, via = "post_view::ViewedPost", via_to = "Viewer")]
+    #[sea_orm(has_many, via = "post_view", from = "ViewedPost", to = "Viewer")]
     pub viewers: HasMany<super::user::Entity>,
     ```
 

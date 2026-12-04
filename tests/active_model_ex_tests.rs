@@ -1038,6 +1038,26 @@ mod many_to_many_duplicate_target {
             post_id,
             user_id: alice.id,
         };
+        let views = post_view::Entity::find().order_by_asc(post_view::COLUMN.user_id);
+
+        post.viewers
+            .replace_all([alice.clone().into_active_model()]);
+        let mut post = post.save(db).await?;
+        assert_eq!(views.clone().all(db).await?, [alice_view.clone()]);
+
+        let loaded = post::Entity::load()
+            .filter_by_id(post_id)
+            .with(post::RelatedEntity::Viewer)
+            .one(db)
+            .await?
+            .expect("post");
+        assert_eq!(loaded.viewers, [user::Model::from(alice)]);
+        assert!(loaded.likes.is_unloaded());
+
+        post.viewers.not_set();
+        post.viewers.append(bob.clone());
+        post.likes.append(bob.clone());
+        let mut post = post.save(db).await?;
         let bob_view = post_view::Model {
             post_id,
             user_id: bob.id,
@@ -1046,19 +1066,18 @@ mod many_to_many_duplicate_target {
             post_id,
             user_id: bob.id,
         };
-        let views = post_view::Entity::find().order_by_asc(post_view::COLUMN.user_id);
-
-        post.viewers.replace_all([alice.into_active_model()]);
-        let mut post = post.save(db).await?;
-        assert_eq!(views.clone().all(db).await?, [alice_view.clone()]);
-
-        post.viewers.not_set();
-        post.viewers.append(bob.clone());
-        post.likes.append(bob.clone());
-        let mut post = post.save(db).await?;
         let both_views = [alice_view, bob_view.clone()];
         assert_eq!(views.clone().all(db).await?, both_views);
         assert_eq!(post_like::Entity::find().all(db).await?, [bob_like.clone()]);
+
+        let loaded = post::Entity::load()
+            .filter_by_id(post_id)
+            .with(post::RelatedEntity::User)
+            .one(db)
+            .await?
+            .expect("post");
+        assert_eq!(loaded.likes, [user::Model::from(bob.clone())]);
+        assert!(loaded.viewers.is_unloaded());
 
         post.viewers.not_set();
         post.likes.replace_all([]);
@@ -1098,8 +1117,9 @@ mod many_to_many_junction_relations {
             pub id: i32,
             #[sea_orm(
                 has_many,
-                via = "post_view::ViewedPost",
-                via_to = "Viewer",
+                via = "post_view",
+                from = "ViewedPost",
+                to = "Viewer",
                 relation_enum = "Viewers"
             )]
             pub viewers: HasMany<super::user::Entity>,
@@ -1115,10 +1135,10 @@ mod many_to_many_junction_relations {
         #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
         #[sea_orm(table_name = "post_view")]
         pub struct Model {
-            #[sea_orm(primary_key, auto_increment = false)]
+            #[sea_orm(primary_key)]
+            pub id: i32,
             pub post_id: i32,
-            #[sea_orm(primary_key, auto_increment = false)]
-            pub viewer_id: i32,
+            pub viewer_id: Option<i32>,
             pub reposted_post_id: Option<i32>,
             pub recorded_by_id: Option<i32>,
             #[sea_orm(belongs_to, relation_enum = "ViewedPost", from = "post_id", to = "id")]
@@ -1132,7 +1152,7 @@ mod many_to_many_junction_relations {
             )]
             pub reposted_post: BelongsTo<Option<super::post::Entity>>,
             #[sea_orm(belongs_to, relation_enum = "Viewer", from = "viewer_id", to = "id")]
-            pub viewer: BelongsTo<super::user::Entity>,
+            pub viewer: BelongsTo<Option<super::user::Entity>>,
             #[sea_orm(
                 belongs_to,
                 relation_enum = "RecordedBy",
@@ -1169,18 +1189,29 @@ mod many_to_many_junction_relations {
             .await?;
         let post = post::ActiveModel::builder().insert(db).await?;
         let other_post = post::ActiveModel::builder().insert(db).await?;
-        let other_view = post_view::Model {
-            post_id: other_post.id,
-            viewer_id: bob.id,
-            reposted_post_id: Some(post.id),
-            recorded_by_id: Some(alice.id),
-        };
-        other_view.clone().into_active_model().insert(db).await?;
+        let other_view = post_view::ActiveModel {
+            post_id: Set(other_post.id),
+            viewer_id: Set(Some(bob.id)),
+            reposted_post_id: Set(Some(post.id)),
+            recorded_by_id: Set(Some(alice.id)),
+            ..Default::default()
+        }
+        .insert(db)
+        .await?;
+        let recording_only = post_view::ActiveModel {
+            post_id: Set(post.id),
+            recorded_by_id: Set(Some(bob.id)),
+            ..Default::default()
+        }
+        .insert(db)
+        .await?;
 
         let mut edit = post.clone().into_active_model();
         edit.viewers.append(alice.clone());
         let mut edit = edit.save(db).await?;
-        let new_view = post_view::Entity::find_by_id((post.id, alice.id))
+        let new_view = post_view::Entity::find()
+            .filter(post_view::COLUMN.post_id.eq(post.id))
+            .filter(post_view::Column::ViewerId.eq(alice.id))
             .one(db)
             .await?
             .expect("view for this post and user");
@@ -1197,8 +1228,11 @@ mod many_to_many_junction_relations {
         edit.viewers.replace_all([]);
         let edit = edit.save(db).await?;
         assert_eq!(
-            post_view::Entity::find().all(db).await?,
-            [other_view.clone()]
+            post_view::Entity::find()
+                .order_by_asc(post_view::COLUMN.id)
+                .all(db)
+                .await?,
+            [other_view.clone(), recording_only]
         );
 
         new_view.into_active_model().insert(db).await?;
