@@ -154,11 +154,11 @@ fn table_probe_query<T: AsRef<str>>(
     table: T,
 ) -> Result<SelectStatement, DbErr> {
     match backend {
-        #[cfg(feature = "sqlx-mysql")]
+        #[cfg(feature = "mysql")]
         DbBackend::MySql => Ok(sea_schema::mysql::MySql.has_table(table)),
-        #[cfg(feature = "sqlx-postgres")]
+        #[cfg(feature = "postgres")]
         DbBackend::Postgres => Ok(sea_schema::postgres::Postgres.has_table(table)),
-        #[cfg(feature = "sqlx-sqlite")]
+        #[cfg(feature = "sqlite")]
         DbBackend::Sqlite => Ok(sea_schema::sqlite::Sqlite.has_table(table)),
         other => Err(DbErr::BackendNotSupported {
             db: other.as_str(),
@@ -191,11 +191,11 @@ impl SchemaManager<'_> {
     {
         let stmt = {
             let query: SelectStatement = match self.conn.get_database_backend() {
-                #[cfg(feature = "sqlx-mysql")]
+                #[cfg(feature = "mysql")]
                 DbBackend::MySql => Ok(sea_schema::mysql::MySql.has_column(table, column)),
-                #[cfg(feature = "sqlx-postgres")]
+                #[cfg(feature = "postgres")]
                 DbBackend::Postgres => Ok(sea_schema::postgres::Postgres.has_column(table, column)),
-                #[cfg(feature = "sqlx-sqlite")]
+                #[cfg(feature = "sqlite")]
                 DbBackend::Sqlite => Ok(sea_schema::sqlite::Sqlite.has_column(table, column)),
                 other => Err(DbErr::BackendNotSupported {
                     db: other.as_str(),
@@ -221,11 +221,11 @@ impl SchemaManager<'_> {
     {
         let stmt = {
             let query: SelectStatement = match self.conn.get_database_backend() {
-                #[cfg(feature = "sqlx-mysql")]
+                #[cfg(feature = "mysql")]
                 DbBackend::MySql => Ok(sea_schema::mysql::MySql.has_index(table, index)),
-                #[cfg(feature = "sqlx-postgres")]
+                #[cfg(feature = "postgres")]
                 DbBackend::Postgres => Ok(sea_schema::postgres::Postgres.has_index(table, index)),
-                #[cfg(feature = "sqlx-sqlite")]
+                #[cfg(feature = "sqlite")]
                 DbBackend::Sqlite => Ok(sea_schema::sqlite::Sqlite.has_index(table, index)),
                 other => Err(DbErr::BackendNotSupported {
                     db: other.as_str(),
@@ -252,4 +252,88 @@ where
 {
     let query = table_probe_query(conn.get_database_backend(), table)?;
     table_probe_result(conn.query_one(&query).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    use std::collections::BTreeMap;
+
+    #[tokio::test]
+    async fn schema_probe_sqlite_without_sqlx() {
+        let db_true = MockDatabase::new(DatabaseBackend::Sqlite)
+            .append_query_results([
+                [BTreeMap::from([(
+                    "has_table".to_owned(),
+                    sea_orm::Value::from(true),
+                )])],
+                [BTreeMap::from([(
+                    "has_column".to_owned(),
+                    sea_orm::Value::from(false),
+                )])],
+                [BTreeMap::from([(
+                    "has_index".to_owned(),
+                    sea_orm::Value::from(true),
+                )])],
+            ])
+            .into_connection();
+
+        let manager = SchemaManager::new(&db_true);
+
+        #[cfg(feature = "sqlite")]
+        {
+            assert!(manager.has_table("users").await.unwrap());
+            assert!(!manager.has_column("users", "email").await.unwrap());
+            assert!(manager.has_index("users", "idx_users_email").await.unwrap());
+
+            let log = db_true.into_transaction_log();
+            assert_eq!(log.len(), 3);
+            let sql0 = format!("{:?}", log[0]);
+            let sql1 = format!("{:?}", log[1]);
+            let sql2 = format!("{:?}", log[2]);
+            assert!(sql0.contains("sqlite_master"));
+            assert!(sql1.contains("pragma_table_info"));
+            assert!(sql2.contains("sqlite_master"));
+        }
+
+        #[cfg(not(feature = "sqlite"))]
+        {
+            assert!(matches!(
+                manager.has_table("users").await,
+                Err(DbErr::BackendNotSupported {
+                    db: "Sqlite",
+                    ctx: "has_table"
+                })
+            ));
+            assert!(matches!(
+                manager.has_column("users", "email").await,
+                Err(DbErr::BackendNotSupported {
+                    db: "Sqlite",
+                    ctx: "has_column"
+                })
+            ));
+            assert!(matches!(
+                manager.has_index("users", "idx_users_email").await,
+                Err(DbErr::BackendNotSupported {
+                    db: "Sqlite",
+                    ctx: "has_index"
+                })
+            ));
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn schema_probe_empty_result_returns_error() {
+        let empty: Vec<BTreeMap<String, sea_orm::Value>> = vec![];
+        let db = MockDatabase::new(DatabaseBackend::Sqlite)
+            .append_query_results([empty.clone(), empty.clone(), empty])
+            .into_connection();
+        let manager = SchemaManager::new(&db);
+
+        assert!(manager.has_table("users").await.is_err());
+        assert!(manager.has_column("users", "email").await.is_err());
+        assert!(manager.has_index("users", "idx_users_email").await.is_err());
+    }
 }

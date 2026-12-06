@@ -42,6 +42,7 @@ tracing-subscriber = { version = "0.3.17", default-features = false, features = 
 ] }
 
 [dev-dependencies]
+sea-orm = { version = "~2.0.4", path = "../", features = ["mock"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 [features]
@@ -49,6 +50,8 @@ cli = ["clap", "dotenvy", "sea-orm-cli/cli"]
 default = ["cli"]
 entity-registry = ["sea-orm/entity-registry"]
 feat-sqlite-transactional-migrations = []
+mysql = ["sea-schema/mysql"]
+postgres = ["sea-schema/postgres"]
 runtime-async-std = [
     "sea-orm/runtime-async-std",
     "sea-schema/runtime-async-std",
@@ -79,22 +82,26 @@ runtime-tokio-rustls = [
     "sea-schema/runtime-tokio-rustls",
     "sea-orm-cli?/runtime-tokio-rustls",
 ]
+sqlite = ["sea-schema/sqlite"]
 sqlite-use-returning-for-3_35 = ["sea-orm/sqlite-use-returning-for-3_35"]
 sqlx-all = ["sqlx-mysql", "sqlx-postgres", "sqlx-sqlite"]
 sqlx-dep = []
 sqlx-mysql = [
+    "mysql",
     "sqlx-dep",
     "sea-orm/sqlx-mysql",
     "sea-schema/sqlx-mysql",
     "sea-orm-cli?/sqlx-mysql",
 ]
 sqlx-postgres = [
+    "postgres",
     "sqlx-dep",
     "sea-orm/sqlx-postgres",
     "sea-schema/sqlx-postgres",
     "sea-orm-cli?/sqlx-postgres",
 ]
 sqlx-sqlite = [
+    "sqlite",
     "sqlx-dep",
     "sea-orm/sqlx-sqlite",
     "sea-schema/sqlx-sqlite",
