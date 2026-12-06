@@ -161,6 +161,7 @@ pub fn uninstall(
 
 async fn drop_everything_impl(db: &DatabaseExecutor<'_>) -> Result<(), DbErr> {
     let db_backend = db.get_database_backend();
+    let tables_query = query_tables(db)?;
 
     // Temporarily disable the foreign key check
     if db_backend == DbBackend::Sqlite {
@@ -197,7 +198,7 @@ async fn drop_everything_impl(db: &DatabaseExecutor<'_>) -> Result<(), DbErr> {
     }
 
     // Drop all tables
-    let stmt = db.build(&query_tables(db)?);
+    let stmt = db.build(&tables_query);
     let rows = db.query_all_raw(stmt).await?;
     for row in rows.into_iter() {
         let table_name: String = row.try_get("", "table_name")?;
