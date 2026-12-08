@@ -598,4 +598,51 @@ mod tests {
         let err = should_roll_back(&names(), 1, &applied(&["m1", "m2", "m3"])).unwrap_err();
         assert!(err.to_string().contains("'m3' has been applied"), "{err}");
     }
+
+    #[cfg(not(all(feature = "sqlite", feature = "mysql")))]
+    #[tokio::test]
+    async fn drop_everything_impl_fails_before_side_effects_when_dialect_disabled() {
+        use sea_orm::MockDatabase;
+
+        #[cfg(not(feature = "sqlite"))]
+        {
+            let db = MockDatabase::new(DbBackend::Sqlite).into_connection();
+            let err = drop_everything_impl(&DatabaseExecutor::from(&db))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    DbErr::BackendNotSupported {
+                        db,
+                        ctx: "query_tables"
+                    } if db == DbBackend::Sqlite.as_str()
+                ),
+                "unexpected error: {err:?}"
+            );
+            assert!(
+                db.into_transaction_log().is_empty(),
+                "PRAGMA foreign_keys = OFF must not execute when sqlite feature is disabled"
+            );
+        }
+
+        #[cfg(not(feature = "mysql"))]
+        {
+            let db = MockDatabase::new(DbBackend::MySql).into_connection();
+            let err = drop_everything_impl(&DatabaseExecutor::from(&db))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    DbErr::BackendNotSupported {
+                        db,
+                        ctx: "query_tables"
+                    } if db == DbBackend::MySql.as_str()
+                ),
+                "unexpected error: {err:?}"
+            );
+            assert!(db.into_transaction_log().is_empty());
+        }
+    }
 }

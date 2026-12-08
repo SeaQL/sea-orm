@@ -43,7 +43,7 @@ tracing-subscriber = { version = "0.3.17", default-features = false, features = 
 
 [dev-dependencies]
 sea-orm = { version = "~2.0.4", path = "../", features = ["mock"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio   = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 [features]
 cli = ["clap", "dotenvy", "sea-orm-cli/cli"]
