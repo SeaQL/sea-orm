@@ -9,11 +9,11 @@ where
     C: ConnectionTrait,
 {
     match db.get_database_backend() {
-        #[cfg(feature = "sqlx-mysql")]
+        #[cfg(feature = "mysql")]
         DbBackend::MySql => Ok(sea_schema::mysql::MySql.query_tables()),
-        #[cfg(feature = "sqlx-postgres")]
+        #[cfg(feature = "postgres")]
         DbBackend::Postgres => Ok(sea_schema::postgres::Postgres.query_tables()),
-        #[cfg(feature = "sqlx-sqlite")]
+        #[cfg(feature = "sqlite")]
         DbBackend::Sqlite => Ok(sea_schema::sqlite::Sqlite.query_tables()),
         other => Err(DbErr::BackendNotSupported {
             db: other.as_str(),
@@ -28,11 +28,11 @@ where
     C: ConnectionTrait,
 {
     match db.get_database_backend() {
-        #[cfg(feature = "sqlx-mysql")]
+        #[cfg(feature = "mysql")]
         DbBackend::MySql => sea_schema::mysql::MySql::get_current_schema(),
-        #[cfg(feature = "sqlx-postgres")]
+        #[cfg(feature = "postgres")]
         DbBackend::Postgres => sea_schema::postgres::Postgres::get_current_schema(),
-        #[cfg(feature = "sqlx-sqlite")]
+        #[cfg(feature = "sqlite")]
         DbBackend::Sqlite => sea_schema::sqlite::Sqlite::get_current_schema(),
         other => panic!("{other:?} feature is off"),
     }
@@ -178,5 +178,37 @@ where
     fn table_name(mut self, table_name: DynIden) -> sea_orm::DeleteMany<E> {
         sea_orm::QueryTrait::query(&mut self).from_table(table_name);
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::{DatabaseBackend, MockDatabase};
+
+    #[test]
+    fn query_tables_respects_dialect_features() {
+        for (backend, enabled) in [
+            (DatabaseBackend::Sqlite, cfg!(feature = "sqlite")),
+            (DatabaseBackend::Postgres, cfg!(feature = "postgres")),
+            (DatabaseBackend::MySql, cfg!(feature = "mysql")),
+        ] {
+            let db = MockDatabase::new(backend).into_connection();
+            let res = query_tables(&db);
+            if enabled {
+                assert!(res.is_ok(), "expected Ok for {backend:?}");
+            } else {
+                assert!(
+                    matches!(
+                        res,
+                        Err(DbErr::BackendNotSupported {
+                            ctx: "query_tables",
+                            ..
+                        })
+                    ),
+                    "expected BackendNotSupported for {backend:?}"
+                );
+            }
+        }
     }
 }

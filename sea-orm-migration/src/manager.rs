@@ -154,11 +154,11 @@ fn table_probe_query<T: AsRef<str>>(
     table: T,
 ) -> Result<SelectStatement, DbErr> {
     match backend {
-        #[cfg(feature = "sqlx-mysql")]
+        #[cfg(feature = "mysql")]
         DbBackend::MySql => Ok(sea_schema::mysql::MySql.has_table(table)),
-        #[cfg(feature = "sqlx-postgres")]
+        #[cfg(feature = "postgres")]
         DbBackend::Postgres => Ok(sea_schema::postgres::Postgres.has_table(table)),
-        #[cfg(feature = "sqlx-sqlite")]
+        #[cfg(feature = "sqlite")]
         DbBackend::Sqlite => Ok(sea_schema::sqlite::Sqlite.has_table(table)),
         other => Err(DbErr::BackendNotSupported {
             db: other.as_str(),
@@ -191,11 +191,11 @@ impl SchemaManager<'_> {
     {
         let stmt = {
             let query: SelectStatement = match self.conn.get_database_backend() {
-                #[cfg(feature = "sqlx-mysql")]
+                #[cfg(feature = "mysql")]
                 DbBackend::MySql => Ok(sea_schema::mysql::MySql.has_column(table, column)),
-                #[cfg(feature = "sqlx-postgres")]
+                #[cfg(feature = "postgres")]
                 DbBackend::Postgres => Ok(sea_schema::postgres::Postgres.has_column(table, column)),
-                #[cfg(feature = "sqlx-sqlite")]
+                #[cfg(feature = "sqlite")]
                 DbBackend::Sqlite => Ok(sea_schema::sqlite::Sqlite.has_column(table, column)),
                 other => Err(DbErr::BackendNotSupported {
                     db: other.as_str(),
@@ -221,11 +221,11 @@ impl SchemaManager<'_> {
     {
         let stmt = {
             let query: SelectStatement = match self.conn.get_database_backend() {
-                #[cfg(feature = "sqlx-mysql")]
+                #[cfg(feature = "mysql")]
                 DbBackend::MySql => Ok(sea_schema::mysql::MySql.has_index(table, index)),
-                #[cfg(feature = "sqlx-postgres")]
+                #[cfg(feature = "postgres")]
                 DbBackend::Postgres => Ok(sea_schema::postgres::Postgres.has_index(table, index)),
-                #[cfg(feature = "sqlx-sqlite")]
+                #[cfg(feature = "sqlite")]
                 DbBackend::Sqlite => Ok(sea_schema::sqlite::Sqlite.has_index(table, index)),
                 other => Err(DbErr::BackendNotSupported {
                     db: other.as_str(),

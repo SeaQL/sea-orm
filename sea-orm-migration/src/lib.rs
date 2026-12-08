@@ -1,9 +1,5 @@
 #![cfg_attr(
-    not(any(
-        feature = "sqlx-mysql",
-        feature = "sqlx-postgres",
-        feature = "sqlx-sqlite"
-    )),
+    not(any(feature = "mysql", feature = "postgres", feature = "sqlite")),
     allow(unused_imports, unused_variables)
 )]
 
