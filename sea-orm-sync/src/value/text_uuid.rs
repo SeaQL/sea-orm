@@ -46,7 +46,7 @@ impl TryGetable for TextUuid {
         res: &sea_orm::QueryResult,
         index: I,
     ) -> Result<Self, sea_orm::TryGetError> {
-        let uuid_str: String = res.try_get_by(index)?;
+        let uuid_str = <String as TryGetable>::try_get_by(res, index)?;
         let uuid = uuid::Uuid::parse_str(&uuid_str).map_err(|e| {
             TryGetError::DbErr(DbErr::Type(format!("Failed to parse string as UUID: {e}")))
         })?;

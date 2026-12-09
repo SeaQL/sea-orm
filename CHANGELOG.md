@@ -148,6 +148,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 - Fix nested `ActiveModel` saves silently skipping many-to-many changes when another relation targets the same entity. Deleting the source record now also cleans up its junction rows. https://github.com/SeaQL/sea-orm/issues/3276
 
+- Fix `TextUuid` reporting a NULL column as a decoding error, which made a nested partial model or `FromQueryResult` struct with a `TextUuid` field fail to load as `None` after a LEFT JOIN without a matching row
+
 ### Compatibility Notes
 
 - Update the declared MSRV of `sea-orm-cli` to Rust 1.94, matching its existing SQLx 0.9 dependency requirement https://github.com/SeaQL/sea-orm/pull/3187

@@ -42,6 +42,93 @@ fn text_uuid_test() -> Result<(), DbErr> {
     Ok(())
 }
 
+mod parent {
+    use sea_orm::entity::prelude::*;
+
+    #[sea_orm::model]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "text_uuid_parent")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub id: TextUuid,
+        #[sea_orm(has_many)]
+        pub children: HasMany<super::child::Entity>,
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+mod child {
+    use sea_orm::entity::prelude::*;
+
+    #[sea_orm::model]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "text_uuid_child")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub id: TextUuid,
+        pub parent_id: TextUuid,
+        #[sea_orm(belongs_to, from = "parent_id", to = "id")]
+        pub parent: BelongsTo<super::parent::Entity>,
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+// A LEFT JOIN without a matching row fills the joined columns with NULL,
+// so a nested `Option` of a model with a `TextUuid` field must decode as `None`.
+#[sea_orm_macros::test]
+fn text_uuid_left_join_without_match() -> Result<(), DbErr> {
+    use sea_orm::{DerivePartialModel, QueryOrder};
+
+    #[derive(Debug, PartialEq, DerivePartialModel)]
+    #[sea_orm(entity = "child::Entity")]
+    struct ChildId {
+        id: TextUuid,
+    }
+
+    #[derive(Debug, PartialEq, DerivePartialModel)]
+    #[sea_orm(entity = "parent::Entity")]
+    struct ParentWithChild {
+        id: TextUuid,
+        #[sea_orm(nested)]
+        child: Option<ChildId>,
+    }
+
+    let ctx = TestContext::new("text_uuid_left_join_without_match");
+    let db = &ctx.db;
+
+    db.get_schema_builder()
+        .register(parent::Entity)
+        .register(child::Entity)
+        .apply(db)?;
+
+    let parent_id = TextUuid::from(Uuid::new_v4());
+    parent::ActiveModel {
+        id: Set(parent_id),
+        ..Default::default()
+    }
+    .insert(db)?;
+
+    let rows: Vec<ParentWithChild> = parent::Entity::find()
+        .left_join(child::Entity)
+        .order_by_asc(parent::COLUMN.id)
+        .into_partial_model()
+        .all(db)?;
+
+    assert_eq!(
+        rows,
+        [ParentWithChild {
+            id: parent_id,
+            child: None,
+        }]
+    );
+
+    ctx.delete();
+
+    Ok(())
+}
+
 #[cfg(all(feature = "serde", feature = "with-json"))]
 #[test]
 fn text_uuid_serde_uses_uuid_string() -> Result<(), serde_json::Error> {
