@@ -50,7 +50,7 @@ fn write_entity_block(out: &mut String, entity: &Entity, pks: &HashSet<&str>, fk
         let type_name = col_type_name(&col.col_type);
         let is_pk = pks.contains(col.name.as_str());
         let is_fk = fks.contains(col.name.as_str());
-        let is_uk = col.unique || col.unique_key.is_some();
+        let is_uk = col.unique || !col.unique_keys.is_empty();
 
         let constraint = match (is_pk, is_fk, is_uk) {
             (true, true, _) => " PK,FK",
@@ -167,7 +167,7 @@ mod tests {
                             auto_increment: true,
                             not_null: true,
                             unique: false,
-                            unique_key: None,
+                            unique_keys: vec![],
                         },
                         Column {
                             name: "name".to_owned(),
@@ -175,7 +175,7 @@ mod tests {
                             auto_increment: false,
                             not_null: true,
                             unique: false,
-                            unique_key: None,
+                            unique_keys: vec![],
                         },
                         Column {
                             name: "email".to_owned(),
@@ -183,7 +183,7 @@ mod tests {
                             auto_increment: false,
                             not_null: true,
                             unique: true,
-                            unique_key: None,
+                            unique_keys: vec![],
                         },
                         Column {
                             name: "parent_id".to_owned(),
@@ -191,7 +191,7 @@ mod tests {
                             auto_increment: false,
                             not_null: false,
                             unique: false,
-                            unique_key: None,
+                            unique_keys: vec![],
                         },
                     ],
                     relations: vec![
@@ -232,7 +232,7 @@ mod tests {
                             auto_increment: true,
                             not_null: true,
                             unique: false,
-                            unique_key: None,
+                            unique_keys: vec![],
                         },
                         Column {
                             name: "title".to_owned(),
@@ -240,7 +240,7 @@ mod tests {
                             auto_increment: false,
                             not_null: true,
                             unique: false,
-                            unique_key: None,
+                            unique_keys: vec![],
                         },
                         Column {
                             name: "user_id".to_owned(),
@@ -248,7 +248,7 @@ mod tests {
                             auto_increment: false,
                             not_null: true,
                             unique: false,
-                            unique_key: None,
+                            unique_keys: vec![],
                         },
                     ],
                     relations: vec![Relation {
@@ -279,7 +279,7 @@ mod tests {
                             auto_increment: true,
                             not_null: true,
                             unique: false,
-                            unique_key: None,
+                            unique_keys: vec![],
                         },
                         Column {
                             name: "name".to_owned(),
@@ -287,7 +287,7 @@ mod tests {
                             auto_increment: false,
                             not_null: true,
                             unique: true,
-                            unique_key: None,
+                            unique_keys: vec![],
                         },
                     ],
                     relations: vec![],
@@ -308,7 +308,7 @@ mod tests {
                             auto_increment: false,
                             not_null: true,
                             unique: false,
-                            unique_key: None,
+                            unique_keys: vec![],
                         },
                         Column {
                             name: "tag_id".to_owned(),
@@ -316,7 +316,7 @@ mod tests {
                             auto_increment: false,
                             not_null: true,
                             unique: false,
-                            unique_key: None,
+                            unique_keys: vec![],
                         },
                     ],
                     relations: vec![

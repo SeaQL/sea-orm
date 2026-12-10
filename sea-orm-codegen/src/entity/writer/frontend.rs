@@ -315,7 +315,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     })
                     .collect(),
                 relations: vec![],

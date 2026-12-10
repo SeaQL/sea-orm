@@ -119,12 +119,17 @@ impl EntityTransformer {
                         for col_name in col_names {
                             for column in columns.iter_mut() {
                                 if column.name == col_name {
-                                    column.unique_key = Some(key_name.to_owned());
+                                    column.unique_keys.push(key_name.to_owned());
                                 }
                             }
                         }
                     }
                 }
+            }
+            // Keep the output independent of the order the indexes were created in
+            for column in columns.iter_mut() {
+                column.unique_keys.sort();
+                column.unique_keys.dedup();
             }
             let mut ref_table_counts: BTreeMap<String, usize> = BTreeMap::new();
             let relations: Vec<Relation> = table_create
@@ -576,6 +581,58 @@ mod tests {
             ],
             vec![("indexes", include_str!("../tests_cfg/dense/indexes.rs"))],
         )?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn column_in_two_unique_keys() -> Result<(), Box<dyn Error>> {
+        // The same two keys, created in opposite order: the column keeps both keys either way.
+        let table = |table: &'static str, keys: [(&'static str, &'static str); 2]| {
+            let mut stmt = Table::create()
+                .table(table)
+                .col(ColumnDef::new("id").integer().not_null().primary_key())
+                .col(ColumnDef::new("list_id").integer().not_null())
+                .col(ColumnDef::new("title").text().not_null())
+                .col(ColumnDef::new("position").integer().not_null())
+                .to_owned();
+            for (name, col) in keys {
+                stmt.index(
+                    sea_query::Index::create()
+                        .name(name)
+                        .unique()
+                        .col("list_id")
+                        .col(col),
+                );
+            }
+            stmt
+        };
+
+        let writer = EntityTransformer::transform(vec![
+            table(
+                "todo_a",
+                [("list_title", "title"), ("list_position", "position")],
+            ),
+            table(
+                "todo_b",
+                [("list_position", "position"), ("list_title", "title")],
+            ),
+        ])?;
+
+        for entity in writer.entities.iter() {
+            let unique_keys = |column_name: &str| {
+                entity
+                    .columns
+                    .iter()
+                    .find(|column| column.name == column_name)
+                    .expect("missing column")
+                    .unique_keys
+                    .clone()
+            };
+            assert_eq!(unique_keys("list_id"), ["list_position", "list_title"]);
+            assert_eq!(unique_keys("title"), ["list_title"]);
+            assert_eq!(unique_keys("position"), ["list_position"]);
+        }
 
         Ok(())
     }

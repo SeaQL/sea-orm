@@ -12,7 +12,7 @@ pub struct Column {
     pub(crate) auto_increment: bool,
     pub(crate) not_null: bool,
     pub(crate) unique: bool,
-    pub(crate) unique_key: Option<String>,
+    pub(crate) unique_keys: Vec<String>,
 }
 
 #[derive(Debug, Default, Copy, Clone)]
@@ -328,7 +328,7 @@ impl From<&ColumnDef> for Column {
             auto_increment,
             not_null,
             unique,
-            unique_key: None,
+            unique_keys: Vec::new(),
         }
     }
 }
@@ -370,7 +370,7 @@ mod tests {
                     auto_increment: false,
                     not_null: false,
                     unique: false,
-                    unique_key: None,
+                    unique_keys: vec![],
                 }
             };
         }
@@ -654,7 +654,7 @@ mod tests {
             auto_increment: false,
             not_null: true,
             unique: false,
-            unique_key: None,
+            unique_keys: vec![],
         };
 
         // Money and Decimal both carry an `Option<(precision, scale)>`, so the
@@ -918,7 +918,7 @@ mod tests {
             auto_increment: false,
             not_null: true,
             unique: false,
-            unique_key: None,
+            unique_keys: vec![],
         };
         let cases = [
             (ColumnType::Year, "ColumnType::Year.def()"),

@@ -312,7 +312,7 @@ mod tests {
                     auto_increment: false,
                     not_null: false,
                     unique: false,
-                    unique_key: None,
+                    unique_keys: vec![],
                 },
                 Column {
                     name: "name".to_owned(),
@@ -320,7 +320,7 @@ mod tests {
                     auto_increment: false,
                     not_null: false,
                     unique: false,
-                    unique_key: None,
+                    unique_keys: vec![],
                 },
             ],
             relations: vec![

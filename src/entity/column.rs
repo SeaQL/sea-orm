@@ -562,7 +562,7 @@ impl ColumnTypeTrait for ColumnType {
             indexed: false,
             default: None,
             comment: None,
-            unique_key: None,
+            unique_keys: Vec::new(),
             renamed_from: None,
             extra: None,
             seaography: Default::default(),
