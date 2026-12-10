@@ -13,6 +13,12 @@ pub struct Model {
     pub unique_key_a: String,
     #[sea_orm(unique_key = "my_unique")]
     pub unique_key_b: String,
+    #[sea_orm(unique_key = "list_position", unique_key = "list_title")]
+    pub list_id: i32,
+    #[sea_orm(unique_key = "list_title")]
+    pub title: String,
+    #[sea_orm(unique_key = "list_position")]
+    pub position: i32,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

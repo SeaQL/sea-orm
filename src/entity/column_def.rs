@@ -20,7 +20,7 @@ pub struct ColumnDef {
     pub(crate) indexed: bool,
     pub(crate) default: Option<SimpleExpr>,
     pub(crate) comment: Option<String>,
-    pub(crate) unique_key: Option<String>,
+    pub(crate) unique_keys: Vec<String>,
     pub(crate) renamed_from: Option<String>,
     pub(crate) extra: Option<String>,
     pub(crate) seaography: SeaographyColumnAttr,
@@ -48,9 +48,11 @@ impl ColumnDef {
         self
     }
 
-    /// This column belongs to a unique key
+    /// This column belongs to a unique key; call it once for each key
     pub fn unique_key(mut self, key: &str) -> Self {
-        self.unique_key = Some(key.into());
+        if !self.unique_keys.iter().any(|k| k == key) {
+            self.unique_keys.push(key.into());
+        }
         self
     }
 

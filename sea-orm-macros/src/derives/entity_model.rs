@@ -135,7 +135,7 @@ pub fn expand_derive_entity_model(
                     let mut default_expr = None;
                     let mut select_as = None;
                     let mut save_as = None;
-                    let mut unique_key = None;
+                    let mut unique_keys = Vec::new();
                     let mut renamed_from = None;
                     let mut indexed = false;
                     let mut ignore = false;
@@ -246,7 +246,7 @@ pub fn expand_derive_entity_model(
                                 } else if meta.path.is_ident("unique_key") {
                                     let lit = meta.value()?.parse()?;
                                     if let Lit::Str(litstr) = lit {
-                                        unique_key = Some(litstr.value());
+                                        unique_keys.push(litstr.value());
                                     } else {
                                         return Err(
                                             meta.error(format!("Invalid unique_key {lit:?}"))
@@ -392,7 +392,7 @@ pub fn expand_derive_entity_model(
                     if seaography_ignore {
                         match_row = quote! { #match_row.seaography_ignore() };
                     }
-                    if unique_key.is_some() {
+                    for unique_key in unique_keys {
                         match_row = quote! { #match_row.unique_key(#unique_key) };
                     }
                     if renamed_from.is_some() {
