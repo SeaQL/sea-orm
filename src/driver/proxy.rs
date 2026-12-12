@@ -1,8 +1,8 @@
 use crate::{
     DatabaseConnection, DatabaseConnectionType, DbBackend, ExecResult, ProxyDatabaseTrait,
-    QueryResult, Statement, debug_print, error::*,
+    QueryResult, Statement, TransactionConnection, debug_print, error::*,
 };
-use std::{fmt::Debug, sync::Arc};
+use std::{fmt::Debug, future::Future, sync::Arc};
 use tracing::instrument;
 
 /// Defines a database driver for the [ProxyDatabase]
@@ -67,13 +67,9 @@ impl ProxyDatabaseConnection {
         debug_print!("{}", statement);
         let result = self.proxy.query(statement).await?;
 
-        if let Some(first) = result.first() {
-            return Ok(Some(QueryResult {
-                row: crate::QueryResultRow::Proxy(first.to_owned()),
-            }));
-        } else {
-            return Ok(None);
-        }
+        Ok(result.into_iter().next().map(|row| QueryResult {
+            row: crate::QueryResultRow::Proxy(row),
+        }))
     }
 
     /// Return all [QueryResult]s if the query was successful
@@ -140,14 +136,14 @@ impl
 }
 
 impl crate::DatabaseTransaction {
-    pub(crate) async fn new_proxy(
+    pub(crate) fn new_proxy(
         inner: Arc<crate::ProxyDatabaseConnection>,
         metric_callback: Option<crate::metric::Callback>,
-    ) -> Result<crate::DatabaseTransaction, DbErr> {
+    ) -> impl Future<Output = Result<crate::DatabaseTransaction, DbErr>> {
         use futures_util::lock::Mutex;
         let backend = inner.get_database_backend();
         Self::begin(
-            Arc::new(Mutex::new(crate::InnerConnection::Proxy(inner))),
+            TransactionConnection::new(Mutex::new(crate::InnerConnection::Proxy(inner))),
             backend,
             metric_callback,
             true,
@@ -155,6 +151,5 @@ impl crate::DatabaseTransaction {
             None,
             None,
         )
-        .await
     }
 }

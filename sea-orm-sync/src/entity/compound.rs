@@ -140,26 +140,22 @@ where
 
     /// Get the total number of pages
     pub fn num_pages(&self) -> Result<u64, DbErr> {
-        let num_items = self.num_items()?;
-        let num_pages = self.compute_pages_number(num_items);
-        Ok(num_pages)
+        Result::map(self.num_items(), |num_items| {
+            self.compute_pages_number(num_items)
+        })
     }
 
     /// Get the total number of items and pages
     pub fn num_items_and_pages(&self) -> Result<ItemsAndPagesNumber, DbErr> {
-        let number_of_items = self.num_items()?;
-        let number_of_pages = self.compute_pages_number(number_of_items);
-
-        Ok(ItemsAndPagesNumber {
+        Result::map(self.num_items(), |number_of_items| ItemsAndPagesNumber {
             number_of_items,
-            number_of_pages,
+            number_of_pages: self.compute_pages_number(number_of_items),
         })
     }
 
     /// Compute the number of pages for the current page
-    #[allow(clippy::manual_is_multiple_of)]
     fn compute_pages_number(&self, num_items: u64) -> u64 {
-        (num_items / self.page_size) + (num_items % self.page_size > 0) as u64
+        num_items.div_ceil(self.page_size)
     }
 
     /// Increment the page counter
@@ -174,10 +170,15 @@ where
 
     /// Fetch one page and increment the page counter
     pub fn fetch_and_next(&mut self) -> Result<Option<Vec<L::ModelEx>>, DbErr> {
-        let vec = self.fetch()?;
-        self.next();
-        let opt = if !vec.is_empty() { Some(vec) } else { None };
-        Ok(opt)
+        {
+            let vec = self
+                .loader
+                .clone()
+                .fetch(self.db, self.page, self.page_size)?;
+            self.next();
+            let opt = if !vec.is_empty() { Some(vec) } else { None };
+            Ok(opt)
+        }
     }
 }
 

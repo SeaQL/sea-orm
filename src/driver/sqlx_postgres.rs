@@ -5,7 +5,7 @@ use sea_query::Values;
 use std::{fmt::Write, future::Future, pin::Pin, sync::Arc};
 
 use sqlx::{
-    Connection, Executor, PgPool, Postgres,
+    AssertSqlSafe, Connection, Executor, PgPool, Postgres,
     pool::PoolConnection,
     postgres::{PgConnectOptions, PgQueryResult, PgRow},
 };
@@ -13,9 +13,14 @@ use sqlx::{
 use sea_query_sqlx::SqlxValues;
 use tracing::instrument;
 
+use crate::database::tracing_spans::in_span;
+#[cfg(not(feature = "sync"))]
+use futures_util::Stream;
+
 use crate::{
     AccessMode, ConnectOptions, DatabaseConnection, DatabaseConnectionType, DatabaseTransaction,
-    IsolationLevel, Statement, TransactionError, debug_print, error::*, executor::*,
+    IsolationLevel, Statement, TransactionConnection, TransactionError, debug_print, error::*,
+    executor::*,
 };
 
 use super::sqlx_common::*;
@@ -64,104 +69,116 @@ impl SqlxPostgresConnector {
     }
 
     /// Add configuration options for the PostgreSQL database
-    #[instrument(level = "trace")]
-    pub async fn connect(options: ConnectOptions) -> Result<DatabaseConnection, DbErr> {
-        let record_stmt_in_spans = options.get_record_stmt_in_spans();
-        let mut sqlx_opts = options
-            .url
-            .parse::<PgConnectOptions>()
-            .map_err(sqlx_error_to_conn_err)?;
-        use sqlx::ConnectOptions;
-        if !options.sqlx_logging {
-            sqlx_opts = sqlx_opts.disable_statement_logging();
-        } else {
-            sqlx_opts = sqlx_opts.log_statements(options.sqlx_logging_level);
-            if options.sqlx_slow_statements_logging_level != LevelFilter::Off {
-                sqlx_opts = sqlx_opts.log_slow_statements(
-                    options.sqlx_slow_statements_logging_level,
-                    options.sqlx_slow_statements_logging_threshold,
-                );
-            }
-        }
-
-        if let Some(application_name) = &options.application_name {
-            sqlx_opts = sqlx_opts.application_name(application_name);
-        }
-
-        if let Some(timeout) = options.statement_timeout {
-            sqlx_opts = sqlx_opts.options([("statement_timeout", timeout.as_millis().to_string())]);
-        }
-
-        if let Some(f) = &options.pg_opts_fn {
-            sqlx_opts = f(sqlx_opts);
-        }
-
-        let set_search_path_sql = options.schema_search_path.as_ref().map(|schema| {
-            let mut string = "SET search_path = ".to_owned();
-            if schema.starts_with('"') {
-                write!(&mut string, "{schema}").expect("Infallible");
+    pub fn connect(
+        options: ConnectOptions,
+    ) -> impl Future<Output = Result<DatabaseConnection, DbErr>> {
+        let connect = |options: ConnectOptions| async move {
+            let record_stmt_in_spans = options.get_record_stmt_in_spans();
+            let mut sqlx_opts = options
+                .url
+                .parse::<PgConnectOptions>()
+                .map_err(sqlx_error_to_conn_err)?;
+            use sqlx::ConnectOptions as _;
+            if !options.sqlx_logging {
+                sqlx_opts = sqlx_opts.disable_statement_logging();
             } else {
-                for (i, schema) in schema.split(',').enumerate() {
-                    if i > 0 {
-                        write!(&mut string, ",").expect("Infallible");
-                    }
-                    if schema.starts_with('"') {
-                        write!(&mut string, "{schema}").expect("Infallible");
-                    } else {
-                        write!(&mut string, "\"{schema}\"").expect("Infallible");
-                    }
+                sqlx_opts = sqlx_opts.log_statements(options.sqlx_logging_level);
+                if options.sqlx_slow_statements_logging_level != LevelFilter::Off {
+                    sqlx_opts = sqlx_opts.log_slow_statements(
+                        options.sqlx_slow_statements_logging_level,
+                        options.sqlx_slow_statements_logging_threshold,
+                    );
                 }
             }
-            string
-        });
 
-        let lazy = options.connect_lazy;
-        let after_connect = options.after_connect.clone();
-        let pg_pool_opts_fn = options.pg_pool_opts_fn.clone();
-        let pg_before_acquire = options.pg_before_acquire_fn.clone();
-        let ping_after_idle = options.test_before_acquire_if_idle_for;
-        let mut pool_options = options.sqlx_pool_options();
-        pool_options = crate::ConnectOptions::apply_before_acquire::<sqlx::Postgres>(
-            pool_options,
-            ping_after_idle,
-            pg_before_acquire,
-        );
+            if let Some(application_name) = &options.application_name {
+                sqlx_opts = sqlx_opts.application_name(application_name);
+            }
 
-        if let Some(sql) = set_search_path_sql {
-            pool_options = pool_options.after_connect(move |conn, _| {
-                let sql = sql.clone();
-                Box::pin(async move {
-                    sqlx::Executor::execute(conn, sqlx::AssertSqlSafe(sql))
-                        .await
-                        .map(|_| ())
-                })
+            if let Some(timeout) = options.statement_timeout {
+                sqlx_opts =
+                    sqlx_opts.options([("statement_timeout", timeout.as_millis().to_string())]);
+            }
+
+            if let Some(f) = &options.pg_opts_fn {
+                sqlx_opts = f(sqlx_opts);
+            }
+
+            let set_search_path_sql = options.schema_search_path.as_ref().map(|schema| {
+                let mut string = "SET search_path = ".to_owned();
+                if schema.starts_with('"') {
+                    write!(&mut string, "{schema}").expect("Infallible");
+                } else {
+                    for (i, schema) in schema.split(',').enumerate() {
+                        if i > 0 {
+                            write!(&mut string, ",").expect("Infallible");
+                        }
+                        if schema.starts_with('"') {
+                            write!(&mut string, "{schema}").expect("Infallible");
+                        } else {
+                            write!(&mut string, "\"{schema}\"").expect("Infallible");
+                        }
+                    }
+                }
+                string
             });
-        }
-        if let Some(f) = &pg_pool_opts_fn {
-            pool_options = f(pool_options);
-        }
-        let pool = if lazy {
-            pool_options.connect_lazy_with(sqlx_opts)
-        } else {
-            pool_options
-                .connect_with(sqlx_opts)
-                .await
-                .map_err(sqlx_error_to_conn_err)?
+
+            let lazy = options.connect_lazy;
+            let after_connect = options.after_connect.clone();
+            let pg_pool_opts_fn = options.pg_pool_opts_fn.clone();
+            let pg_before_acquire = options.pg_before_acquire_fn.clone();
+            let ping_after_idle = options.test_before_acquire_if_idle_for;
+            let mut pool_options = options.sqlx_pool_options();
+            pool_options = ConnectOptions::apply_before_acquire::<Postgres>(
+                pool_options,
+                ping_after_idle,
+                pg_before_acquire,
+            );
+
+            if let Some(sql) = set_search_path_sql {
+                pool_options = pool_options.after_connect(move |conn, _| {
+                    let sql = sql.clone();
+                    Box::pin(async move {
+                        Executor::execute(conn, AssertSqlSafe(sql))
+                            .await
+                            .map(|_| ())
+                    })
+                });
+            }
+            if let Some(f) = &pg_pool_opts_fn {
+                pool_options = f(pool_options);
+            }
+            #[cfg_attr(
+                not(feature = "sync"),
+                expect(
+                    clippy::large_futures,
+                    reason = "Await SQLx pool startup inline without a separate allocation"
+                )
+            )]
+            let pool = if lazy {
+                pool_options.connect_lazy_with(sqlx_opts)
+            } else {
+                pool_options
+                    .connect_with(sqlx_opts)
+                    .await
+                    .map_err(sqlx_error_to_conn_err)?
+            };
+
+            let conn: DatabaseConnection =
+                DatabaseConnectionType::SqlxPostgresPoolConnection(SqlxPostgresPoolConnection {
+                    pool,
+                    metric_callback: None,
+                    record_stmt_in_spans,
+                })
+                .into();
+
+            if let Some(cb) = after_connect {
+                cb(conn.clone()).await?;
+            }
+
+            Ok(conn)
         };
-
-        let conn: DatabaseConnection =
-            DatabaseConnectionType::SqlxPostgresPoolConnection(SqlxPostgresPoolConnection {
-                pool,
-                metric_callback: None,
-                record_stmt_in_spans,
-            })
-            .into();
-
-        if let Some(cb) = after_connect {
-            cb(conn.clone()).await?;
-        }
-
-        Ok(conn)
+        in_span(options, |_| tracing::trace_span!("connect"), connect)
     }
 }
 
@@ -177,16 +194,17 @@ impl SqlxPostgresConnector {
     }
 }
 
+#[allow(clippy::large_futures)]
 impl SqlxPostgresPoolConnection {
     /// Execute a [Statement] on a PostgreSQL backend
     #[instrument(level = "trace", skip(stmt))]
     pub async fn execute(&self, stmt: Statement) -> Result<ExecResult, DbErr> {
         debug_print!("{}", stmt);
 
-        let query = sqlx_query(&stmt);
         let mut conn = self.pool.acquire().await.map_err(sqlx_conn_acquire_err)?;
+        let query = sqlx_query(&stmt);
         crate::metric::metric!(self.metric_callback, &stmt, {
-            match query.execute(&mut *conn).await {
+            match collect_exec_results(Executor::fetch_many(&mut *conn, query)).await {
                 Ok(res) => Ok(res.into()),
                 Err(err) => Err(sqlx_error_to_exec_err(err)),
             }
@@ -199,7 +217,12 @@ impl SqlxPostgresPoolConnection {
         debug_print!("{}", sql);
 
         let conn = &mut self.pool.acquire().await.map_err(sqlx_conn_acquire_err)?;
-        match conn.execute(sqlx::AssertSqlSafe(sql.to_owned())).await {
+        match collect_exec_results(Executor::fetch_many(
+            &mut **conn,
+            AssertSqlSafe(sql.to_owned()),
+        ))
+        .await
+        {
             Ok(res) => Ok(res.into()),
             Err(err) => Err(sqlx_error_to_exec_err(err)),
         }
@@ -210,16 +233,15 @@ impl SqlxPostgresPoolConnection {
     pub async fn query_one(&self, stmt: Statement) -> Result<Option<QueryResult>, DbErr> {
         debug_print!("{}", stmt);
 
-        let query = sqlx_query(&stmt);
         let mut conn = self.pool.acquire().await.map_err(sqlx_conn_acquire_err)?;
+        let query = sqlx_query(&stmt);
         crate::metric::metric!(self.metric_callback, &stmt, {
-            match query.fetch_one(&mut *conn).await {
-                Ok(row) => Ok(Some(row.into())),
-                Err(err) => match err {
-                    sqlx::Error::RowNotFound => Ok(None),
-                    _ => Err(sqlx_error_to_query_err(err)),
-                },
-            }
+            sqlx_optional_row_result(
+                (&mut *conn)
+                    .fetch_optional(query)
+                    .await
+                    .map(|row| row.map(Into::into)),
+            )
         })
     }
 
@@ -228,21 +250,27 @@ impl SqlxPostgresPoolConnection {
     pub async fn query_all(&self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr> {
         debug_print!("{}", stmt);
 
-        let query = sqlx_query(&stmt);
         let mut conn = self.pool.acquire().await.map_err(sqlx_conn_acquire_err)?;
+        let query = sqlx_query(&stmt);
         crate::metric::metric!(self.metric_callback, &stmt, {
-            match query.fetch_all(&mut *conn).await {
+            match query.fetch(&mut *conn).try_collect::<Vec<_>>().await {
                 Ok(rows) => Ok(rows.into_iter().map(|r| r.into()).collect()),
                 Err(err) => Err(sqlx_error_to_query_err(err)),
             }
         })
     }
 
-    pub(crate) fn query_rows(&self, stmt: Statement) -> crate::QueryRows<'static> {
-        let span = tracing::trace_span!("query_all", self = ?self);
+    #[cfg(not(feature = "sync"))]
+    pub(crate) fn query_stream(
+        &self,
+        stmt: Statement,
+    ) -> impl Stream<Item = Result<QueryResult, DbErr>> + Send + use<> {
+        use crate::database::stream::metric::MetricStream;
+        use std::time::Duration;
+
         let pool = self.pool.clone();
         let metric_callback = self.metric_callback.clone();
-        let rows = async_stream::try_stream! {
+        async_stream::try_stream! {
             debug_print!("{}", stmt);
             let mut conn = pool.acquire().await.map_err(sqlx_conn_acquire_err)?;
             let query = sqlx_query(&stmt);
@@ -250,17 +278,16 @@ impl SqlxPostgresPoolConnection {
                 .fetch(&mut *conn)
                 .map_ok(Into::into)
                 .map_err(sqlx_error_to_query_err);
-            let mut stream = crate::database::stream::metric::MetricStream::new(
+            let mut stream = MetricStream::new(
                 &metric_callback,
                 &stmt,
-                Some(std::time::Duration::ZERO),
+                Some(Duration::ZERO),
                 stream,
             );
             while let Some(row) = stream.try_next().await? {
                 yield row;
             }
-        };
-        crate::QueryRows::new(Box::pin(rows)).with_span(span)
+        }
     }
 
     /// Stream the results of executing a SQL query
@@ -374,33 +401,37 @@ pub(crate) fn sqlx_query(stmt: &Statement) -> sqlx::query::Query<'_, Postgres, S
         .values
         .as_ref()
         .map_or(Values(Vec::new()), |values| values.clone());
-    sqlx::query_with(sqlx::AssertSqlSafe(stmt.sql.as_str()), SqlxValues(values))
+    sqlx::query_with(AssertSqlSafe(stmt.sql.as_str()), SqlxValues(values))
         .persistent(stmt.persistent)
 }
 
-pub(crate) async fn set_transaction_config(
+pub(crate) fn set_transaction_config(
     conn: &mut PoolConnection<Postgres>,
     isolation_level: Option<IsolationLevel>,
     access_mode: Option<AccessMode>,
-) -> Result<(), DbErr> {
-    let mut settings = Vec::new();
+) -> impl Future<Output = Result<(), DbErr>> {
+    use futures_util::{FutureExt, future::OptionFuture};
 
-    if let Some(isolation_level) = isolation_level {
-        settings.push(format!("ISOLATION LEVEL {isolation_level}"));
-    }
+    async move {
+        let sql = match (isolation_level, access_mode) {
+            (Some(level), Some(mode)) => format!("SET TRANSACTION ISOLATION LEVEL {level} {mode}"),
+            (Some(level), None) => format!("SET TRANSACTION ISOLATION LEVEL {level}"),
+            (None, Some(mode)) => format!("SET TRANSACTION {mode}"),
+            (None, None) => return None,
+        };
 
-    if let Some(access_mode) = access_mode {
-        settings.push(access_mode.to_string());
+        Some(collect_exec_results(Executor::fetch_many(
+            &mut **conn,
+            sqlx::query(AssertSqlSafe(sql)),
+        )))
     }
-
-    if !settings.is_empty() {
-        let sql = format!("SET TRANSACTION {}", settings.join(" "));
-        sqlx::query(sqlx::AssertSqlSafe(sql))
-            .execute(&mut **conn)
-            .await
-            .map_err(sqlx_error_to_exec_err)?;
-    }
-    Ok(())
+    .then(OptionFuture::from)
+    .map(|result| {
+        result
+            .transpose()
+            .map(|_| ())
+            .map_err(sqlx_error_to_exec_err)
+    })
 }
 
 #[cfg(feature = "stream")]
@@ -427,15 +458,15 @@ impl
 }
 
 impl crate::DatabaseTransaction {
-    pub(crate) async fn new_postgres(
+    pub(crate) fn new_postgres(
         inner: PoolConnection<sqlx::Postgres>,
         metric_callback: Option<crate::metric::Callback>,
         record_stmt_in_spans: bool,
         isolation_level: Option<IsolationLevel>,
         access_mode: Option<AccessMode>,
-    ) -> Result<crate::DatabaseTransaction, DbErr> {
+    ) -> impl Future<Output = Result<crate::DatabaseTransaction, DbErr>> {
         Self::begin(
-            Arc::new(Mutex::new(crate::InnerConnection::Postgres(inner))),
+            TransactionConnection::new(Mutex::new(crate::InnerConnection::Postgres(inner))),
             crate::DbBackend::Postgres,
             metric_callback,
             record_stmt_in_spans,
@@ -443,7 +474,6 @@ impl crate::DatabaseTransaction {
             access_mode,
             None,
         )
-        .await
     }
 }
 
@@ -739,216 +769,411 @@ pub(crate) fn from_sqlx_postgres_row_to_proxy_row(row: &sqlx::postgres::PgRow) -
                                 }),
                         ),
 
-                        #[cfg(feature = "with-chrono")]
-                        "TIMESTAMP" => Value::ChronoDateTime(
-                            row.try_get::<Option<chrono::NaiveDateTime>, _>(c.ordinal())
-                                .expect("Failed to get timestamp"),
-                        ),
-                        #[cfg(all(feature = "with-time", not(feature = "with-chrono")))]
-                        "TIMESTAMP" => Value::TimeDateTime(
-                            row.try_get::<Option<time::PrimitiveDateTime>, _>(c.ordinal())
-                                .expect("Failed to get timestamp"),
-                        ),
-
-                        #[cfg(all(feature = "with-chrono", feature = "postgres-array"))]
-                        "TIMESTAMP[]" => Value::Array(
-                            sea_query::ArrayType::ChronoDateTime,
-                            row.try_get::<Option<Vec<chrono::NaiveDateTime>>, _>(c.ordinal())
-                                .expect("Failed to get timestamp array")
-                                .map(|vals| {
-                                    Box::new(
-                                        vals.into_iter()
-                                            .map(|val| Value::ChronoDateTime(Some(val)))
-                                            .collect(),
-                                    )
-                                }),
-                        ),
-                        #[cfg(all(
+                        #[cfg(any(
+                            feature = "with-chrono",
                             feature = "with-time",
-                            not(feature = "with-chrono"),
-                            feature = "postgres-array"
+                            feature = "with-jiff"
                         ))]
-                        "TIMESTAMP[]" => Value::Array(
-                            sea_query::ArrayType::TimeDateTime,
-                            row.try_get::<Option<Vec<time::PrimitiveDateTime>>, _>(c.ordinal())
-                                .expect("Failed to get timestamp array")
-                                .map(|vals| {
-                                    Box::new(
-                                        vals.into_iter()
-                                            .map(|val| Value::TimeDateTime(Some(val)))
-                                            .collect(),
-                                    )
-                                }),
-                        ),
-
-                        #[cfg(feature = "with-chrono")]
-                        "DATE" => Value::ChronoDate(
-                            row.try_get::<Option<chrono::NaiveDate>, _>(c.ordinal())
-                                .expect("Failed to get date"),
-                        ),
-                        #[cfg(all(feature = "with-time", not(feature = "with-chrono")))]
-                        "DATE" => Value::TimeDate(
-                            row.try_get::<Option<time::Date>, _>(c.ordinal())
-                                .expect("Failed to get date"),
-                        ),
-
-                        #[cfg(all(feature = "with-chrono", feature = "postgres-array"))]
-                        "DATE[]" => Value::Array(
-                            sea_query::ArrayType::ChronoDate,
-                            row.try_get::<Option<Vec<chrono::NaiveDate>>, _>(c.ordinal())
-                                .expect("Failed to get date array")
-                                .map(|vals| {
-                                    Box::new(
-                                        vals.into_iter()
-                                            .map(|val| Value::ChronoDate(Some(val)))
-                                            .collect(),
-                                    )
-                                }),
-                        ),
-                        #[cfg(all(
-                            feature = "with-time",
-                            not(feature = "with-chrono"),
-                            feature = "postgres-array"
-                        ))]
-                        "DATE[]" => Value::Array(
-                            sea_query::ArrayType::TimeDate,
-                            row.try_get::<Option<Vec<time::Date>>, _>(c.ordinal())
-                                .expect("Failed to get date array")
-                                .map(|vals| {
-                                    Box::new(
-                                        vals.into_iter()
-                                            .map(|val| Value::TimeDate(Some(val)))
-                                            .collect(),
-                                    )
-                                }),
-                        ),
-
-                        #[cfg(feature = "with-chrono")]
-                        "TIME" => Value::ChronoTime(
-                            row.try_get::<Option<chrono::NaiveTime>, _>(c.ordinal())
-                                .expect("Failed to get time"),
-                        ),
-                        #[cfg(all(feature = "with-time", not(feature = "with-chrono")))]
-                        "TIME" => Value::TimeTime(
-                            row.try_get::<Option<time::Time>, _>(c.ordinal())
-                                .expect("Failed to get time"),
-                        ),
-
-                        #[cfg(all(feature = "with-chrono", feature = "postgres-array"))]
-                        "TIME[]" => Value::Array(
-                            sea_query::ArrayType::ChronoTime,
-                            row.try_get::<Option<Vec<chrono::NaiveTime>>, _>(c.ordinal())
-                                .expect("Failed to get time array")
-                                .map(|vals| {
-                                    Box::new(
-                                        vals.into_iter()
-                                            .map(|val| Value::ChronoTime(Some(val)))
-                                            .collect(),
-                                    )
-                                }),
-                        ),
-                        #[cfg(all(
-                            feature = "with-time",
-                            not(feature = "with-chrono"),
-                            feature = "postgres-array"
-                        ))]
-                        "TIME[]" => Value::Array(
-                            sea_query::ArrayType::TimeTime,
-                            row.try_get::<Option<Vec<time::Time>>, _>(c.ordinal())
-                                .expect("Failed to get time array")
-                                .map(|vals| {
-                                    Box::new(
-                                        vals.into_iter()
-                                            .map(|val| Value::TimeTime(Some(val)))
-                                            .collect(),
-                                    )
-                                }),
-                        ),
-
-                        #[cfg(feature = "with-chrono")]
-                        "TIMESTAMPTZ" => Value::ChronoDateTimeUtc(
-                            row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>(c.ordinal())
-                                .expect("Failed to get timestamptz"),
-                        ),
-                        #[cfg(all(feature = "with-time", not(feature = "with-chrono")))]
-                        "TIMESTAMPTZ" => Value::TimeDateTimeWithTimeZone(
-                            row.try_get::<Option<time::OffsetDateTime>, _>(c.ordinal())
-                                .expect("Failed to get timestamptz"),
-                        ),
-
-                        #[cfg(all(feature = "with-chrono", feature = "postgres-array"))]
-                        "TIMESTAMPTZ[]" => Value::Array(
-                            sea_query::ArrayType::ChronoDateTimeUtc,
-                            row.try_get::<Option<Vec<chrono::DateTime<chrono::Utc>>>, _>(
-                                c.ordinal(),
-                            )
-                            .expect("Failed to get timestamptz array")
-                            .map(|vals| {
-                                Box::new(
-                                    vals.into_iter()
-                                        .map(|val| Value::ChronoDateTimeUtc(Some(val)))
-                                        .collect(),
-                                )
-                            }),
-                        ),
-                        #[cfg(all(
-                            feature = "with-time",
-                            not(feature = "with-chrono"),
-                            feature = "postgres-array"
-                        ))]
-                        "TIMESTAMPTZ[]" => Value::Array(
-                            sea_query::ArrayType::TimeDateTimeWithTimeZone,
-                            row.try_get::<Option<Vec<time::OffsetDateTime>>, _>(c.ordinal())
-                                .expect("Failed to get timestamptz array")
-                                .map(|vals| {
-                                    Box::new(
-                                        vals.into_iter()
-                                            .map(|val| Value::TimeDateTimeWithTimeZone(Some(val)))
-                                            .collect(),
-                                    )
-                                }),
-                        ),
-
-                        #[cfg(feature = "with-chrono")]
-                        "TIMETZ" => Value::ChronoTime(
-                            row.try_get::<Option<chrono::NaiveTime>, _>(c.ordinal())
-                                .expect("Failed to get timetz"),
-                        ),
-                        #[cfg(all(feature = "with-time", not(feature = "with-chrono")))]
-                        "TIMETZ" => {
-                            Value::TimeTime(row.try_get(c.ordinal()).expect("Failed to get timetz"))
+                        "TIMESTAMP" => {
+                            #[allow(unreachable_code)]
+                            let value = 'value: {
+                                #[cfg(feature = "with-chrono")]
+                                break 'value Value::ChronoDateTime(
+                                    row.try_get::<Option<chrono::NaiveDateTime>, _>(c.ordinal())
+                                        .expect("Failed to get timestamp"),
+                                );
+                                #[cfg(feature = "with-time")]
+                                break 'value Value::TimeDateTime(
+                                    row.try_get::<Option<time::PrimitiveDateTime>, _>(c.ordinal())
+                                        .expect("Failed to get timestamp"),
+                                );
+                                #[cfg(feature = "with-jiff")]
+                                break 'value Value::JiffDateTime(
+                                    row.try_get::<Option<jiff_sqlx::DateTime>, _>(c.ordinal())
+                                        .expect("Failed to get timestamp")
+                                        .map(Into::into)
+                                        .map(Box::new),
+                                );
+                            };
+                            value
                         }
 
-                        #[cfg(all(feature = "with-chrono", feature = "postgres-array"))]
-                        "TIMETZ[]" => Value::Array(
-                            sea_query::ArrayType::ChronoTime,
-                            row.try_get::<Option<Vec<chrono::NaiveTime>>, _>(c.ordinal())
-                                .expect("Failed to get timetz array")
-                                .map(|vals| {
-                                    Box::new(
-                                        vals.into_iter()
-                                            .map(|val| Value::ChronoTime(Some(val)))
-                                            .collect(),
-                                    )
-                                }),
-                        ),
                         #[cfg(all(
-                            feature = "with-time",
-                            not(feature = "with-chrono"),
-                            feature = "postgres-array"
+                            feature = "postgres-array",
+                            any(
+                                feature = "with-chrono",
+                                feature = "with-time",
+                                feature = "with-jiff"
+                            )
                         ))]
-                        "TIMETZ[]" => Value::Array(
-                            sea_query::ArrayType::TimeTime,
-                            row.try_get::<Option<Vec<time::Time>>, _>(c.ordinal())
-                                .expect("Failed to get timetz array")
-                                .map(|vals| {
-                                    Box::new(
-                                        vals.into_iter()
-                                            .map(|val| Value::TimeTime(Some(val)))
-                                            .collect(),
+                        "TIMESTAMP[]" => {
+                            #[allow(unreachable_code)]
+                            let value = 'value: {
+                                #[cfg(feature = "with-chrono")]
+                                break 'value Value::Array(
+                                    sea_query::ArrayType::ChronoDateTime,
+                                    row.try_get::<Option<Vec<chrono::NaiveDateTime>>, _>(
+                                        c.ordinal(),
                                     )
-                                }),
-                        ),
+                                    .expect("Failed to get timestamp array")
+                                    .map(|vals| {
+                                        Box::new(
+                                            vals.into_iter()
+                                                .map(|val| Value::ChronoDateTime(Some(val)))
+                                                .collect(),
+                                        )
+                                    }),
+                                );
+                                #[cfg(feature = "with-time")]
+                                break 'value Value::Array(
+                                    sea_query::ArrayType::TimeDateTime,
+                                    row.try_get::<Option<Vec<time::PrimitiveDateTime>>, _>(
+                                        c.ordinal(),
+                                    )
+                                    .expect("Failed to get timestamp array")
+                                    .map(|vals| {
+                                        Box::new(
+                                            vals.into_iter()
+                                                .map(|val| Value::TimeDateTime(Some(val)))
+                                                .collect(),
+                                        )
+                                    }),
+                                );
+                                #[cfg(feature = "with-jiff")]
+                                break 'value Value::Array(
+                                    sea_query::ArrayType::JiffDateTime,
+                                    row.try_get::<Option<Vec<jiff_sqlx::DateTime>>, _>(c.ordinal())
+                                        .expect("Failed to get timestamp array")
+                                        .map(|vals| {
+                                            Box::new(
+                                                vals.into_iter()
+                                                    .map(Into::<jiff::civil::DateTime>::into)
+                                                    .map(|val| {
+                                                        Value::JiffDateTime(Some(Box::new(val)))
+                                                    })
+                                                    .collect(),
+                                            )
+                                        }),
+                                );
+                            };
+                            value
+                        }
+
+                        #[cfg(any(
+                            feature = "with-chrono",
+                            feature = "with-time",
+                            feature = "with-jiff"
+                        ))]
+                        "DATE" => {
+                            #[allow(unreachable_code)]
+                            let value = 'value: {
+                                #[cfg(feature = "with-chrono")]
+                                break 'value Value::ChronoDate(
+                                    row.try_get::<Option<chrono::NaiveDate>, _>(c.ordinal())
+                                        .expect("Failed to get date"),
+                                );
+                                #[cfg(feature = "with-time")]
+                                break 'value Value::TimeDate(
+                                    row.try_get::<Option<time::Date>, _>(c.ordinal())
+                                        .expect("Failed to get date"),
+                                );
+                                #[cfg(feature = "with-jiff")]
+                                break 'value Value::JiffDate(
+                                    row.try_get::<Option<jiff_sqlx::Date>, _>(c.ordinal())
+                                        .expect("Failed to get date")
+                                        .map(Into::into),
+                                );
+                            };
+                            value
+                        }
+
+                        #[cfg(all(
+                            feature = "postgres-array",
+                            any(
+                                feature = "with-chrono",
+                                feature = "with-time",
+                                feature = "with-jiff"
+                            )
+                        ))]
+                        "DATE[]" => {
+                            #[allow(unreachable_code)]
+                            let value = 'value: {
+                                #[cfg(feature = "with-chrono")]
+                                break 'value Value::Array(
+                                    sea_query::ArrayType::ChronoDate,
+                                    row.try_get::<Option<Vec<chrono::NaiveDate>>, _>(c.ordinal())
+                                        .expect("Failed to get date array")
+                                        .map(|vals| {
+                                            Box::new(
+                                                vals.into_iter()
+                                                    .map(|val| Value::ChronoDate(Some(val)))
+                                                    .collect(),
+                                            )
+                                        }),
+                                );
+                                #[cfg(feature = "with-time")]
+                                break 'value Value::Array(
+                                    sea_query::ArrayType::TimeDate,
+                                    row.try_get::<Option<Vec<time::Date>>, _>(c.ordinal())
+                                        .expect("Failed to get date array")
+                                        .map(|vals| {
+                                            Box::new(
+                                                vals.into_iter()
+                                                    .map(|val| Value::TimeDate(Some(val)))
+                                                    .collect(),
+                                            )
+                                        }),
+                                );
+                                #[cfg(feature = "with-jiff")]
+                                break 'value Value::Array(
+                                    sea_query::ArrayType::JiffDate,
+                                    row.try_get::<Option<Vec<jiff_sqlx::Date>>, _>(c.ordinal())
+                                        .expect("Failed to get date array")
+                                        .map(|vals| {
+                                            Box::new(
+                                                vals.into_iter()
+                                                    .map(Into::<jiff::civil::Date>::into)
+                                                    .map(|val| Value::JiffDate(Some(val)))
+                                                    .collect(),
+                                            )
+                                        }),
+                                );
+                            };
+                            value
+                        }
+
+                        #[cfg(any(
+                            feature = "with-chrono",
+                            feature = "with-time",
+                            feature = "with-jiff"
+                        ))]
+                        "TIME" => {
+                            #[allow(unreachable_code)]
+                            let value = 'value: {
+                                #[cfg(feature = "with-chrono")]
+                                break 'value Value::ChronoTime(
+                                    row.try_get::<Option<chrono::NaiveTime>, _>(c.ordinal())
+                                        .expect("Failed to get time"),
+                                );
+                                #[cfg(feature = "with-time")]
+                                break 'value Value::TimeTime(
+                                    row.try_get::<Option<time::Time>, _>(c.ordinal())
+                                        .expect("Failed to get time"),
+                                );
+                                #[cfg(feature = "with-jiff")]
+                                break 'value Value::JiffTime(
+                                    row.try_get::<Option<jiff_sqlx::Time>, _>(c.ordinal())
+                                        .expect("Failed to get time")
+                                        .map(Into::into),
+                                );
+                            };
+                            value
+                        }
+
+                        #[cfg(all(
+                            feature = "postgres-array",
+                            any(
+                                feature = "with-chrono",
+                                feature = "with-time",
+                                feature = "with-jiff"
+                            )
+                        ))]
+                        "TIME[]" => {
+                            #[allow(unreachable_code)]
+                            let value = 'value: {
+                                #[cfg(feature = "with-chrono")]
+                                break 'value Value::Array(
+                                    sea_query::ArrayType::ChronoTime,
+                                    row.try_get::<Option<Vec<chrono::NaiveTime>>, _>(c.ordinal())
+                                        .expect("Failed to get time array")
+                                        .map(|vals| {
+                                            Box::new(
+                                                vals.into_iter()
+                                                    .map(|val| Value::ChronoTime(Some(val)))
+                                                    .collect(),
+                                            )
+                                        }),
+                                );
+                                #[cfg(feature = "with-time")]
+                                break 'value Value::Array(
+                                    sea_query::ArrayType::TimeTime,
+                                    row.try_get::<Option<Vec<time::Time>>, _>(c.ordinal())
+                                        .expect("Failed to get time array")
+                                        .map(|vals| {
+                                            Box::new(
+                                                vals.into_iter()
+                                                    .map(|val| Value::TimeTime(Some(val)))
+                                                    .collect(),
+                                            )
+                                        }),
+                                );
+                                #[cfg(feature = "with-jiff")]
+                                break 'value Value::Array(
+                                    sea_query::ArrayType::JiffTime,
+                                    row.try_get::<Option<Vec<jiff_sqlx::Time>>, _>(c.ordinal())
+                                        .expect("Failed to get time array")
+                                        .map(|vals| {
+                                            Box::new(
+                                                vals.into_iter()
+                                                    .map(Into::<jiff::civil::Time>::into)
+                                                    .map(|val| Value::JiffTime(Some(val)))
+                                                    .collect(),
+                                            )
+                                        }),
+                                );
+                            };
+                            value
+                        }
+
+                        #[cfg(any(
+                            feature = "with-chrono",
+                            feature = "with-time",
+                            feature = "with-jiff"
+                        ))]
+                        "TIMESTAMPTZ" => {
+                            #[allow(unreachable_code)]
+                            let value = 'value: {
+                                #[cfg(feature = "with-chrono")]
+                                break 'value Value::ChronoDateTimeUtc(
+                                    row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>(
+                                        c.ordinal(),
+                                    )
+                                    .expect("Failed to get timestamptz"),
+                                );
+                                #[cfg(feature = "with-time")]
+                                break 'value Value::TimeDateTimeWithTimeZone(
+                                    row.try_get::<Option<time::OffsetDateTime>, _>(c.ordinal())
+                                        .expect("Failed to get timestamptz"),
+                                );
+                                #[cfg(feature = "with-jiff")]
+                                break 'value Value::JiffTimestamp(
+                                    row.try_get::<Option<jiff_sqlx::Timestamp>, _>(c.ordinal())
+                                        .expect("Failed to get timestamptz")
+                                        .map(Into::into)
+                                        .map(Box::new),
+                                );
+                            };
+                            value
+                        }
+
+                        #[cfg(all(
+                            feature = "postgres-array",
+                            any(
+                                feature = "with-chrono",
+                                feature = "with-time",
+                                feature = "with-jiff"
+                            )
+                        ))]
+                        "TIMESTAMPTZ[]" => {
+                            #[allow(unreachable_code)]
+                            let value = 'value: {
+                                #[cfg(feature = "with-chrono")]
+                                break 'value Value::Array(
+                                    sea_query::ArrayType::ChronoDateTimeUtc,
+                                    row.try_get::<Option<Vec<chrono::DateTime<chrono::Utc>>>, _>(
+                                        c.ordinal(),
+                                    )
+                                    .expect("Failed to get timestamptz array")
+                                    .map(|vals| {
+                                        Box::new(
+                                            vals.into_iter()
+                                                .map(|val| Value::ChronoDateTimeUtc(Some(val)))
+                                                .collect(),
+                                        )
+                                    }),
+                                );
+                                #[cfg(feature = "with-time")]
+                                break 'value Value::Array(
+                                    sea_query::ArrayType::TimeDateTimeWithTimeZone,
+                                    row.try_get::<Option<Vec<time::OffsetDateTime>>, _>(
+                                        c.ordinal(),
+                                    )
+                                    .expect("Failed to get timestamptz array")
+                                    .map(|vals| {
+                                        Box::new(
+                                            vals.into_iter()
+                                                .map(|val| {
+                                                    Value::TimeDateTimeWithTimeZone(Some(val))
+                                                })
+                                                .collect(),
+                                        )
+                                    }),
+                                );
+                                #[cfg(feature = "with-jiff")]
+                                break 'value Value::Array(
+                                    sea_query::ArrayType::JiffTimestamp,
+                                    row.try_get::<Option<Vec<jiff_sqlx::Timestamp>>, _>(
+                                        c.ordinal(),
+                                    )
+                                    .expect("Failed to get timestamptz array")
+                                    .map(|vals| {
+                                        Box::new(
+                                            vals.into_iter()
+                                                .map(Into::<jiff::Timestamp>::into)
+                                                .map(|val| {
+                                                    Value::JiffTimestamp(Some(Box::new(val)))
+                                                })
+                                                .collect(),
+                                        )
+                                    }),
+                                );
+                            };
+                            value
+                        }
+
+                        #[cfg(any(feature = "with-chrono", feature = "with-time"))]
+                        "TIMETZ" => {
+                            #[allow(unreachable_code)]
+                            let value = 'value: {
+                                #[cfg(feature = "with-chrono")]
+                                break 'value Value::ChronoTime(
+                                    row.try_get::<Option<chrono::NaiveTime>, _>(c.ordinal())
+                                        .expect("Failed to get timetz"),
+                                );
+                                #[cfg(feature = "with-time")]
+                                break 'value Value::TimeTime(
+                                    row.try_get(c.ordinal()).expect("Failed to get timetz"),
+                                );
+                            };
+                            value
+                        }
+
+                        #[cfg(all(
+                            feature = "postgres-array",
+                            any(feature = "with-chrono", feature = "with-time")
+                        ))]
+                        "TIMETZ[]" => {
+                            #[allow(unreachable_code)]
+                            let value = 'value: {
+                                #[cfg(feature = "with-chrono")]
+                                break 'value Value::Array(
+                                    sea_query::ArrayType::ChronoTime,
+                                    row.try_get::<Option<Vec<chrono::NaiveTime>>, _>(c.ordinal())
+                                        .expect("Failed to get timetz array")
+                                        .map(|vals| {
+                                            Box::new(
+                                                vals.into_iter()
+                                                    .map(|val| Value::ChronoTime(Some(val)))
+                                                    .collect(),
+                                            )
+                                        }),
+                                );
+                                #[cfg(feature = "with-time")]
+                                break 'value Value::Array(
+                                    sea_query::ArrayType::TimeTime,
+                                    row.try_get::<Option<Vec<time::Time>>, _>(c.ordinal())
+                                        .expect("Failed to get timetz array")
+                                        .map(|vals| {
+                                            Box::new(
+                                                vals.into_iter()
+                                                    .map(|val| Value::TimeTime(Some(val)))
+                                                    .collect(),
+                                            )
+                                        }),
+                                );
+                            };
+                            value
+                        }
 
                         #[cfg(feature = "with-uuid")]
                         "UUID" => Value::Uuid(

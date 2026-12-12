@@ -1,5 +1,21 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
+#![cfg_attr(
+    not(any(
+        feature = "sqlx-mysql",
+        feature = "sqlx-postgres",
+        feature = "sqlx-sqlite",
+        feature = "rusqlite"
+    )),
+    allow(
+        dead_code,
+        unreachable_code,
+        unused_imports,
+        unused_macros,
+        unused_mut,
+        unused_variables
+    )
+)]
 #![deny(
     missing_debug_implementations,
     clippy::missing_panics_doc,
@@ -159,6 +175,16 @@
 //! # }
 //! ```
 //!
+//! If a many-to-many junction has multiple foreign keys to the same entity, specify which relation to use:
+//!
+//! - Use `from` to select the junction's relation to the source entity.
+//! - Use `to` to select the junction's relation to the target entity.
+//!
+//! ```ignore
+//! #[sea_orm(has_many, via = "post_view", from = "ViewedPost", to = "Viewer")]
+//! pub viewers: HasMany<super::user::Entity>,
+//! ```
+//!
 //! ## Smart Entity Loader
 //! The Entity Loader intelligently uses join for 1-1 and data loader for 1-N relations,
 //! eliminating the N+1 problem even when performing nested queries.
@@ -275,7 +301,7 @@
 //!
 //! ## Synchronous Support
 //!
-//! [`sea-orm-sync`](https://crates.io/crates/sea-orm-sync) provides the full SeaORM API without requiring an runtime, making it ideal for lightweight CLI programs with SQLite.
+//! [`sea-orm-sync`](https://crates.io/crates/sea-orm-sync) provides the full SeaORM API without requiring an async runtime, making it ideal for lightweight CLI programs with SQLite.
 //!
 //! See the [quickstart example](https://github.com/SeaQL/sea-orm/blob/master/sea-orm-sync/examples/quickstart/src/main.rs) for usage.
 //!
@@ -641,13 +667,9 @@
 //!
 //! ### Silver Sponsors
 //!
-//! We're grateful to our silver sponsors: Digital Ocean, for sponsoring our servers. And JetBrains, for sponsoring our IDE.
+//! We're grateful to our silver sponsor: JetBrains, for sponsoring our IDE.
 //!
 //! <table><tr>
-//! <td><a href="https://www.digitalocean.com/">
-//!   <img src="https://www.sea-ql.org/static/sponsors/DigitalOcean.svg" width="125">
-//! </a></td>
-//!
 //! <td><a href="https://www.jetbrains.com/">
 //!   <img src="https://www.sea-ql.org/static/sponsors/JetBrains.svg" width="125">
 //! </a></td>
@@ -693,13 +715,17 @@ pub mod schema;
 /// Helpers for working with [`sea_query::Value`].
 pub mod value;
 
+#[cfg(clippy)]
+mod unused_async_trait_impl;
+
 #[doc(hidden)]
 #[cfg(all(feature = "macros", feature = "tests-cfg"))]
 pub mod tests_cfg;
+
 mod util;
 
 pub use database::*;
-#[allow(unused_imports)]
+#[cfg(any(feature = "sqlx-dep", feature = "mock", feature = "proxy"))]
 pub use driver::*;
 pub use entity::*;
 pub use error::*;
@@ -718,6 +744,13 @@ pub use sea_orm_macros::{
 
 pub use sea_query;
 pub use sea_query::Iden;
+
+#[cfg(feature = "with-json")]
+#[doc(hidden)]
+pub use serde;
+#[cfg(feature = "with-json")]
+#[doc(hidden)]
+pub use serde_json;
 
 pub use sea_orm_macros::EnumIter;
 pub use strum;

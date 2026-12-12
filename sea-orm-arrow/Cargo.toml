@@ -12,6 +12,9 @@ repository    = "https://github.com/SeaQL/sea-orm"
 rust-version  = "1.88.0"
 version       = "2.0.0-rc.5"
 
+[lints]
+workspace = true
+
 [dependencies]
 arrow = { version = "60", default-features = false }
 sea-query = { version = "1.0.0", default-features = false, features = [

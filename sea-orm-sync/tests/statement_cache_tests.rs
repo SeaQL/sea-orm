@@ -24,7 +24,7 @@ mod mock {
     }
 
     #[cfg_attr(feature = "sync", test)]
-    #[cfg_attr(not(feature = "sync"), smol_potat::test)]
+    #[cfg_attr(not(feature = "sync"), macro_rules_attribute::apply(smol_macros::test!))]
     fn selectors_preserve_bindings_and_cache_policy() -> Result<(), DbErr> {
         let db = MockDatabase::new(DbBackend::Postgres)
             .append_query_results([[model()], [model()], [model()]])
@@ -45,7 +45,7 @@ mod mock {
     }
 
     #[cfg_attr(feature = "sync", test)]
-    #[cfg_attr(not(feature = "sync"), smol_potat::test)]
+    #[cfg_attr(not(feature = "sync"), macro_rules_attribute::apply(smol_macros::test!))]
     fn pagination_and_raw_selectors_preserve_cache_policy() -> Result<(), DbErr> {
         let db = MockDatabase::new(DbBackend::Postgres)
             .append_query_results([[model()], [model()]])
@@ -86,7 +86,7 @@ mod mock {
     }
 
     #[cfg_attr(feature = "sync", test)]
-    #[cfg_attr(not(feature = "sync"), smol_potat::test)]
+    #[cfg_attr(not(feature = "sync"), macro_rules_attribute::apply(smol_macros::test!))]
     #[cfg(all(feature = "stream", not(feature = "sync")))]
     fn streaming_preserves_cache_policy() -> Result<(), DbErr> {
         use futures_util::TryStreamExt;
@@ -135,7 +135,7 @@ mod postgres {
         impl ActiveModelBehavior for ActiveModel {}
     }
 
-    #[tokio::test]
+    #[test]
     fn nonpersistent_queries_across_pool_connections() -> Result<(), DbErr> {
         fn run_queries(db: &DatabaseConnection, offset: i32) -> Result<(), DbErr> {
             for _ in 0..16 {
@@ -177,7 +177,7 @@ mod postgres {
     }
 
     /// Uses only catalog reads; no database or table is created or modified.
-    #[tokio::test]
+    #[test]
     fn nonpersistent_queries_do_not_populate_the_postgres_statement_cache() -> Result<(), DbErr> {
         let url =
             std::env::var("DATABASE_URL").expect("set DATABASE_URL to a test PostgreSQL database");
@@ -234,7 +234,77 @@ mod postgres {
 mod sqlite {
     use sea_orm::{sqlx::Connection, tests_cfg::cake, *};
 
-    #[tokio::test]
+    #[test]
+    fn selectors_preserve_cache_policy_across_connections_and_transactions() -> Result<(), DbErr> {
+        let mut options = ConnectOptions::new("sqlite::memory:");
+        options.max_connections(1).min_connections(1);
+        let db = Database::connect(options)?;
+        db.execute_unprepared("CREATE TABLE cake (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?;
+        db.execute_unprepared("INSERT INTO cake VALUES (7, 'cake')")?;
+
+        fn check(db: &impl ConnectionTrait) -> Result<(), DbErr> {
+            let query = cake::Entity::find().filter(cake::Column::Id.eq(7));
+            let expected = cake::Model {
+                id: 7,
+                name: "cake".into(),
+            };
+            assert_eq!(query.clone().persistent(false).all(db)?, [expected.clone()]);
+            assert_eq!(
+                query.clone().persistent(false).one(db)?,
+                Some(expected.clone())
+            );
+            let paginator = query.clone().persistent(false).paginate(db, 2);
+            assert_eq!(paginator.fetch_page(0)?, [expected]);
+            assert_eq!(paginator.num_items()?, 1);
+            assert_eq!(query.persistent(false).count(db)?, 1);
+            Ok(())
+        }
+
+        let pool = db.get_sqlite_connection_pool();
+        let initial = pool.acquire().unwrap().cached_statements_size();
+        check(&db)?;
+        check(&DatabaseExecutor::from(&db))?;
+        let txn = db.begin()?;
+        check(&txn)?;
+        check(&DatabaseExecutor::from(&txn))?;
+        txn.rollback()?;
+        #[cfg(feature = "rbac")]
+        {
+            use sea_orm::rbac::{RbacEngine, RbacSnapshot, RbacUserId};
+            db.replace_rbac(RbacEngine::from_snapshot(
+                RbacSnapshot::danger_unrestricted(),
+            ));
+            let restricted = db.restricted_for(RbacUserId(0))?;
+            check(&restricted)?;
+            let txn = restricted.begin()?;
+            check(&txn)?;
+            txn.rollback()?;
+            let denied = db.restricted_for(RbacUserId(1))?;
+            assert!(matches!(
+                cake::Entity::find().persistent(false).all(&denied),
+                Err(DbErr::RbacError(_))
+            ));
+            let txn = denied.begin()?;
+            assert!(matches!(
+                cake::Entity::find()
+                    .persistent(false)
+                    .paginate(&txn, 2)
+                    .fetch_page(0),
+                Err(DbErr::RbacError(_))
+            ));
+            txn.rollback()?;
+        }
+        assert_eq!(pool.acquire().unwrap().cached_statements_size(), initial);
+        cake::Entity::find().all(&db)?;
+        assert_eq!(
+            pool.acquire().unwrap().cached_statements_size(),
+            initial + 1
+        );
+        db.close()?;
+        Ok(())
+    }
+
+    #[test]
     fn nonpersistent_raw_queries_do_not_populate_the_sqlite_statement_cache() -> Result<(), DbErr> {
         let mut options = ConnectOptions::new("sqlite::memory:");
         options

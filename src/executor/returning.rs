@@ -1,49 +1,49 @@
-use super::SelectorTrait;
-use crate::{ConnectionTrait, StatementBuilder, error::*};
-use itertools::Itertools;
-use std::marker::PhantomData;
+use crate::{
+    ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, FromQueryResult, Iterable, QueryResult,
+    StatementBuilder, error::*,
+};
+use sea_query::{Query, ReturningClause};
+use std::future::Future;
 
-#[derive(Clone, Debug)]
-pub(super) struct ReturningSelector<S, Q>
-where
-    S: SelectorTrait,
-    Q: StatementBuilder,
-{
-    pub(crate) query: Q,
-    selector: PhantomData<S>,
+pub(super) fn returning_all_columns<E: EntityTrait>(backend: DbBackend) -> ReturningClause {
+    Query::returning()
+        .exprs(E::Column::iter().map(|col| col.select_as(col.into_returning_expr(backend))))
 }
 
-impl<S, Q> ReturningSelector<S, Q>
+pub(super) fn returning_one<M, Q, C>(
+    query: Q,
+    db: &C,
+) -> impl Future<Output = Result<Option<M>, DbErr>>
 where
-    S: SelectorTrait,
+    M: FromQueryResult,
     Q: StatementBuilder,
+    C: ConnectionTrait,
 {
-    pub fn from_query(query: Q) -> Self {
-        Self {
-            query,
-            selector: PhantomData,
-        }
+    async move {
+        let row = db.query_one(&query).await?;
+        row.map(|row| M::from_query_result(&row, "")).transpose()
     }
+}
 
-    pub async fn one<C>(self, db: &C) -> Result<Option<S::Item>, DbErr>
-    where
-        C: ConnectionTrait,
-    {
-        let row = db.query_one(&self.query).await?;
-        match row {
-            Some(row) => Ok(Some(S::from_raw_query_result(row)?)),
-            None => Ok(None),
-        }
-    }
+pub(super) fn decode_returning_rows<M: FromQueryResult>(
+    rows: Vec<QueryResult>,
+) -> Result<Vec<M>, DbErr> {
+    rows.into_iter()
+        .map(|row| M::from_query_result(&row, ""))
+        .collect()
+}
 
-    pub async fn all<C>(self, db: &C) -> Result<Vec<S::Item>, DbErr>
-    where
-        C: ConnectionTrait,
-    {
-        db.query_all(&self.query)
-            .await?
-            .into_iter()
-            .map(|row| S::from_raw_query_result(row))
-            .try_collect()
+pub(super) fn returning_all<M, Q, C>(
+    query: Q,
+    db: &C,
+) -> impl Future<Output = Result<Vec<M>, DbErr>>
+where
+    M: FromQueryResult,
+    Q: StatementBuilder,
+    C: ConnectionTrait,
+{
+    async move {
+        let rows = db.query_all(&query).await?;
+        decode_returning_rows(rows)
     }
 }

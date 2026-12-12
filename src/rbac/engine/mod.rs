@@ -132,7 +132,7 @@ impl RbacEngine {
 
     /// get user's role and walk the hierarchy, returning all assigned roles
     fn get_user_role_ids(&self, user_id: &UserId) -> Result<HashSet<RoleId>, Error> {
-        if let Some(role) = self.user_roles.get(&user_id) {
+        if let Some(role) = self.user_roles.get(user_id) {
             let mut user_roles = HashSet::new();
             for role in enumerate_role(*role, &self.role_hierarchy) {
                 if !self.roles.contains_key(&role) {
@@ -173,7 +173,7 @@ impl RbacEngine {
 
         for role_id in user_roles {
             if let Some(items) = self.role_permissions.get(&role_id) {
-                role_permissions.extend(items.into_iter());
+                role_permissions.extend(items);
             }
         }
 
@@ -190,12 +190,16 @@ impl RbacEngine {
             }
         }
 
+        let role_id = self
+            .user_roles
+            .get(&user_id)
+            .ok_or_else(|| Error::UserNotFound(format!("{user_id:?}")))?;
+        let role = self
+            .roles
+            .get(role_id)
+            .ok_or_else(|| Error::RoleNotFound(format!("{role_id:?}")))?;
         Ok(RbacUserRolePermissions {
-            role: self
-                .roles
-                .get(&self.user_roles.get(&user_id).expect("Checked above"))
-                .expect("Checked above")
-                .to_owned(),
+            role: role.clone(),
             resource_permissions: self.group_permissions_by_resources(
                 role_permissions.into_iter().map(|(p, r)| (r, p)),
             )?,
@@ -284,38 +288,40 @@ impl RbacEngine {
         // get user roles and flatten hierarchy
         let user_roles = self.get_user_role_ids(&user_id)?;
 
-        if let (Some(permission), Some(resource)) = (permission, resource) {
-            if let Some(user_overrides) = self.user_overrides.get(&user_id) {
-                for user_override in user_overrides {
-                    if user_override.permission_id == permission.id
-                        && user_override.resource_id == resource.id
-                    {
-                        return Ok(user_override.grant);
-                    }
+        if let (Some(permission), Some(resource)) = (permission, resource)
+            && let Some(user_overrides) = self.user_overrides.get(&user_id)
+        {
+            for user_override in user_overrides {
+                if user_override.permission_id == permission.id
+                    && user_override.resource_id == resource.id
+                {
+                    return Ok(user_override.grant);
                 }
             }
         }
 
         for role_id in user_roles {
             if let Some(role_permissions) = self.role_permissions.get(&role_id) {
-                if let (Some(permission), Some(resource)) = (permission, resource) {
-                    if role_permissions.contains(&(permission.id, resource.id)) {
-                        return Ok(true);
-                    }
+                if let (Some(permission), Some(resource)) = (permission, resource)
+                    && role_permissions.contains(&(permission.id, resource.id))
+                {
+                    return Ok(true);
                 }
                 for (permission_id, resource_id) in role_permissions {
                     let is_wildcard_permission =
                         self.is_wildcard_permission(*permission_id, permission);
                     let is_wildcard_resource = self.is_wildcard_resource(*resource_id, resource);
-                    if let Some(resource) = &resource {
-                        if resource_id == &resource.id && is_wildcard_permission {
-                            return Ok(true);
-                        }
+                    if let Some(resource) = &resource
+                        && resource_id == &resource.id
+                        && is_wildcard_permission
+                    {
+                        return Ok(true);
                     }
-                    if let Some(permission) = &permission {
-                        if permission_id == &permission.id && is_wildcard_resource {
-                            return Ok(true);
-                        }
+                    if let Some(permission) = &permission
+                        && permission_id == &permission.id
+                        && is_wildcard_resource
+                    {
+                        return Ok(true);
                     }
                     if is_wildcard_permission && is_wildcard_resource {
                         return Ok(true);
@@ -338,13 +344,18 @@ impl RbacEngine {
     fn is_wildcard_resource(&self, id: ResourceId, target: Option<&Resource>) -> bool {
         if let Some(resource) = self.wildcard_resources.get(&id) {
             if let Some(target) = target {
-                let schema_match = resource.schema.is_none()
-                    || resource.schema.as_ref().unwrap() == WILDCARD
+                let schema_match = resource
+                    .schema
+                    .as_ref()
+                    .is_none_or(|schema| schema == WILDCARD)
                     || resource.schema == target.schema;
                 let table_match = resource.table == WILDCARD || resource.table == target.table;
                 schema_match && table_match
             } else {
-                (resource.schema.is_none() || resource.schema.as_ref().unwrap() == WILDCARD)
+                resource
+                    .schema
+                    .as_ref()
+                    .is_none_or(|schema| schema == WILDCARD)
                     && resource.table == WILDCARD
             }
         } else {

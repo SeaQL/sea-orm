@@ -1,6 +1,5 @@
 use std::{sync::Arc, time::Duration};
 
-#[cfg(not(feature = "sync"))]
 #[cfg(feature = "sqlx-mysql")]
 use sqlx::mysql::MySqlConnectOptions;
 #[cfg(feature = "sqlx-postgres")]
@@ -21,12 +20,12 @@ mod proxy;
 mod restricted_connection;
 #[cfg(all(feature = "schema-sync", feature = "rusqlite"))]
 mod sea_schema_rusqlite;
-#[cfg(all(feature = "schema-sync", feature = "sqlx-dep"))]
+#[cfg(all(feature = "schema-sync", feature = "sqlx-dep", not(feature = "sync")))]
 mod sea_schema_shim;
 mod statement;
 #[cfg(any(feature = "stream", not(feature = "sync")))]
 pub(crate) mod stream;
-mod tracing_spans;
+pub(crate) mod tracing_spans;
 mod transaction;
 
 pub use connection::*;
@@ -44,6 +43,7 @@ pub use statement::*;
 use std::borrow::Cow;
 #[cfg(feature = "stream")]
 pub use stream::{QueryStream, TransactionStream};
+#[cfg(feature = "proxy")]
 use tracing::instrument;
 pub use transaction::*;
 
@@ -52,9 +52,6 @@ use crate::error::*;
 /// Entry point for opening a [`DatabaseConnection`]; see [`Database::connect`].
 #[derive(Debug, Default)]
 pub struct Database;
-
-#[cfg(feature = "sync")]
-type BoxFuture<'a, T> = T;
 
 #[cfg(feature = "sqlx-mysql")]
 type MapMySqlPoolOptsFn =
@@ -69,8 +66,7 @@ type MapSqlitePoolOptsFn = Option<
     Arc<dyn Fn(sqlx::pool::PoolOptions<sqlx::Sqlite>) -> sqlx::pool::PoolOptions<sqlx::Sqlite>>,
 >;
 
-type AfterConnectCallback =
-    Option<Arc<dyn Fn(DatabaseConnection) -> BoxFuture<'static, Result<(), DbErr>> + 'static>>;
+type AfterConnectCallback = Option<Arc<dyn Fn(DatabaseConnection) -> Result<(), DbErr> + 'static>>;
 
 /// Configuration for opening a [`DatabaseConnection`]: connection URL, pool
 /// sizing, timeouts, logging, and backend-specific options.
@@ -80,6 +76,7 @@ type AfterConnectCallback =
 #[derive(derive_more::Debug, Clone)]
 pub struct ConnectOptions {
     /// The URI of the database
+    #[debug("{:?}", redact_url_password(url))]
     pub(crate) url: String,
     /// Maximum number of connections for a pool
     pub(crate) max_connections: Option<u32>,
@@ -105,6 +102,7 @@ pub struct ConnectOptions {
     /// SQLx slow statements duration threshold (ignored if `sqlx_logging` is false)
     pub(crate) sqlx_slow_statements_logging_threshold: Duration,
     /// set sqlcipher key
+    #[debug("{:?}", sqlcipher_key.as_ref().map(|_| REDACTED))]
     pub(crate) sqlcipher_key: Option<Cow<'static, str>>,
     /// Schema search path (PostgreSQL only)
     pub(crate) schema_search_path: Option<String>,
@@ -154,48 +152,134 @@ pub struct ConnectOptions {
     pub(crate) sqlite_before_acquire_fn: Option<crate::driver::BeforeAcquireFn<sqlx::Sqlite>>,
 }
 
+// The two items below are only used by the derived `Debug` impl of
+// `ConnectOptions`, which dead-code analysis ignores.
+
+/// Placeholder printed instead of secrets in the `Debug` output of [`ConnectOptions`].
+#[allow(dead_code)]
+const REDACTED: &str = "<redacted>";
+
+/// Replace the password in a connection URL so it can be printed safely.
+#[allow(dead_code)]
+fn redact_url_password(raw: &str) -> std::borrow::Cow<'_, str> {
+    match url::Url::parse(raw) {
+        Ok(mut parsed) if parsed.password().is_some() => {
+            if parsed.set_password(Some(REDACTED)).is_ok() {
+                std::borrow::Cow::Owned(parsed.to_string())
+            } else {
+                std::borrow::Cow::Borrowed(REDACTED)
+            }
+        }
+        Ok(parsed) if parsed.has_host() => std::borrow::Cow::Borrowed(raw),
+        // A URL that doesn't parse into a host may still hold credentials,
+        // so don't print it if it looks like it has a userinfo part.
+        _ if raw.contains('@') => std::borrow::Cow::Borrowed(REDACTED),
+        _ => std::borrow::Cow::Borrowed(raw),
+    }
+}
+
 impl Database {
     /// Method to create a [DatabaseConnection] on a database. This method will return an error
     /// if the database is not available.
-    #[instrument(level = "trace", skip(opt))]
     pub fn connect<C>(opt: C) -> Result<DatabaseConnection, DbErr>
     where
         C: Into<ConnectOptions>,
     {
-        let opt: ConnectOptions = opt.into();
+        #[cfg(not(feature = "sync"))]
+        use std::future::ready;
 
-        if url::Url::parse(&opt.url).is_err() {
-            return Err(conn_err(format!(
-                "The connection string '{}' cannot be parsed.",
-                opt.url
-            )));
-        }
+        let prepare = |opt: C| {
+            let opt: ConnectOptions = opt.into();
 
-        #[cfg(feature = "sqlx-mysql")]
-        if DbBackend::MySql.is_prefix_of(&opt.url) {
-            return crate::SqlxMySqlConnector::connect(opt);
-        }
-        #[cfg(feature = "sqlx-postgres")]
-        if DbBackend::Postgres.is_prefix_of(&opt.url) {
-            return crate::SqlxPostgresConnector::connect(opt);
-        }
-        #[cfg(feature = "sqlx-sqlite")]
-        if DbBackend::Sqlite.is_prefix_of(&opt.url) {
-            return crate::SqlxSqliteConnector::connect(opt);
-        }
-        #[cfg(feature = "rusqlite")]
-        if DbBackend::Sqlite.is_prefix_of(&opt.url) {
-            return crate::driver::rusqlite::RusqliteConnector::connect(opt);
-        }
-        #[cfg(feature = "mock")]
-        if crate::MockDatabaseConnector::accepts(&opt.url) {
-            return crate::MockDatabaseConnector::connect(&opt.url);
-        }
+            if url::Url::parse(&opt.url).is_err() {
+                return Err(conn_err(format!(
+                    "The connection string '{}' cannot be parsed.",
+                    opt.url
+                )));
+            }
 
-        Err(conn_err(format!(
-            "The connection string '{}' has no supporting driver.",
-            opt.url
-        )))
+            // Each enabled driver takes precedence over the fallback defined above it.
+            let connect = |opt: ConnectOptions| {
+                let result = Err(conn_err(format!(
+                    "The connection string '{}' has no supporting driver.",
+                    opt.url
+                )));
+                #[cfg(not(feature = "sync"))]
+                let result = ready(result);
+                result
+            };
+            #[cfg(feature = "mock")]
+            let connect = |opt: ConnectOptions| {
+                use crate::MockDatabaseConnector;
+
+                if MockDatabaseConnector::accepts(&opt.url) {
+                    MockDatabaseConnector::connect(&opt.url)
+                } else {
+                    connect(opt)
+                }
+            };
+            #[cfg(feature = "rusqlite")]
+            let connect = |opt: ConnectOptions| {
+                use crate::driver::rusqlite::RusqliteConnector;
+
+                if DbBackend::Sqlite.is_prefix_of(&opt.url) {
+                    let result = RusqliteConnector::connect(opt);
+                    #[cfg(not(feature = "sync"))]
+                    let result = ready(result);
+                    result
+                } else {
+                    connect(opt)
+                }
+            };
+            #[cfg(feature = "sqlx-sqlite")]
+            let connect = |opt: ConnectOptions| {
+                use crate::SqlxSqliteConnector;
+
+                if DbBackend::Sqlite.is_prefix_of(&opt.url) {
+                    SqlxSqliteConnector::connect(opt)
+                } else {
+                    connect(opt)
+                }
+            };
+            #[cfg(feature = "sqlx-postgres")]
+            let connect = |opt: ConnectOptions| {
+                use crate::SqlxPostgresConnector;
+
+                if DbBackend::Postgres.is_prefix_of(&opt.url) {
+                    SqlxPostgresConnector::connect(opt)
+                } else {
+                    connect(opt)
+                }
+            };
+            #[cfg(feature = "sqlx-mysql")]
+            let connect = |opt: ConnectOptions| {
+                use crate::SqlxMySqlConnector;
+
+                if DbBackend::MySql.is_prefix_of(&opt.url) {
+                    SqlxMySqlConnector::connect(opt)
+                } else {
+                    connect(opt)
+                }
+            };
+
+            Ok(connect(opt))
+        };
+
+        tracing_spans::in_span(
+            opt,
+            |_| tracing::trace_span!("connect"),
+            move |opt| {
+                #[cfg(not(feature = "sync"))]
+                let connect = {
+                    use futures_util::future::lazy;
+
+                    lazy(move |_| prepare(opt)).try_flatten()
+                };
+                #[cfg(feature = "sync")]
+                let connect = prepare(opt)?;
+                connect
+            },
+        )
     }
 
     /// Method to create a [DatabaseConnection] on a proxy database
@@ -205,26 +289,7 @@ impl Database {
         db_type: DbBackend,
         proxy_func_arc: std::sync::Arc<Box<dyn ProxyDatabaseTrait>>,
     ) -> Result<DatabaseConnection, DbErr> {
-        match db_type {
-            DbBackend::MySql => {
-                return crate::ProxyDatabaseConnector::connect(
-                    DbBackend::MySql,
-                    proxy_func_arc.to_owned(),
-                );
-            }
-            DbBackend::Postgres => {
-                return crate::ProxyDatabaseConnector::connect(
-                    DbBackend::Postgres,
-                    proxy_func_arc.to_owned(),
-                );
-            }
-            DbBackend::Sqlite => {
-                return crate::ProxyDatabaseConnector::connect(
-                    DbBackend::Sqlite,
-                    proxy_func_arc.to_owned(),
-                );
-            }
-        }
+        crate::ProxyDatabaseConnector::connect(db_type, proxy_func_arc)
     }
 }
 
@@ -548,7 +613,7 @@ impl ConnectOptions {
     /// Set a callback function that will be called after a new connection is established.
     pub fn after_connect<F>(&mut self, f: F) -> &mut Self
     where
-        F: Fn(DatabaseConnection) -> BoxFuture<'static, Result<(), DbErr>> + 'static,
+        F: Fn(DatabaseConnection) -> Result<(), DbErr> + 'static,
     {
         self.after_connect = Some(Arc::new(f));
 
@@ -720,5 +785,52 @@ impl ConnectOptions {
     {
         self.sqlite_before_acquire_fn = Some(Arc::new(f));
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_url_password() {
+        let opt = ConnectOptions::new("postgres://app:s3cr3t@127.0.0.1:5432/app");
+        let printed = format!("{opt:?}");
+        assert!(!printed.contains("s3cr3t"), "{printed}");
+        assert!(
+            printed.contains("postgres://app:%3Credacted%3E@127.0.0.1:5432/app"),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn debug_keeps_url_without_password() {
+        for url in [
+            "sqlite::memory:",
+            "sqlite://db.sqlite?mode=rwc",
+            "mysql://root@localhost/db",
+        ] {
+            let printed = format!("{:?}", ConnectOptions::new(url));
+            assert!(printed.contains(url), "{printed}");
+        }
+    }
+
+    #[test]
+    fn debug_redacts_unparsable_url_with_userinfo() {
+        let opt = ConnectOptions::new("app:s3cr3t@not a url");
+        let printed = format!("{opt:?}");
+        assert!(!printed.contains("s3cr3t"), "{printed}");
+    }
+
+    #[test]
+    fn debug_redacts_sqlcipher_key() {
+        let mut opt = ConnectOptions::new("sqlite://db.sqlite");
+        opt.sqlcipher_key("top-secret-key");
+        let printed = format!("{opt:?}");
+        assert!(!printed.contains("top-secret-key"), "{printed}");
+        assert!(
+            printed.contains("sqlcipher_key: Some(\"<redacted>\")"),
+            "{printed}"
+        );
     }
 }

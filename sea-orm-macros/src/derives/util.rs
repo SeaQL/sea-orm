@@ -6,19 +6,28 @@ use syn::{
     meta::ParseNestedMeta, punctuated::Punctuated, token::Comma,
 };
 
-pub(crate) fn async_token() -> TokenStream {
-    if cfg!(feature = "async") {
-        quote!(async)
-    } else {
-        quote!()
-    }
-}
-
 pub(crate) fn await_token() -> TokenStream {
     if cfg!(feature = "async") {
         quote!(.await)
     } else {
         quote!()
+    }
+}
+
+pub(crate) fn async_body(body: TokenStream) -> TokenStream {
+    if cfg!(feature = "async") {
+        quote!(async move { #body })
+    } else {
+        body
+    }
+}
+
+pub(crate) fn async_return_type(result: TokenStream, captures: Option<TokenStream>) -> TokenStream {
+    if cfg!(feature = "async") {
+        let captures = captures.map(|captures| quote!(+ use<#captures>));
+        quote!(impl ::std::future::Future<Output = #result> #captures)
+    } else {
+        result
     }
 }
 
@@ -77,7 +86,8 @@ impl RelationColumns {
 #[derive(Clone)]
 pub(crate) struct Junction {
     pub(crate) module: Ident,
-    pub(crate) relation: Option<Ident>,
+    pub(crate) source_relation: Option<Ident>,
+    pub(crate) target_relation: Option<Ident>,
 }
 
 impl Junction {
@@ -101,9 +111,55 @@ impl Junction {
 
         let mut segments = path.segments.into_iter();
         let module = segments.next().expect("validated junction path").ident;
-        let relation = segments.next().map(|segment| segment.ident);
+        let source_relation = segments.next().map(|segment| segment.ident);
 
-        Ok(Self { module, relation })
+        Ok(Self {
+            module,
+            source_relation,
+            target_relation: None,
+        })
+    }
+
+    pub(crate) fn from_many_to_many(
+        via: &LitStr,
+        from: Option<&LitStr>,
+        to: Option<&LitStr>,
+    ) -> syn::Result<Self> {
+        let mut junction = Self::from_lit(via)?;
+        if let Some(from) = from {
+            if junction.source_relation.is_some() {
+                return Err(syn::Error::new_spanned(
+                    from,
+                    "source relation already specified by `via`; use either `via = \"junction::Relation\"` or `from`",
+                ));
+            }
+            junction.source_relation = Some(from.parse()?);
+        }
+        junction.target_relation = to.map(LitStr::parse).transpose()?;
+        Ok(junction)
+    }
+
+    pub(crate) fn source_def(&self) -> TokenStream {
+        if let Some(relation) = &self.source_relation {
+            self.relation_def(relation)
+        } else {
+            let module = &self.module;
+            quote!(<super::#module::Entity as sea_orm::Related<Entity>>::to())
+        }
+    }
+
+    pub(crate) fn target_def(&self, entity: &TypePath, fallback: Option<&Ident>) -> TokenStream {
+        if let Some(relation) = self.target_relation.as_ref().or(fallback) {
+            self.relation_def(relation)
+        } else {
+            let module = &self.module;
+            quote!(<super::#module::Entity as sea_orm::Related<#entity>>::to())
+        }
+    }
+
+    fn relation_def(&self, relation: &Ident) -> TokenStream {
+        let module = &self.module;
+        quote!(sea_orm::RelationTrait::def(&super::#module::Relation::#relation))
     }
 }
 
@@ -432,7 +488,6 @@ pub(crate) const RUST_SPECIAL_KEYWORDS: [&str; 3] = ["crate", "Self", "self"];
 pub(crate) trait GetMeta {
     fn exists(&self, k: &str) -> bool;
     fn get_as_kv(&self, k: &str) -> Option<String>;
-    fn get_as_kv_with_ident(&self) -> Option<(Ident, String)>;
     fn get_list_args(&self, name: &str) -> Option<Punctuated<Meta, Comma>>;
 }
 
@@ -463,24 +518,6 @@ impl GetMeta for Meta {
         } else {
             None
         }
-    }
-
-    fn get_as_kv_with_ident(&self) -> Option<(Ident, String)> {
-        let Meta::NameValue(MetaNameValue {
-            path,
-            value: syn::Expr::Lit(exprlit),
-            ..
-        }) = self
-        else {
-            return None;
-        };
-
-        let syn::Lit::Str(litstr) = &exprlit.lit else {
-            return None;
-        };
-
-        path.get_ident()
-            .map(|ident| (ident.clone(), litstr.value()))
     }
 
     fn get_list_args(&self, name: &str) -> Option<Punctuated<Meta, Comma>> {

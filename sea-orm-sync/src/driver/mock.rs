@@ -1,10 +1,11 @@
 use crate::{
     DatabaseConnection, DatabaseConnectionType, DbBackend, ExecResult, MockDatabase, QueryResult,
-    Statement, Transaction, debug_print, error::*,
+    Statement, Transaction, TransactionConnection, debug_print, error::*,
 };
+#[cfg(not(feature = "sync"))]
+use std::pin::Pin;
 use std::{
     fmt::Debug,
-    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -58,29 +59,20 @@ pub trait MockDatabaseTrait: Debug {
 
 impl MockDatabaseConnector {
     /// Check if the database URI given and the [DatabaseBackend](crate::DatabaseBackend) selected are the same
-    #[allow(unused_variables)]
     pub fn accepts(string: &str) -> bool {
-        #[cfg(feature = "sqlx-mysql")]
-        if DbBackend::MySql.is_prefix_of(string) {
-            return true;
-        }
-        #[cfg(feature = "sqlx-postgres")]
-        if DbBackend::Postgres.is_prefix_of(string) {
-            return true;
-        }
-        #[cfg(feature = "sqlx-sqlite")]
-        if DbBackend::Sqlite.is_prefix_of(string) {
-            return true;
-        }
-        #[cfg(feature = "rusqlite")]
-        if DbBackend::Sqlite.is_prefix_of(string) {
-            return true;
-        }
-        false
+        [
+            #[cfg(feature = "sqlx-mysql")]
+            DbBackend::MySql,
+            #[cfg(feature = "sqlx-postgres")]
+            DbBackend::Postgres,
+            #[cfg(any(feature = "sqlx-sqlite", feature = "rusqlite"))]
+            DbBackend::Sqlite,
+        ]
+        .into_iter()
+        .any(|backend: DbBackend| backend.is_prefix_of(string))
     }
 
     /// Connect to the [MockDatabase]
-    #[allow(unused_variables)]
     #[instrument(level = "trace")]
     pub fn connect(string: &str) -> Result<DatabaseConnection, DbErr> {
         macro_rules! connect_mock_db {
@@ -268,7 +260,7 @@ impl crate::DatabaseTransaction {
         use std::sync::Mutex;
         let backend = inner.get_database_backend();
         Self::begin(
-            Arc::new(Mutex::new(crate::InnerConnection::Mock(inner))),
+            TransactionConnection::new(Mutex::new(crate::InnerConnection::Mock(inner))),
             backend,
             metric_callback,
             true,

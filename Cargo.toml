@@ -1,6 +1,10 @@
 [workspace]
 members = [".", "sea-orm-macros", "sea-orm-codegen", "sea-orm-arrow"]
 
+[workspace.lints.clippy]
+large_futures   = "warn"
+manual_async_fn = "allow"
+
 [package]
 authors       = ["Chris Tsang <chris.2y3@outlook.com>"]
 categories    = ["database"]
@@ -14,6 +18,9 @@ name          = "sea-orm"
 repository    = "https://github.com/SeaQL/sea-orm"
 rust-version  = "1.94.0"
 version       = "2.0.4"
+
+[lints]
+workspace = true
 
 [package.metadata.docs.rs]
 features = [
@@ -54,10 +61,16 @@ ipnetwork = { version = "0.21", default-features = false, optional = true, featu
     "serde",
 ] }
 itertools = "0.14.0"
+jiff = { version = "0.2.15", default-features = false, optional = true, features = [
+    "std",
+    "perf-inline",
+] }
+jiff-sqlx = { version = "0.2.2", default-features = false, optional = true }
 log = { version = "0.4", default-features = false }
 mac_address = { version = "1.1", default-features = false, optional = true }
 ouroboros = { version = "0.18", default-features = false, optional = true }
 pgvector = { version = "~0.4", default-features = false, optional = true }
+pin-project-lite = "0.2.17"
 rust_decimal = { version = "1", default-features = false, features = [
     "std",
 ], optional = true }
@@ -99,6 +112,7 @@ web-time = { version = "1.1.0", default-features = false }
 
 [dev-dependencies]
 dotenv = "0.15"
+macro_rules_attribute = "0.2.3"
 maplit = { version = "1" }
 pretty_assertions = { version = "0.7" }
 sea-orm = { path = ".", features = [
@@ -106,9 +120,10 @@ sea-orm = { path = ".", features = [
     "mock",
     "postgres-array",
     "tests-cfg",
+    "with-jiff",
 ] }
-smol = { version = "1.2" }
-smol-potat = { version = "1.1" }
+smol = { version = "2.0.2" }
+smol-macros = "0.1.1"
 time = { version = "0.3.36", features = ["macros"] }
 tokio = { version = "1.6", features = ["full"] }
 tracing-subscriber = { version = "0.3.17", features = ["env-filter"] }
@@ -170,12 +185,14 @@ sqlx-postgres = [
     "sqlx-dep",
     "sea-orm-macros/sqlx-postgres",
     "sea-query-sqlx/sqlx-postgres",
+    "jiff-sqlx?/postgres",
     "postgres-array",
     "sea-schema?/sqlx-postgres",
 ]
 sqlx-sqlite = [
     "sqlx-dep",
     "sea-query-sqlx/sqlx-sqlite",
+    "jiff-sqlx?/sqlite",
     "sea-schema?/sqlx-sqlite",
 ]
 stream = ["dep:ouroboros"]
@@ -188,9 +205,13 @@ tests-features = [
     "schema-sync",
     "with-arrow",
     "with-bigdecimal",
+    "with-jiff",
     "with-ipnetwork",
 ]
 tracing-spans = []
+unimplemented-jiff-sqlx-mysql = [
+    "sea-query-sqlx?/unimplemented-jiff-sqlx-mysql",
+]
 with-arrow = ["sea-orm-arrow", "sea-orm-macros/with-arrow"]
 with-bigdecimal = [
     "bigdecimal",
@@ -209,12 +230,20 @@ with-ipnetwork = [
     "sea-query/with-ipnetwork",
     "sea-query-sqlx?/with-ipnetwork",
 ]
+with-jiff = [
+    "jiff",
+    "jiff-sqlx",
+    "sea-query/with-jiff",
+    "sea-query-sqlx?/with-jiff",
+]
 with-json = [
     "dep:serde",
+    "serde/derive",
     "serde_json",
     "sea-query/with-json",
     "sea-orm-macros/with-json",
     "chrono?/serde",
+    "jiff?/serde",
     "rust_decimal?/serde",
     "bigdecimal?/serde",
     "uuid?/serde",
@@ -242,7 +271,7 @@ with-time = [
 ]
 with-uuid = ["uuid", "sea-query/with-uuid", "sea-query-sqlx?/with-uuid"]
 
-# This allows us to develop using a local version of sea-query
+# Use upstream Jiff support until it is released.
 [patch.crates-io]
-# sea-query = { path = "../sea-query" }
-# sea-query = { git = "https://github.com/SeaQL/sea-query", branch = "master" }
+sea-query      = { git = "https://github.com/SeaQL/sea-query", branch = "master" }
+sea-query-sqlx = { git = "https://github.com/SeaQL/sea-query", branch = "master" }

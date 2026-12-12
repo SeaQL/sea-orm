@@ -13,10 +13,12 @@ use sqlx::{
 use sea_query_sqlx::SqlxValues;
 use tracing::{instrument, warn};
 
+use crate::database::tracing_spans::in_span;
+
 use crate::{
     AccessMode, ConnectOptions, DatabaseConnection, DatabaseConnectionType, DatabaseTransaction,
-    IsolationLevel, SqliteTransactionMode, Statement, TransactionError, debug_print, error::*,
-    executor::*, sqlx_error_to_exec_err,
+    IsolationLevel, SqliteTransactionMode, Statement, TransactionConnection, TransactionError,
+    debug_print, error::*, executor::*, sqlx_error_to_exec_err,
 };
 
 use super::sqlx_common::*;
@@ -65,82 +67,93 @@ impl SqlxSqliteConnector {
     }
 
     /// Add configuration options for the SQLite database
-    #[instrument(level = "trace")]
     pub fn connect(options: ConnectOptions) -> Result<DatabaseConnection, DbErr> {
-        let mut options = options;
-        let record_stmt_in_spans = options.get_record_stmt_in_spans();
-        let mut sqlx_opts = options
-            .url
-            .parse::<SqliteConnectOptions>()
-            .map_err(sqlx_error_to_conn_err)?;
-        if let Some(sqlcipher_key) = &options.sqlcipher_key {
-            sqlx_opts = sqlx_opts.pragma("key", sqlcipher_key.clone());
-        }
-        use sqlx::ConnectOptions;
-        if !options.sqlx_logging {
-            sqlx_opts = sqlx_opts.disable_statement_logging();
-        } else {
-            sqlx_opts = sqlx_opts.log_statements(options.sqlx_logging_level);
-            if options.sqlx_slow_statements_logging_level != LevelFilter::Off {
-                sqlx_opts = sqlx_opts.log_slow_statements(
-                    options.sqlx_slow_statements_logging_level,
-                    options.sqlx_slow_statements_logging_threshold,
-                );
+        let connect = |mut options: ConnectOptions| {
+            let record_stmt_in_spans = options.get_record_stmt_in_spans();
+            let mut sqlx_opts = options
+                .url
+                .parse::<SqliteConnectOptions>()
+                .map_err(sqlx_error_to_conn_err)?;
+            if let Some(sqlcipher_key) = &options.sqlcipher_key {
+                sqlx_opts = sqlx_opts.pragma("key", sqlcipher_key.clone());
             }
-        }
+            use sqlx::ConnectOptions as _;
+            if !options.sqlx_logging {
+                sqlx_opts = sqlx_opts.disable_statement_logging();
+            } else {
+                sqlx_opts = sqlx_opts.log_statements(options.sqlx_logging_level);
+                if options.sqlx_slow_statements_logging_level != LevelFilter::Off {
+                    sqlx_opts = sqlx_opts.log_slow_statements(
+                        options.sqlx_slow_statements_logging_level,
+                        options.sqlx_slow_statements_logging_threshold,
+                    );
+                }
+            }
 
-        if options.get_max_connections().is_none() {
-            options.max_connections(1);
-        }
+            if options.get_max_connections().is_none() {
+                options.max_connections(1);
+            }
 
-        if let Some(f) = &options.sqlite_opts_fn {
-            sqlx_opts = f(sqlx_opts);
-        }
+            if let Some(f) = &options.sqlite_opts_fn {
+                sqlx_opts = f(sqlx_opts);
+            }
 
-        let after_conn = options.after_connect.clone();
-        let connect_lazy = options.connect_lazy;
-        let sqlite_pool_opts_fn = options.sqlite_pool_opts_fn.clone();
-        let sqlite_before_acquire = options.sqlite_before_acquire_fn.clone();
-        let ping_after_idle = options.test_before_acquire_if_idle_for;
-        let mut pool_options = options.sqlx_pool_options();
-        pool_options = crate::ConnectOptions::apply_before_acquire::<sqlx::Sqlite>(
-            pool_options,
-            ping_after_idle,
-            sqlite_before_acquire,
-        );
+            let after_conn = options.after_connect.clone();
+            let connect_lazy = options.connect_lazy;
+            let sqlite_pool_opts_fn = options.sqlite_pool_opts_fn.clone();
+            let sqlite_before_acquire = options.sqlite_before_acquire_fn.clone();
+            let ping_after_idle = options.test_before_acquire_if_idle_for;
+            let mut pool_options = options.sqlx_pool_options();
+            pool_options = ConnectOptions::apply_before_acquire::<Sqlite>(
+                pool_options,
+                ping_after_idle,
+                sqlite_before_acquire,
+            );
 
-        if let Some(f) = &sqlite_pool_opts_fn {
-            pool_options = f(pool_options);
-        }
+            if let Some(f) = &sqlite_pool_opts_fn {
+                pool_options = f(pool_options);
+            }
 
-        let pool = if connect_lazy {
-            pool_options.connect_lazy_with(sqlx_opts)
-        } else {
-            pool_options
-                .connect_with(sqlx_opts)
-                .map_err(sqlx_error_to_conn_err)?
+            #[cfg_attr(
+                not(feature = "sync"),
+                expect(
+                    clippy::large_futures,
+                    reason = "Await SQLx pool startup inline without a separate allocation"
+                )
+            )]
+            let pool = if connect_lazy {
+                pool_options.connect_lazy_with(sqlx_opts)
+            } else {
+                pool_options
+                    .connect_with(sqlx_opts)
+                    .map_err(sqlx_error_to_conn_err)?
+            };
+
+            let pool = SqlxSqlitePoolConnection {
+                pool,
+                metric_callback: None,
+                record_stmt_in_spans,
+            };
+
+            #[cfg(feature = "sqlite-use-returning-for-3_35")]
+            {
+                use super::sqlite::ensure_returning_version;
+
+                #[allow(clippy::large_futures)]
+                let version = get_version(&pool)?;
+                ensure_returning_version(&version)?;
+            }
+
+            let conn: DatabaseConnection =
+                DatabaseConnectionType::SqlxSqlitePoolConnection(pool).into();
+
+            if let Some(cb) = after_conn {
+                cb(conn.clone())?;
+            }
+
+            Ok(conn)
         };
-
-        let pool = SqlxSqlitePoolConnection {
-            pool,
-            metric_callback: None,
-            record_stmt_in_spans,
-        };
-
-        #[cfg(feature = "sqlite-use-returning-for-3_35")]
-        {
-            let version = get_version(&pool)?;
-            super::sqlite::ensure_returning_version(&version)?;
-        }
-
-        let conn: DatabaseConnection =
-            DatabaseConnectionType::SqlxSqlitePoolConnection(pool).into();
-
-        if let Some(cb) = after_conn {
-            cb(conn.clone())?;
-        }
-
-        Ok(conn)
+        in_span(options, |_| tracing::trace_span!("connect"), connect)
     }
 }
 
@@ -156,16 +169,17 @@ impl SqlxSqliteConnector {
     }
 }
 
+#[allow(clippy::large_futures)]
 impl SqlxSqlitePoolConnection {
     /// Execute a [Statement] on a SQLite backend
     #[instrument(level = "trace", skip(stmt))]
     pub fn execute(&self, stmt: Statement) -> Result<ExecResult, DbErr> {
         debug_print!("{}", stmt);
 
-        let query = sqlx_query(&stmt);
         let mut conn = self.pool.acquire().map_err(sqlx_conn_acquire_err)?;
+        let query = sqlx_query(&stmt);
         crate::metric::metric!(self.metric_callback, &stmt, {
-            match query.execute(&mut *conn) {
+            match collect_exec_results(Executor::fetch_many(&mut *conn, query)) {
                 Ok(res) => Ok(res.into()),
                 Err(err) => Err(sqlx_error_to_exec_err(err)),
             }
@@ -178,7 +192,10 @@ impl SqlxSqlitePoolConnection {
         debug_print!("{}", sql);
 
         let conn = &mut self.pool.acquire().map_err(sqlx_conn_acquire_err)?;
-        match conn.execute(sqlx::AssertSqlSafe(sql.to_owned())) {
+        match collect_exec_results(Executor::fetch_many(
+            &mut **conn,
+            sqlx::AssertSqlSafe(sql.to_owned()),
+        )) {
             Ok(res) => Ok(res.into()),
             Err(err) => Err(sqlx_error_to_exec_err(err)),
         }
@@ -189,16 +206,14 @@ impl SqlxSqlitePoolConnection {
     pub fn query_one(&self, stmt: Statement) -> Result<Option<QueryResult>, DbErr> {
         debug_print!("{}", stmt);
 
-        let query = sqlx_query(&stmt);
         let mut conn = self.pool.acquire().map_err(sqlx_conn_acquire_err)?;
+        let query = sqlx_query(&stmt);
         crate::metric::metric!(self.metric_callback, &stmt, {
-            match query.fetch_one(&mut *conn) {
-                Ok(row) => Ok(Some(row.into())),
-                Err(err) => match err {
-                    sqlx::Error::RowNotFound => Ok(None),
-                    _ => Err(sqlx_error_to_query_err(err)),
-                },
-            }
+            sqlx_optional_row_result(
+                (&mut *conn)
+                    .fetch_optional(query)
+                    .map(|row| row.map(Into::into)),
+            )
         })
     }
 
@@ -207,39 +222,14 @@ impl SqlxSqlitePoolConnection {
     pub fn query_all(&self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr> {
         debug_print!("{}", stmt);
 
-        let query = sqlx_query(&stmt);
         let mut conn = self.pool.acquire().map_err(sqlx_conn_acquire_err)?;
+        let query = sqlx_query(&stmt);
         crate::metric::metric!(self.metric_callback, &stmt, {
-            match query.fetch_all(&mut *conn) {
+            match query.fetch(&mut *conn).try_collect::<Vec<_>>() {
                 Ok(rows) => Ok(rows.into_iter().map(|r| r.into()).collect()),
                 Err(err) => Err(sqlx_error_to_query_err(err)),
             }
         })
-    }
-
-    pub(crate) fn query_rows(&self, stmt: Statement) -> crate::QueryRows<'static> {
-        let span = tracing::trace_span!("query_all", self = ?self);
-        let pool = self.pool.clone();
-        let metric_callback = self.metric_callback.clone();
-        let rows = async_stream::try_stream! {
-            debug_print!("{}", stmt);
-            let mut conn = pool.acquire().map_err(sqlx_conn_acquire_err)?;
-            let query = sqlx_query(&stmt);
-            let stream = query
-                .fetch(&mut *conn)
-                .map_ok(Into::into)
-                .map_err(sqlx_error_to_query_err);
-            let mut stream = crate::database::stream::metric::MetricStream::new(
-                &metric_callback,
-                &stmt,
-                Some(std::time::Duration::ZERO),
-                stream,
-            );
-            while let Some(row) = stream.try_next()? {
-                yield row;
-            }
-        };
-        crate::QueryRows::new(Box::new(rows)).with_span(span)
     }
 
     /// Stream the results of executing a SQL query
@@ -376,6 +366,7 @@ fn get_version(conn: &SqlxSqlitePoolConnection) -> Result<String, DbErr> {
         db_backend: crate::DbBackend::Sqlite,
         persistent: true,
     };
+    #[allow(clippy::large_futures)]
     conn.query_one(stmt)?
         .ok_or_else(|| {
             DbErr::Conn(RuntimeErr::Internal(
@@ -414,7 +405,7 @@ impl crate::DatabaseTransaction {
         sqlite_transaction_mode: Option<SqliteTransactionMode>,
     ) -> Result<crate::DatabaseTransaction, DbErr> {
         Self::begin(
-            Arc::new(Mutex::new(crate::InnerConnection::Sqlite(inner))),
+            TransactionConnection::new(Mutex::new(crate::InnerConnection::Sqlite(inner))),
             crate::DbBackend::Sqlite,
             metric_callback,
             record_stmt_in_spans,
@@ -465,55 +456,107 @@ pub(crate) fn from_sqlx_sqlite_row_to_proxy_row(row: &sqlx::sqlite::SqliteRow) -
                                 .expect("Failed to get bytes"),
                         ),
 
-                        #[cfg(feature = "with-chrono")]
+                        #[cfg(any(
+                            feature = "with-chrono",
+                            feature = "with-time",
+                            feature = "with-jiff"
+                        ))]
                         "DATETIME" => {
-                            use chrono::{DateTime, Utc};
+                            #[allow(unreachable_code)]
+                            let value = 'value: {
+                                #[cfg(feature = "with-chrono")]
+                                {
+                                    use chrono::{DateTime, Utc};
 
-                            Value::ChronoDateTimeUtc(
-                                row.try_get::<Option<DateTime<Utc>>, _>(c.ordinal())
-                                    .expect("Failed to get timestamp"),
-                            )
+                                    break 'value Value::ChronoDateTimeUtc(
+                                        row.try_get::<Option<DateTime<Utc>>, _>(c.ordinal())
+                                            .expect("Failed to get timestamp"),
+                                    );
+                                }
+                                #[cfg(feature = "with-time")]
+                                {
+                                    use time::OffsetDateTime;
+                                    break 'value Value::TimeDateTimeWithTimeZone(
+                                        row.try_get::<Option<OffsetDateTime>, _>(c.ordinal())
+                                            .expect("Failed to get timestamp"),
+                                    );
+                                }
+                                #[cfg(feature = "with-jiff")]
+                                break 'value Value::JiffDateTime(
+                                    row.try_get::<Option<jiff_sqlx::DateTime>, _>(c.ordinal())
+                                        .expect("Failed to get timestamp")
+                                        .map(Into::into)
+                                        .map(Box::new),
+                                );
+                            };
+                            value
                         }
-                        #[cfg(all(feature = "with-time", not(feature = "with-chrono")))]
-                        "DATETIME" => {
-                            use time::OffsetDateTime;
-                            Value::TimeDateTimeWithTimeZone(
-                                row.try_get::<Option<OffsetDateTime>, _>(c.ordinal())
-                                    .expect("Failed to get timestamp"),
-                            )
-                        }
-                        #[cfg(feature = "with-chrono")]
+                        #[cfg(any(
+                            feature = "with-chrono",
+                            feature = "with-time",
+                            feature = "with-jiff"
+                        ))]
                         "DATE" => {
-                            use chrono::NaiveDate;
-                            Value::ChronoDate(
-                                row.try_get::<Option<NaiveDate>, _>(c.ordinal())
-                                    .expect("Failed to get date"),
-                            )
-                        }
-                        #[cfg(all(feature = "with-time", not(feature = "with-chrono")))]
-                        "DATE" => {
-                            use time::Date;
-                            Value::TimeDate(
-                                row.try_get::<Option<Date>, _>(c.ordinal())
-                                    .expect("Failed to get date"),
-                            )
+                            #[allow(unreachable_code)]
+                            let value = 'value: {
+                                #[cfg(feature = "with-chrono")]
+                                {
+                                    use chrono::NaiveDate;
+                                    break 'value Value::ChronoDate(
+                                        row.try_get::<Option<NaiveDate>, _>(c.ordinal())
+                                            .expect("Failed to get date"),
+                                    );
+                                }
+                                #[cfg(feature = "with-time")]
+                                {
+                                    use time::Date;
+                                    break 'value Value::TimeDate(
+                                        row.try_get::<Option<Date>, _>(c.ordinal())
+                                            .expect("Failed to get date"),
+                                    );
+                                }
+                                #[cfg(feature = "with-jiff")]
+                                break 'value Value::JiffDate(
+                                    row.try_get::<Option<jiff_sqlx::Date>, _>(c.ordinal())
+                                        .expect("Failed to get date")
+                                        .map(Into::into),
+                                );
+                            };
+                            value
                         }
 
-                        #[cfg(feature = "with-chrono")]
+                        #[cfg(any(
+                            feature = "with-chrono",
+                            feature = "with-time",
+                            feature = "with-jiff"
+                        ))]
                         "TIME" => {
-                            use chrono::NaiveTime;
-                            Value::ChronoTime(
-                                row.try_get::<Option<NaiveTime>, _>(c.ordinal())
-                                    .expect("Failed to get time"),
-                            )
-                        }
-                        #[cfg(all(feature = "with-time", not(feature = "with-chrono")))]
-                        "TIME" => {
-                            use time::Time;
-                            Value::TimeTime(
-                                row.try_get::<Option<Time>, _>(c.ordinal())
-                                    .expect("Failed to get time"),
-                            )
+                            #[allow(unreachable_code)]
+                            let value = 'value: {
+                                #[cfg(feature = "with-chrono")]
+                                {
+                                    use chrono::NaiveTime;
+                                    break 'value Value::ChronoTime(
+                                        row.try_get::<Option<NaiveTime>, _>(c.ordinal())
+                                            .expect("Failed to get time"),
+                                    );
+                                }
+                                #[cfg(feature = "with-time")]
+                                {
+                                    use time::Time;
+                                    break 'value Value::TimeTime(
+                                        row.try_get::<Option<Time>, _>(c.ordinal())
+                                            .expect("Failed to get time"),
+                                    );
+                                }
+                                #[cfg(feature = "with-jiff")]
+                                break 'value Value::JiffTime(
+                                    row.try_get::<Option<jiff_sqlx::Time>, _>(c.ordinal())
+                                        .expect("Failed to get time")
+                                        .map(Into::into),
+                                );
+                            };
+                            value
                         }
 
                         _ => unreachable!("Unknown column type: {}", c.type_info().name()),

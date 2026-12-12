@@ -11,8 +11,6 @@ use crate::{
 #[cfg(feature = "stream")]
 pub use crate::StreamTrait;
 
-#[cfg(feature = "sync")]
-use itertools::Itertools;
 use sea_query::SelectStatement;
 use std::marker::PhantomData;
 
@@ -353,7 +351,7 @@ where
     /// # use sea_orm::{error::*, tests_cfg::*, *};
     /// #
     /// # #[cfg(all(feature = "mock", feature = "macros"))]
-    /// # pub fn main() -> Result<(), DbErr> {
+    /// # fn main() -> Result<(), DbErr> {
     /// #
     /// # let db = MockDatabase::new(DbBackend::Postgres)
     /// #     .append_query_results([[
@@ -401,7 +399,7 @@ where
     /// # use sea_orm::{error::*, tests_cfg::*, *};
     /// #
     /// # #[cfg(all(feature = "mock", feature = "macros"))]
-    /// # pub fn main() -> Result<(), DbErr> {
+    /// # fn main() -> Result<(), DbErr> {
     /// #
     /// # let db = MockDatabase::new(DbBackend::Postgres)
     /// #     .append_query_results([[
@@ -463,7 +461,7 @@ where
     /// # use sea_orm::{error::*, tests_cfg::*, *};
     /// #
     /// # #[cfg(all(feature = "mock", feature = "macros"))]
-    /// # pub fn main() -> Result<(), DbErr> {
+    /// # fn main() -> Result<(), DbErr> {
     /// #
     /// # let db = MockDatabase::new(DbBackend::Postgres)
     /// #     .append_query_results(vec![vec![
@@ -506,7 +504,7 @@ where
     /// # use sea_orm::{error::*, tests_cfg::*, *};
     /// #
     /// # #[cfg(all(feature = "mock", feature = "macros"))]
-    /// # pub fn main() -> Result<(), DbErr> {
+    /// # fn main() -> Result<(), DbErr> {
     /// #
     /// # let db = MockDatabase::new(DbBackend::Postgres)
     /// #     .append_query_results(vec![vec![
@@ -574,7 +572,7 @@ where
     /// # use sea_orm::{error::*, tests_cfg::*, *};
     /// #
     /// # #[cfg(feature = "mock")]
-    /// # pub fn main() -> Result<(), DbErr> {
+    /// # fn main() -> Result<(), DbErr> {
     /// #
     /// # let db = MockDatabase::new(DbBackend::Postgres)
     /// #     .append_query_results([
@@ -618,10 +616,7 @@ where
 
     /// Stream the results of a SELECT operation on a Model
     #[cfg(feature = "stream")]
-    pub fn stream<'a: 'b, 'b, C>(
-        self,
-        db: &'a C,
-    ) -> Result<impl Iterator<Item = Result<E::Model, DbErr>> + 'b, DbErr>
+    pub fn stream<'a: 'b, 'b, C>(self, db: &'a C) -> Result<PinBoxStream<'b, E::Model>, DbErr>
     where
         C: ConnectionTrait + StreamTrait,
     {
@@ -633,7 +628,7 @@ where
     pub fn stream_partial_model<'a: 'b, 'b, C, M>(
         self,
         db: &'a C,
-    ) -> Result<impl Iterator<Item = Result<M, DbErr>> + 'b, DbErr>
+    ) -> Result<PinBoxStream<'b, M>, DbErr>
     where
         C: ConnectionTrait + StreamTrait,
         M: PartialModelTrait + 'b,
@@ -683,6 +678,7 @@ where
     }
 
     /// Get one Model from the Select query
+    #[expect(clippy::type_complexity)]
     pub fn one<C>(self, db: &C) -> Result<Option<(E::Model, Option<F::Model>)>, DbErr>
     where
         C: ConnectionTrait,
@@ -701,6 +697,7 @@ where
     }
 
     /// Get all Models from the Select query
+    #[expect(clippy::type_complexity)]
     pub fn all<C>(self, db: &C) -> Result<Vec<(E::Model, Option<F::Model>)>, DbErr>
     where
         C: ConnectionTrait,
@@ -710,10 +707,11 @@ where
 
     /// Stream the results of a Select operation on a Model
     #[cfg(feature = "stream")]
+    #[expect(clippy::type_complexity)]
     pub fn stream<'a: 'b, 'b, C>(
         self,
         db: &'a C,
-    ) -> Result<impl Iterator<Item = Result<(E::Model, Option<F::Model>), DbErr>> + 'b, DbErr>
+    ) -> Result<PinBoxStream<'b, (E::Model, Option<F::Model>)>, DbErr>
     where
         C: ConnectionTrait + StreamTrait,
     {
@@ -725,7 +723,7 @@ where
     pub fn stream_partial_model<'a: 'b, 'b, C, M, N>(
         self,
         db: &'a C,
-    ) -> Result<impl Iterator<Item = Result<(M, Option<N>), DbErr>> + 'b, DbErr>
+    ) -> Result<PinBoxStream<'b, (M, Option<N>)>, DbErr>
     where
         C: ConnectionTrait + StreamTrait,
         M: PartialModelTrait + 'b,
@@ -763,12 +761,12 @@ where
     /// > then use [`ModelTrait::find_related`](crate::ModelTrait::find_related) on the model.
     /// >
     /// > See <https://www.sea-ql.org/SeaORM/docs/basic-crud/select#lazy-loading> for details.
+    #[expect(clippy::type_complexity)]
     pub fn all<C>(self, db: &C) -> Result<Vec<(E::Model, Vec<F::Model>)>, DbErr>
     where
         C: ConnectionTrait,
     {
-        let rows = self.into_model().all(db)?;
-        Ok(consolidate_query_result::<E, F>(rows))
+        Result::map(self.into_model().all(db), consolidate_query_result::<E, F>)
     }
 
     // pub fn paginate()
@@ -822,6 +820,7 @@ where
     }
 
     /// Get one Model from the Select query
+    #[expect(clippy::type_complexity)]
     pub fn one<C>(self, db: &C) -> Result<Option<(E::Model, F::Model)>, DbErr>
     where
         C: ConnectionTrait,
@@ -840,6 +839,7 @@ where
     }
 
     /// Get all Models from the Select query
+    #[expect(clippy::type_complexity)]
     pub fn all<C>(self, db: &C) -> Result<Vec<(E::Model, F::Model)>, DbErr>
     where
         C: ConnectionTrait,
@@ -849,10 +849,11 @@ where
 
     /// Stream the results of a Select operation on a Model
     #[cfg(feature = "stream")]
+    #[expect(clippy::type_complexity)]
     pub fn stream<'a: 'b, 'b, C>(
         self,
         db: &'a C,
-    ) -> Result<impl Iterator<Item = Result<(E::Model, F::Model), DbErr>> + 'b, DbErr>
+    ) -> Result<PinBoxStream<'b, (E::Model, F::Model)>, DbErr>
     where
         C: ConnectionTrait + StreamTrait,
     {
@@ -864,7 +865,7 @@ where
     pub fn stream_partial_model<'a: 'b, 'b, C, M, N>(
         self,
         db: &'a C,
-    ) -> Result<impl Iterator<Item = Result<(M, N), DbErr>> + 'b, DbErr>
+    ) -> Result<PinBoxStream<'b, (M, N)>, DbErr>
     where
         C: ConnectionTrait + StreamTrait,
         M: PartialModelTrait + 'b,
@@ -896,10 +897,9 @@ where
         C: ConnectionTrait,
     {
         self.query.limit(1);
-        let row = db.query_one(&self.query.persistent(self.persistent))?;
-        match row {
-            Some(row) => Ok(Some(S::from_raw_query_result(row)?)),
-            None => Ok(None),
+        {
+            let row = db.query_one(&self.query.persistent(self.persistent))?;
+            row.map(S::from_raw_query_result).transpose()
         }
     }
 
@@ -913,7 +913,14 @@ where
     where
         C: ConnectionTrait,
     {
-        self.one(db)?.ok_or(record_not_found())
+        let task = self.one(db);
+        let convert = |result: Result<Option<S::Item>, DbErr>| result?.ok_or(record_not_found());
+        #[cfg(not(feature = "sync"))]
+        {
+            FutureExt::map(task, convert)
+        }
+        #[cfg(feature = "sync")]
+        convert(task)
     }
 
     /// Get all items from the Select query
@@ -923,16 +930,18 @@ where
     {
         #[cfg(not(feature = "sync"))]
         {
-            db.query_rows(&self.query.persistent(self.persistent))?
-                .collect(S::from_raw_query_result)
+            use futures_util::{StreamExt, TryStreamExt};
+
+            db.query_stream(self.query, self.persistent)
+                .map(|row| row.and_then(S::from_raw_query_result))
+                .try_collect()
+                .fuse()
         }
         #[cfg(feature = "sync")]
-        {
-            db.query_all(&self.query.persistent(self.persistent))?
-                .into_iter()
-                .map(|row| S::from_raw_query_result(row))
-                .try_collect()
-        }
+        db.query_all(&self.query.persistent(self.persistent))?
+            .into_iter()
+            .map(S::from_raw_query_result)
+            .collect()
     }
 
     /// Stream the results of the Select operation
@@ -942,20 +951,13 @@ where
         C: ConnectionTrait + StreamTrait,
         S: 'b,
     {
-        let stream = db.stream(&self.query.persistent(self.persistent))?;
-
-        #[cfg(not(feature = "sync"))]
-        {
-            Ok(Box::new(stream.and_then(|row| {
-                futures_util::future::ready(S::from_raw_query_result(row))
-            })))
-        }
-        #[cfg(feature = "sync")]
-        {
-            Ok(Box::new(
-                stream.map(|item| item.and_then(S::from_raw_query_result)),
-            ))
-        }
+        Result::map(
+            db.stream(&self.query.persistent(self.persistent)),
+            |stream| {
+                Box::new(stream.map(|row| row.and_then(S::from_raw_query_result)))
+                    as PinBoxStream<'b, S::Item>
+            },
+        )
     }
 }
 
@@ -985,7 +987,7 @@ where
     /// # use sea_orm::{error::*, tests_cfg::*, *};
     /// #
     /// # #[cfg(feature = "mock")]
-    /// # pub fn main() -> Result<(), DbErr> {
+    /// # fn main() -> Result<(), DbErr> {
     /// #
     /// # let db = MockDatabase::new(DbBackend::Postgres)
     /// #     .append_query_results([[
@@ -1057,7 +1059,7 @@ where
     /// # use sea_orm::{error::*, tests_cfg::*, *};
     /// #
     /// # #[cfg(feature = "mock")]
-    /// # pub fn main() -> Result<(), DbErr> {
+    /// # fn main() -> Result<(), DbErr> {
     /// #
     /// # let db = MockDatabase::new(DbBackend::Postgres)
     /// #     .append_query_results([[
@@ -1126,7 +1128,7 @@ where
     /// # use sea_orm::{error::*, tests_cfg::*, *};
     /// #
     /// # #[cfg(feature = "mock")]
-    /// # pub fn main() -> Result<(), DbErr> {
+    /// # fn main() -> Result<(), DbErr> {
     /// #
     /// # let db = MockDatabase::new(DbBackend::Postgres)
     /// #     .append_query_results([
@@ -1164,11 +1166,17 @@ where
     where
         C: ConnectionTrait,
     {
-        let row = db.query_one_raw(self.stmt)?;
-        match row {
-            Some(row) => Ok(Some(S::from_raw_query_result(row)?)),
-            None => Ok(None),
+        let task = db.query_one_raw(self.stmt);
+        let convert = |result: Result<Option<QueryResult>, DbErr>| {
+            let row = result?;
+            row.map(S::from_raw_query_result).transpose()
+        };
+        #[cfg(not(feature = "sync"))]
+        {
+            FutureExt::map(task, convert)
         }
+        #[cfg(feature = "sync")]
+        convert(task)
     }
 
     /// Get exactly one item from the query, returning [`DbErr::RecordNotFound`]
@@ -1177,7 +1185,14 @@ where
     where
         C: ConnectionTrait,
     {
-        self.one(db)?.ok_or(record_not_found())
+        let task = self.one(db);
+        let convert = |result: Result<Option<S::Item>, DbErr>| result?.ok_or(record_not_found());
+        #[cfg(not(feature = "sync"))]
+        {
+            FutureExt::map(task, convert)
+        }
+        #[cfg(feature = "sync")]
+        convert(task)
     }
 
     /// Get all items from the Select query
@@ -1185,7 +1200,7 @@ where
     /// # use sea_orm::{error::*, tests_cfg::*, *};
     /// #
     /// # #[cfg(feature = "mock")]
-    /// # pub fn main() -> Result<(), DbErr> {
+    /// # fn main() -> Result<(), DbErr> {
     /// #
     /// # let db = MockDatabase::new(DbBackend::Postgres)
     /// #     .append_query_results([
@@ -1223,16 +1238,18 @@ where
     {
         #[cfg(not(feature = "sync"))]
         {
-            db.query_rows_raw(self.stmt)?
-                .collect(S::from_raw_query_result)
+            use futures_util::{StreamExt, TryStreamExt};
+
+            db.query_stream_raw(self.stmt)
+                .map(|row| row.and_then(S::from_raw_query_result))
+                .try_collect()
+                .fuse()
         }
         #[cfg(feature = "sync")]
-        {
-            db.query_all_raw(self.stmt)?
-                .into_iter()
-                .map(|row| S::from_raw_query_result(row))
-                .try_collect()
-        }
+        db.query_all_raw(self.stmt)?
+            .into_iter()
+            .map(S::from_raw_query_result)
+            .collect()
     }
 
     /// Stream the results of the Select operation
@@ -1242,19 +1259,9 @@ where
         C: ConnectionTrait + StreamTrait,
         S: 'b,
     {
-        let stream = db.stream_raw(self.stmt)?;
-
-        #[cfg(not(feature = "sync"))]
-        {
-            Ok(Box::new(stream.and_then(|row| {
-                futures_util::future::ready(S::from_raw_query_result(row))
-            })))
-        }
-        #[cfg(feature = "sync")]
-        {
-            Ok(Box::new(
-                stream.map(|item| item.and_then(S::from_raw_query_result)),
-            ))
-        }
+        Result::map(db.stream_raw(self.stmt), |stream| {
+            Box::new(stream.map(|row| row.and_then(S::from_raw_query_result)))
+                as PinBoxStream<'b, S::Item>
+        })
     }
 }

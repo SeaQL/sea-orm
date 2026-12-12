@@ -12,6 +12,9 @@ repository    = "https://github.com/SeaQL/sea-orm"
 rust-version  = "1.88.0"
 version       = "2.0.4"
 
+[lints]
+workspace = true
+
 [lib]
 name = "sea_orm_codegen"
 path = "src/lib.rs"

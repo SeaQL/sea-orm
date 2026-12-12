@@ -6,6 +6,7 @@
 #
 #   - `clippy`
 #   - `fmt` (rustfmt & taplo)
+#   - `deny` (build script whitelist)
 #   - `test`
 #   - `cli-test`
 #   - `compile`
@@ -142,6 +143,22 @@ jobs:
       - run: cargo fmt --manifest-path sea-orm-migration/Cargo.toml --all -- --check
       - run: taplo fmt --check
 
+  deny:
+    name: Build Script Whitelist
+    runs-on: ubuntu-latest
+    env:
+      RUSTC_WRAPPER: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2
+      - run: cargo deny check bans
+      - run: cargo deny --manifest-path sea-orm-cli/Cargo.toml check bans
+      - run: cargo deny --manifest-path sea-orm-migration/Cargo.toml check bans
+      - run: cargo deny --manifest-path sea-orm-sync/Cargo.toml check bans
+
   compile:
     name: Compile (${{ matrix.label }})
     needs: init
@@ -154,7 +171,7 @@ jobs:
             kind: build
           - label: tokio rustls mysql
             kind: test
-            features: sqlx-mysql,runtime-tokio-rustls
+            features: sqlx-mysql,runtime-tokio-rustls,unimplemented-jiff-sqlx-mysql
           - label: tokio rustls postgres
             kind: test
             features: sqlx-postgres,runtime-tokio-rustls
@@ -344,6 +361,7 @@ jobs:
       - run: cargo test --test '*' --features tests-features,sqlx-sqlite,runtime-${{ matrix.runtime }}
       - run: cargo test --manifest-path sea-orm-migration/Cargo.toml --test '*' --features sqlx-sqlite,runtime-${{ matrix.runtime }} --no-run
       - run: cargo test --manifest-path sea-orm-migration/Cargo.toml --test '*' --features sqlx-sqlite,runtime-${{ matrix.runtime }}
+      - run: cargo test --manifest-path sea-orm-migration/Cargo.toml --test '*' --features sqlx-sqlite,runtime-${{ matrix.runtime }},feat-sqlite-transactional-migrations
 
   rusqlite:
     name: rusqlite
@@ -371,8 +389,10 @@ jobs:
       - working-directory: ./sea-orm-sync
         run: cargo test --test '*' --features tests-features,rusqlite,proxy
       - working-directory: ./sea-orm-sync/examples/quickstart
+        name: run quickstart example
         run: cargo run
       - working-directory: ./sea-orm-sync/examples/parquet_example
+        name: run parquet example
         run: cargo run
 
   mysql-build:
@@ -408,7 +428,7 @@ jobs:
       - name: Archive SeaORM tests
         run: >-
           cargo nextest archive --test '*'
-          --features tests-features,sqlx-mysql,runtime-${{ matrix.runtime }}-${{ matrix.tls }}
+          --features tests-features,sqlx-mysql,runtime-${{ matrix.runtime }}-${{ matrix.tls }},unimplemented-jiff-sqlx-mysql
           --archive-file ${{ runner.temp }}/mysql-tests.tar.zst
       - name: Archive migration tests
         run: >-
