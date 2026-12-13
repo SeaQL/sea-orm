@@ -2,6 +2,8 @@ extern crate proc_macro;
 
 use proc_macro::TokenStream;
 
+#[cfg(feature = "derive")]
+use quote::ToTokens;
 use syn::{DeriveInput, Error, parse_macro_input};
 
 #[cfg(feature = "derive")]
@@ -1296,12 +1298,12 @@ pub fn derive_active_enum_display(input: TokenStream) -> TokenStream {
 #[cfg(feature = "derive")]
 #[proc_macro_derive(DeriveIden, attributes(sea_orm))]
 pub fn derive_iden(input: TokenStream) -> TokenStream {
-    let derive_input = parse_macro_input!(input as DeriveInput);
-
-    match derives::expand_derive_iden(derive_input) {
-        Ok(token_stream) => token_stream.into(),
-        Err(e) => e.to_compile_error().into(),
+    let input = parse_macro_input!(input as DeriveInput);
+    match derives::DeriveIden::try_from(&input) {
+        Ok(iden) => iden.to_token_stream(),
+        Err(err) => err.to_compile_error(),
     }
+    .into()
 }
 
 /// The DeriveArrowSchema derive macro generates an `arrow_schema()` method

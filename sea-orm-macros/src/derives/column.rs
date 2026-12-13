@@ -1,4 +1,4 @@
-use super::is_static_iden;
+use super::derive_iden::is_static_iden;
 use heck::{ToLowerCamelCase, ToSnakeCase};
 use proc_macro2::{Ident, TokenStream};
 use quote::{quote, quote_spanned};

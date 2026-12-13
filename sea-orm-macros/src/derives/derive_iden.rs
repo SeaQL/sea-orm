@@ -1,9 +1,8 @@
+use super::attributes::define_attrs;
 use heck::ToSnakeCase;
-use proc_macro2::{self, TokenStream};
-use quote::{quote, quote_spanned};
-use syn::{
-    DataEnum, DataStruct, DeriveInput, Expr, Fields, LitStr, Variant, punctuated::Punctuated,
-};
+use proc_macro2::{Ident, TokenStream};
+use quote::{ToTokens, quote};
+use syn::{Data, DataEnum, DataStruct, DeriveInput, Fields, LitStr};
 
 pub(super) fn is_static_iden(name: &str) -> bool {
     // can only begin with [a-z_]
@@ -13,136 +12,147 @@ pub(super) fn is_static_iden(name: &str) -> bool {
         && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
 }
 
-pub(super) fn impl_iden_for_unit_struct(
-    ident: &syn::Ident,
-    iden_str: &str,
-) -> proc_macro2::TokenStream {
-    let quoted = if is_static_iden(iden_str) {
-        quote! {
-            fn quoted(&self) -> std::borrow::Cow<'static, str> {
-                std::borrow::Cow::Borrowed(#iden_str)
-            }
-        }
-    } else {
-        quote! {}
-    };
-    quote! {
-        #[automatically_derived]
-        impl sea_orm::Iden for #ident {
-            #quoted
+define_attrs! {
+    #[attrs(sea_orm)]
+    struct IdenAttrs {
+        iden: Option<LitStr>,
+    }
+}
 
-            fn unquoted(&self) -> &str {
-                #iden_str
-            }
+impl IdenAttrs {
+    fn resolve_name(&self, default_ident: &Ident) -> String {
+        match &self.iden {
+            Some(iden) => iden.value(),
+            None => default_ident.to_string().to_snake_case(),
         }
     }
 }
 
-fn impl_iden_for_enum(
-    ident: &syn::Ident,
-    variants: Punctuated<Variant, syn::token::Comma>,
-) -> proc_macro2::TokenStream {
-    let variants = variants.iter();
-    let mut all_static = true;
+pub(crate) struct UnitStructIden<'a> {
+    pub(super) ident: &'a Ident,
+    pub(super) name: String,
+}
 
-    let match_pair: Vec<TokenStream> = variants
-        .map(|v| {
-            let var_ident = &v.ident;
-            let var_name = if var_ident == "Table" {
+impl ToTokens for UnitStructIden<'_> {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        let Self { ident, name } = self;
+        let quoted = if is_static_iden(name) {
+            quote! {
+                fn quoted(&self) -> std::borrow::Cow<'static, str> {
+                    std::borrow::Cow::Borrowed(#name)
+                }
+            }
+        } else {
+            quote! {}
+        };
+        tokens.extend(quote! {
+            #[automatically_derived]
+            impl sea_orm::Iden for #ident {
+                #quoted
+
+                fn unquoted(&self) -> &str {
+                    #name
+                }
+            }
+        });
+    }
+}
+
+pub(crate) struct EnumIden<'a> {
+    ident: &'a Ident,
+    variants: Vec<(&'a Ident, String)>,
+}
+
+impl<'a> EnumIden<'a> {
+    fn new(ident: &'a Ident, data: &'a DataEnum) -> syn::Result<Self> {
+        let mut variants = Vec::new();
+        for variant in &data.variants {
+            let attrs = IdenAttrs::try_from(variant.attrs.as_slice())?;
+            let default_ident = if variant.ident == "Table" {
                 ident
             } else {
-                var_ident
+                &variant.ident
             };
-            let mut var_name = var_name.to_string().to_snake_case();
-            v.attrs
-                .iter()
-                .filter(|attr| attr.path().is_ident("sea_orm"))
-                .try_for_each(|attr| {
-                    attr.parse_nested_meta(|meta| {
-                        if meta.path.is_ident("iden") {
-                            let litstr: LitStr = meta.value()?.parse()?;
-                            var_name = litstr.value();
-                        } else {
-                            // Reads the value expression to advance the parse stream.
-                            // Some parameters do not have any value,
-                            // so ignoring an error occurred here.
-                            let _: Option<Expr> = meta.value().and_then(|v| v.parse()).ok();
-                        }
-                        Ok(())
-                    })
-                })
-                .expect("something something");
-            all_static &= is_static_iden(&var_name);
-            quote! { Self::#var_ident => #var_name }
-        })
-        .collect();
-
-    let match_arms: TokenStream = quote! { #(#match_pair),* };
-
-    let quoted = if all_static {
-        quote! {
-            fn quoted(&self) -> std::borrow::Cow<'static, str> {
-                std::borrow::Cow::Borrowed(match self {
-                    #match_arms
-                })
-            }
+            variants.push((&variant.ident, attrs.resolve_name(default_ident)));
         }
-    } else {
-        quote! {}
-    };
+        Ok(Self { ident, variants })
+    }
+}
 
-    quote! {
-        #[automatically_derived]
-        impl sea_orm::Iden for #ident {
-            #quoted
+impl ToTokens for EnumIden<'_> {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        let Self { ident, variants } = self;
+        if variants.is_empty() {
+            return;
+        }
 
-            fn unquoted(&self) -> &str {
-                match self {
-                    #match_arms
+        let match_pair = variants
+            .iter()
+            .map(|(var_ident, name)| quote! { Self::#var_ident => #name });
+        let match_arms = quote! { #(#match_pair),* };
+
+        let quoted = if variants.iter().all(|(_, name)| is_static_iden(name)) {
+            quote! {
+                fn quoted(&self) -> std::borrow::Cow<'static, str> {
+                    std::borrow::Cow::Borrowed(match self {
+                        #match_arms
+                    })
                 }
             }
+        } else {
+            quote! {}
+        };
+
+        tokens.extend(quote! {
+            #[automatically_derived]
+            impl sea_orm::Iden for #ident {
+                #quoted
+
+                fn unquoted(&self) -> &str {
+                    match self {
+                        #match_arms
+                    }
+                }
+            }
+        });
+    }
+}
+
+pub(crate) enum DeriveIden<'a> {
+    UnitStruct(UnitStructIden<'a>),
+    Enum(EnumIden<'a>),
+}
+
+impl<'a> TryFrom<&'a DeriveInput> for DeriveIden<'a> {
+    type Error = syn::Error;
+
+    fn try_from(input: &'a DeriveInput) -> syn::Result<Self> {
+        let ident = &input.ident;
+        let attrs = IdenAttrs::try_from(input.attrs.as_slice())?;
+
+        // Currently we only support enums and unit structs
+        match &input.data {
+            Data::Enum(data) => Ok(Self::Enum(EnumIden::new(ident, data)?)),
+            Data::Struct(DataStruct {
+                fields: Fields::Unit,
+                ..
+            }) => Ok(Self::UnitStruct(UnitStructIden {
+                ident,
+                name: attrs.resolve_name(ident),
+            })),
+            _ => Err(syn::Error::new(
+                ident.span(),
+                "you can only derive DeriveIden on unit struct or enum",
+            )),
         }
     }
 }
 
-pub fn expand_derive_iden(input: DeriveInput) -> syn::Result<TokenStream> {
-    let DeriveInput { ident, data, .. } = input;
-
-    let mut new_iden: String = ident.to_string().to_snake_case();
-    input
-        .attrs
-        .iter()
-        .filter(|attr| attr.path().is_ident("sea_orm"))
-        .try_for_each(|attr| {
-            attr.parse_nested_meta(|meta| {
-                if meta.path.is_ident("iden") {
-                    let litstr: LitStr = meta.value()?.parse()?;
-                    new_iden = litstr.value();
-                } else {
-                    // Reads the value expression to advance the parse stream.
-                    // Some parameters do not have any value,
-                    // so ignoring an error occurred here.
-                    let _: Option<Expr> = meta.value().and_then(|v| v.parse()).ok();
-                }
-                Ok(())
-            })
-        })?;
-
-    // Currently we only support enums and unit structs
-    match data {
-        syn::Data::Enum(DataEnum { variants, .. }) => {
-            if variants.is_empty() {
-                Ok(TokenStream::new())
-            } else {
-                Ok(impl_iden_for_enum(&ident, variants))
-            }
+impl ToTokens for DeriveIden<'_> {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        match self {
+            Self::UnitStruct(iden) => iden.to_tokens(tokens),
+            Self::Enum(iden) => iden.to_tokens(tokens),
         }
-        syn::Data::Struct(DataStruct {
-            fields: Fields::Unit,
-            ..
-        }) => Ok(impl_iden_for_unit_struct(&ident, &new_iden)),
-        _ => Ok(quote_spanned! {
-            ident.span() => compile_error!("you can only derive DeriveIden on unit struct or enum");
-        }),
     }
 }
