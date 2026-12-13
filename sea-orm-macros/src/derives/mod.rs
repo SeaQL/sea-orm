@@ -44,7 +44,7 @@ pub(crate) use into_active_model::DeriveIntoActiveModel;
 pub use migration::*;
 pub use model::*;
 pub use model_ex::*;
-pub use partial_model::*;
+pub(crate) use partial_model::DerivePartialModel;
 pub(crate) use primary_key::DerivePrimaryKey;
 pub use related_entity::*;
 pub use relation::*;

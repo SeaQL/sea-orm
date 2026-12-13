@@ -1100,12 +1100,12 @@ pub fn derive_from_json_query_result(input: TokenStream) -> TokenStream {
 #[cfg(feature = "derive")]
 #[proc_macro_derive(DerivePartialModel, attributes(sea_orm))]
 pub fn derive_partial_model(input: TokenStream) -> TokenStream {
-    let derive_input = parse_macro_input!(input);
-
-    match derives::expand_derive_partial_model(derive_input) {
-        Ok(token_stream) => token_stream.into(),
-        Err(e) => e.to_compile_error().into(),
+    let input = parse_macro_input!(input as DeriveInput);
+    match derives::DerivePartialModel::try_from(&input) {
+        Ok(model) => model.to_token_stream(),
+        Err(err) => err.to_compile_error(),
     }
+    .into()
 }
 
 #[doc(hidden)]
