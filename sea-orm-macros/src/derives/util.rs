@@ -2,8 +2,8 @@ use heck::ToUpperCamelCase;
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::quote;
 use syn::{
-    Field, GenericArgument, LitStr, Meta, MetaNameValue, PathArguments, Type, TypePath,
-    meta::ParseNestedMeta, punctuated::Punctuated, token::Comma,
+    Field, GenericArgument, LitStr, PathArguments, Type, TypePath, meta::ParseNestedMeta,
+    punctuated::Punctuated, token::Comma,
 };
 
 pub(crate) fn await_token() -> TokenStream {
@@ -362,6 +362,12 @@ fn is_entity_type(type_path: &TypePath) -> bool {
     last_path_segment(type_path).is_ok_and(|segment| segment.ident == "Entity")
 }
 
+pub(super) fn parse_ident(name: &str, span: Span) -> syn::Result<Ident> {
+    let mut ident = syn::parse_str::<Ident>(name).map_err(|err| syn::Error::new(span, err))?;
+    ident.set_span(span);
+    Ok(ident)
+}
+
 pub(crate) fn trim_starting_raw_identifier<T>(string: T) -> String
 where
     T: ToString,
@@ -397,51 +403,6 @@ pub(crate) const RUST_KEYWORDS: [&str; 49] = [
 ];
 
 pub(crate) const RUST_SPECIAL_KEYWORDS: [&str; 3] = ["crate", "Self", "self"];
-
-pub(crate) trait GetMeta {
-    fn exists(&self, k: &str) -> bool;
-    fn get_as_kv(&self, k: &str) -> Option<String>;
-    fn get_list_args(&self, name: &str) -> Option<Punctuated<Meta, Comma>>;
-}
-
-impl GetMeta for Meta {
-    fn exists(&self, key: &str) -> bool {
-        let Meta::Path(path) = self else {
-            return false;
-        };
-        path.is_ident(key)
-    }
-
-    fn get_as_kv(&self, key: &str) -> Option<String> {
-        let Meta::NameValue(MetaNameValue {
-            path,
-            value: syn::Expr::Lit(exprlit),
-            ..
-        }) = self
-        else {
-            return None;
-        };
-
-        let syn::Lit::Str(litstr) = &exprlit.lit else {
-            return None;
-        };
-
-        if path.is_ident(key) {
-            Some(litstr.value())
-        } else {
-            None
-        }
-    }
-
-    fn get_list_args(&self, name: &str) -> Option<Punctuated<Meta, Comma>> {
-        match self {
-            Meta::List(list) if list.path.is_ident(name) => list
-                .parse_args_with(Punctuated::<Meta, Comma>::parse_terminated)
-                .ok(),
-            _ => None,
-        }
-    }
-}
 
 pub(crate) fn combine_error(acc: &mut Option<syn::Error>, error: syn::Error) {
     if let Some(acc) = acc {

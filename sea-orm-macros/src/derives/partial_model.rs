@@ -1,46 +1,139 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, hash_map::Entry};
 
 use heck::ToUpperCamelCase;
 use proc_macro2::{Span, TokenStream};
-use quote::{ToTokens, format_ident, quote, quote_spanned};
+use quote::{ToTokens, quote, quote_spanned};
 use syn::{
-    Expr, Ident, Meta, Type, ext::IdentExt, punctuated::Punctuated, spanned::Spanned, token::Comma,
+    Attribute, DeriveInput, Expr, Field, Ident, LitStr, Meta, Token, Type, ext::IdentExt,
+    meta::ParseNestedMeta, spanned::Spanned,
 };
 
-use super::from_query_result::{DeriveFromQueryResult, FieldKind, FromQueryResultField};
+use super::attributes::{parse_attr_value, parse_attrs, parse_optional_attr, require_lit_str};
+use super::from_query_result::{
+    self, DeriveFromQueryResult, FromQueryResultField, check_nested_prefixes, parse_nested_prefix,
+};
 use super::into_active_model::{ActiveModelType, DeriveIntoActiveModel, IntoActiveModelField};
-use super::util::GetMeta;
+use super::util::parse_ident;
 
-#[derive(Debug)]
-enum Error {
-    InputNotStruct,
-    EntityNotSpecified,
-    NotSupportGeneric(Span),
-    OverlappingAttributes(Span),
-    Syn(syn::Error),
+struct PartialModelAttrs {
+    entity: Option<Type>,
+    model_alias: Option<String>,
+    from_query_result: bool,
+    into_active_model: bool,
+}
+
+impl TryFrom<&[Attribute]> for PartialModelAttrs {
+    type Error = syn::Error;
+
+    fn try_from(attrs: &[Attribute]) -> syn::Result<Self> {
+        parse_attrs! { sea_orm, attrs =>
+            entity: Option<LitStr>,
+            alias: Option<LitStr>,
+            #[attr(parse = parse_from_query_result)]
+            from_query_result: Option<bool>,
+            into_active_model: bool,
+            ..
+        }
+
+        Ok(Self {
+            entity: parse_optional_attr("entity", entity.as_ref())?,
+            model_alias: alias.as_ref().map(LitStr::value),
+            from_query_result: from_query_result.unwrap_or(true),
+            into_active_model,
+        })
+    }
+}
+
+fn parse_from_query_result(value: &mut Option<bool>, meta: ParseNestedMeta<'_>) -> syn::Result<()> {
+    if value.is_some() {
+        return Err(meta.error("duplicate `from_query_result` attribute"));
+    }
+
+    *value = Some(if meta.input.peek(Token![=]) {
+        let lit = meta.value()?.parse::<LitStr>()?;
+        lit.parse::<syn::LitBool>()?.value
+    } else {
+        true
+    });
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum ColumnAs {
-    /// alias from a column in model
-    Col {
-        col: Option<syn::Ident>,
-        field: syn::Ident,
-    },
+enum ColumnAs<'a> {
+    Col(Ident),
     /// from an expr
-    Expr {
-        expr: syn::Expr,
-        field: syn::Ident,
-    },
+    Expr(Expr),
     /// nesting another struct
     Nested {
-        typ: Type,
-        field: syn::Ident,
+        field: &'a Field,
         alias: Option<String>,
         prefix: Option<String>,
     },
-    Skip(syn::Ident),
+    Skip,
+}
+
+struct PartialModelField<'a> {
+    ident: &'a Ident,
+    column_as: ColumnAs<'a>,
+}
+
+impl<'a> TryFrom<&'a Field> for PartialModelField<'a> {
+    type Error = syn::Error;
+
+    fn try_from(field: &'a Field) -> syn::Result<Self> {
+        let ident = field.ident.as_ref().expect("named fields have identifiers");
+        parse_attrs! { sea_orm, &field.attrs =>
+            alias: Option<LitStr>,
+            #[attr(one_of(from_col, from_expr, nested, skip))]
+            mapping: Option<Meta>,
+            ..
+        }
+
+        let column_as = match mapping {
+            None => {
+                let name = ident.unraw().to_string().to_upper_camel_case();
+                ColumnAs::Col(parse_ident(&name, ident.span())?)
+            }
+            Some(meta) if meta.path().is_ident("nested") => ColumnAs::Nested {
+                field,
+                alias: alias.as_ref().map(LitStr::value),
+                prefix: parse_nested_prefix(&meta)?,
+            },
+            Some(meta) if meta.path().is_ident("skip") => {
+                meta.require_path_only()?;
+                ColumnAs::Skip
+            }
+            Some(meta) => {
+                let lit = require_lit_str(&meta)?;
+                if meta.path().is_ident("from_col") {
+                    let name = lit.value().to_upper_camel_case();
+                    ColumnAs::Col(parse_ident(&name, lit.span())?)
+                } else {
+                    ColumnAs::Expr(parse_attr_value("from_expr", lit)?)
+                }
+            }
+        };
+
+        Ok(Self { ident, column_as })
+    }
+}
+
+impl<'a> From<&'a PartialModelField<'_>> for FromQueryResultField<'a> {
+    fn from(field: &'a PartialModelField<'_>) -> Self {
+        let kind = match &field.column_as {
+            ColumnAs::Nested { prefix, .. } => from_query_result::FieldKind::Nested {
+                prefix: Some(nested_prefix(field.ident, prefix.as_deref())),
+            },
+            ColumnAs::Skip => from_query_result::FieldKind::Skip,
+            ColumnAs::Col(_) | ColumnAs::Expr(_) => {
+                from_query_result::FieldKind::Column { alias: None }
+            }
+        };
+        Self {
+            ident: field.ident,
+            kind,
+        }
+    }
 }
 
 fn nested_prefix<'a>(field: &Ident, prefix: Option<&'a str>) -> Cow<'a, str> {
@@ -50,550 +143,343 @@ fn nested_prefix<'a>(field: &Ident, prefix: Option<&'a str>) -> Cow<'a, str> {
     }
 }
 
-struct DerivePartialModel {
-    entity: Option<syn::Type>,
-    model_alias: Option<String>,
-    ident: syn::Ident,
-    fields: Vec<ColumnAs>,
-    from_query_result: bool,
-    into_active_model: bool,
+pub(crate) struct DerivePartialModel<'a> {
+    ident: &'a Ident,
+    attrs: PartialModelAttrs,
+    fields: Vec<PartialModelField<'a>>,
 }
 
-impl DerivePartialModel {
-    fn new(input: syn::DeriveInput) -> Result<Self, Error> {
-        if !input.generics.params.is_empty() {
-            return Err(Error::NotSupportGeneric(input.generics.params.span()));
-        }
+impl DerivePartialModel<'_> {
+    fn requires_entity(&self) -> bool {
+        self.attrs.into_active_model
+            || self
+                .fields
+                .iter()
+                .any(|field| matches!(field.column_as, ColumnAs::Col(_) | ColumnAs::Skip))
+    }
 
-        let fields = match input.data {
-            syn::Data::Struct(syn::DataStruct {
-                fields: syn::Fields::Named(syn::FieldsNamed { named, .. }),
-                ..
-            }) => named,
-            _ => return Err(Error::InputNotStruct),
+    fn select_column(&self, field: &PartialModelField<'_>) -> TokenStream {
+        let span = Span::mixed_site();
+        let alias_arg = |alias: Option<&str>| match alias {
+            Some(alias) => quote! { Some(#alias) },
+            None => quote! { None },
         };
 
-        let mut entity = None;
-        let mut model_alias = None;
-        let mut from_query_result = true;
-        let mut into_active_model = false;
-
-        for attr in input.attrs.iter() {
-            if !attr.path().is_ident("sea_orm") {
-                continue;
-            }
-
-            if let Ok(list) = attr.parse_args_with(Punctuated::<Meta, Comma>::parse_terminated) {
-                for meta in list {
-                    if let Some(s) = meta.get_as_kv("entity") {
-                        entity = Some(syn::parse_str::<syn::Type>(&s).map_err(Error::Syn)?);
-                    } else if let Some(s) = meta.get_as_kv("alias") {
-                        model_alias = Some(s);
-                    } else if let Some(s) = meta.get_as_kv("from_query_result") {
-                        if s == "false" {
-                            from_query_result = false;
-                        }
-                    } else if meta.exists("into_active_model") {
-                        into_active_model = true;
-                    }
-                }
-            }
-        }
-
-        if into_active_model && entity.is_none() {
-            return Err(Error::EntityNotSpecified);
-        }
-
-        let mut column_as_list = Vec::with_capacity(fields.len());
-        let mut seen_nested: HashMap<(syn::Type, Option<String>), TokenStream> = HashMap::new();
-
-        for field in fields {
-            let field_span = field.span();
-
-            let mut from_col = None;
-            let mut from_expr = None;
-            let mut nested = false;
-            let mut nested_alias = None;
-            let mut nested_prefix = None;
-            let mut skip = false;
-
-            for attr in field.attrs.iter() {
-                if !attr.path().is_ident("sea_orm") {
-                    continue;
-                }
-
-                if let Ok(list) = attr.parse_args_with(Punctuated::<Meta, Comma>::parse_terminated)
-                {
-                    for meta in list.iter() {
-                        if meta.exists("skip") {
-                            skip = true;
-                        } else if meta.exists("nested") {
-                            nested = true;
-                        } else if let Some(list) = meta.get_list_args("nested") {
-                            nested = true;
-                            for m in list.iter() {
-                                match m.get_as_kv("prefix") {
-                                    Some(p) => nested_prefix = (!p.is_empty()).then_some(p),
-                                    None => {
-                                        return Err(Error::Syn(syn::Error::new_spanned(
-                                            m,
-                                            "invalid nested attribute, expected `prefix = \"...\"`",
-                                        )));
-                                    }
-                                }
-                            }
-                        } else if let Some(s) = meta.get_as_kv("from_col") {
-                            from_col = Some(format_ident!("{}", s.to_upper_camel_case()));
-                        } else if let Some(s) = meta.get_as_kv("from_expr") {
-                            from_expr = Some(syn::parse_str::<Expr>(&s).map_err(Error::Syn)?);
-                        } else if let Some(s) = meta.get_as_kv("alias") {
-                            nested_alias = Some(s);
-                        }
-                    }
-                }
-            }
-
-            let field_tokens = field.to_token_stream();
-            let field_name = field.ident.unwrap();
-
-            let col_as = match (from_col, from_expr, nested) {
-                (Some(col), None, false) => {
-                    if entity.is_none() {
-                        return Err(Error::EntityNotSpecified);
-                    }
-
-                    ColumnAs::Col {
-                        col: Some(col),
-                        field: field_name,
-                    }
-                }
-                (None, Some(expr), false) => ColumnAs::Expr {
-                    expr,
-                    field: field_name,
-                },
-                (None, None, true) => {
-                    if let Some(prefix) = &nested_prefix {
-                        let key = (field.ty.clone(), Some(prefix.clone()));
-                        match seen_nested.entry(key) {
-                            Entry::Occupied(e) => {
-                                let msg = format!(
-                                    "multiple nested fields with the same type share prefix \"{prefix}\""
-                                );
-                                let mut err = syn::Error::new_spanned(&field_tokens, msg);
-                                err.combine(syn::Error::new_spanned(e.get(), "first defined here"));
-                                return Err(Error::Syn(err));
-                            }
-                            Entry::Vacant(e) => {
-                                e.insert(field_tokens);
-                            }
-                        }
-                    }
-
-                    ColumnAs::Nested {
-                        typ: field.ty,
-                        field: field_name,
-                        alias: nested_alias,
-                        prefix: nested_prefix,
-                    }
-                }
-                (None, None, false) => {
-                    if entity.is_none() {
-                        return Err(Error::EntityNotSpecified);
-                    }
-                    if skip {
-                        ColumnAs::Skip(field_name)
-                    } else {
-                        ColumnAs::Col {
-                            col: None,
-                            field: field_name,
-                        }
-                    }
-                }
-                (_, _, _) => return Err(Error::OverlappingAttributes(field_span)),
-            };
-            column_as_list.push(col_as);
-        }
-
-        Ok(Self {
-            entity,
-            model_alias,
-            ident: input.ident,
-            fields: column_as_list,
-            from_query_result,
-            into_active_model,
-        })
-    }
-
-    fn expand(&self) -> syn::Result<TokenStream> {
-        let impl_partial_model = self.impl_partial_model();
-
-        let generics = Default::default();
-        let impl_from_query_result = self.from_query_result.then(|| DeriveFromQueryResult {
-            ident: &self.ident,
-            generics: &generics,
-            fields: self
-                .fields
-                .iter()
-                .map(|column| {
-                    let (ident, kind) = match column {
-                        ColumnAs::Col { field, .. } | ColumnAs::Expr { field, .. } => {
-                            (field, FieldKind::Column { alias: None })
-                        }
-                        ColumnAs::Nested { field, prefix, .. } => (
-                            field,
-                            FieldKind::Nested {
-                                prefix: Some(nested_prefix(field, prefix.as_deref())),
-                            },
-                        ),
-                        ColumnAs::Skip(field) => (field, FieldKind::Skip),
-                    };
-                    FromQueryResultField { ident, kind }
-                })
-                .collect(),
-        });
-
-        let impl_into_active_model = self.into_active_model.then(|| DeriveIntoActiveModel {
-            ident: &self.ident,
-            active_model: self.entity.as_ref().map(ActiveModelType::FromEntity),
-            fields: self
-                .fields
-                .iter()
-                .filter_map(|col_as| {
-                    match col_as {
-                        ColumnAs::Col { field, .. } => Some(field),
-                        ColumnAs::Expr { field, .. } => Some(field),
-                        ColumnAs::Nested { .. } => None,
-                        ColumnAs::Skip(_) => None,
-                    }
-                    .map(|f| IntoActiveModelField {
-                        source: f,
-                        target: None,
-                        default: None,
-                    })
-                })
-                .collect(),
-            set_fields: Vec::new(),
-            exhaustive: false,
-        });
-
-        Ok(quote! {
-            #impl_partial_model
-            #impl_from_query_result
-            #impl_into_active_model
-        })
-    }
-
-    fn impl_partial_model(&self) -> TokenStream {
-        let select = Ident::new("select", Span::mixed_site());
-        let pre = Ident::new("pre", Span::mixed_site());
-        let nested_alias = Ident::new("nested_alias", Span::mixed_site());
-        let col_alias = Ident::new("col_alias", Span::mixed_site());
-        let alias = Ident::new("alias", Span::mixed_site());
-        let col_expr = Ident::new("col_expr", Span::mixed_site());
-        let casted = Ident::new("casted", Span::mixed_site());
-        let prefix_binding = Ident::new("prefix", Span::mixed_site());
-        let column_alias = Ident::new("ident", Span::mixed_site());
-        let DerivePartialModel {
-            entity,
-            model_alias,
-            ident,
-            fields,
-            ..
-        } = self;
-        let select_col_code_gen = fields.iter().map(|col_as| match col_as {
-            ColumnAs::Col { col, field } => {
-                let field = field.unraw().to_string();
-                let entity = entity.as_ref().unwrap();
-
-                let variant_name = if let Some(col) = col {
-                    col
-                } else {
-                    &format_ident!("{}", field.to_upper_camel_case())
-                };
+        match &field.column_as {
+            ColumnAs::Col(variant_name) => {
+                let field = field.ident.unraw().to_string();
+                let entity = self
+                    .attrs
+                    .entity
+                    .as_ref()
+                    .expect("column selection requires an entity");
 
                 // variant of the entity column
                 let column = quote! {
                     <#entity as sea_orm::EntityTrait>::Column::#variant_name
                 };
 
-                // We cast enum as text in select_as if the backend is postgres
-
-                let non_nested = match model_alias {
-                    Some(model_alias) => quote! {
-                        let #col_expr = sea_orm::sea_query::Expr::col((#model_alias, #column));
-                        let #casted = sea_orm::ColumnTrait::select_as(&#column, #col_expr);
-                        sea_orm::QuerySelect::column_as(#select, #casted, #col_alias)
-                    },
-                    None => quote! {
-                        sea_orm::QuerySelect::column_as(#select, #column, #col_alias)
-                    },
-                };
-
-                quote! {
-                    let #select = {
-                        let #col_alias = #pre.map_or(#field.to_string(), |#pre| format!("{}{}", #pre, #field));
-                        if let Some(#nested_alias) = #nested_alias {
-                            let #alias = sea_orm::sea_query::SeaRc::new(#nested_alias);
-                            let #col_expr = sea_orm::sea_query::Expr::col(
-                                (#alias, #column)
-                            );
-
-                            let #casted = sea_orm::ColumnTrait::select_as(&#column, #col_expr);
-                            sea_orm::QuerySelect::column_as(#select, #casted, #col_alias)
+                let model_alias = alias_arg(self.attrs.model_alias.as_deref());
+                quote_spanned! {span=>
+                    let select = {
+                        let col_alias = pre.map_or(#field.to_string(), |pre| format!("{}{}", pre, #field));
+                        if let Some(alias) = nested_alias.or(#model_alias) {
+                            let alias = sea_orm::sea_query::SeaRc::new(alias);
+                            let col_expr = sea_orm::sea_query::Expr::col((alias, #column));
+                            // We cast enum as text in select_as if the backend is postgres
+                            let casted = sea_orm::ColumnTrait::select_as(&#column, col_expr);
+                            sea_orm::QuerySelect::column_as(select, casted, col_alias)
                         } else {
-                            #non_nested
+                            sea_orm::QuerySelect::column_as(select, #column, col_alias)
                         }
                     };
                 }
             }
-
-            ColumnAs::Expr { expr, field } => {
-                let field = field.unraw().to_string();
-                quote!(let #select =
-                    if let Some(#prefix_binding) = #pre {
-                        let #column_alias = format!("{}{}", #prefix_binding, #field);
-                        sea_orm::QuerySelect::column_as(#select, #expr, #column_alias)
+            ColumnAs::Expr(expr) => {
+                let field = field.ident.unraw().to_string();
+                quote_spanned! {span=>
+                    let select = if let Some(prefix) = pre {
+                        let ident = format!("{}{}", prefix, #field);
+                        sea_orm::QuerySelect::column_as(select, #expr, ident)
                     } else {
-                        sea_orm::QuerySelect::column_as(#select, #expr, #field)
+                        sea_orm::QuerySelect::column_as(select, #expr, #field)
                     };
-                )
+                }
             }
             ColumnAs::Nested {
-                typ,
-                field,
+                field: nested,
                 alias,
                 prefix,
             } => {
-                let field_str = field.unraw().to_string();
-                let alias_ref: Option<&str> = alias.as_deref();
-                let alias_arg = match alias_ref {
-                    Some(s) => quote! { Some(#s) },
-                    None => quote! { None },
-                };
-                let prefix_expr = match prefix {
-                    Some(p) => quote! {
-                        Some(&if let Some(#prefix_binding) = #pre {
-                            format!("{}{}", #prefix_binding, #p)
-                        } else {
-                            #p.to_string()
-                        })
-                    },
-                    None => quote! {
-                        Some(&if let Some(#prefix_binding) = #pre {
-                            format!("{}{}_", #prefix_binding, #field_str)
-                        } else {
-                            format!("{}_", #field_str)
-                        })
-                    },
-                };
-                quote!(let #select =
-                    <#typ as sea_orm::PartialModelTrait>::select_cols_nested(
-                        #select, #prefix_expr, #alias_arg
+                let ty = &nested.ty;
+                let alias = alias_arg(alias.as_deref());
+                let prefix = nested_prefix(field.ident, prefix.as_deref());
+                quote_spanned! {span=>
+                    let prefix = format!("{}{}", pre.unwrap_or_default(), #prefix);
+                    let select = <#ty as sea_orm::PartialModelTrait>::select_cols_nested(
+                        select, Some(&prefix), #alias
                     );
-                )
-            }
-            ColumnAs::Skip(_) => quote!(),
-        });
-
-        quote! {
-            #[automatically_derived]
-            impl sea_orm::PartialModelTrait for #ident {
-                fn select_cols_nested<S: sea_orm::QuerySelect>(#select: S, #pre: Option<&str>, #nested_alias: Option<&'static str>) -> S {
-                    #(#select_col_code_gen)*
-                    #select
                 }
             }
+            ColumnAs::Skip => TokenStream::new(),
         }
     }
 }
 
-pub fn expand_derive_partial_model(input: syn::DeriveInput) -> syn::Result<TokenStream> {
-    let ident_span = input.ident.span();
+impl<'a> TryFrom<&'a DeriveInput> for DerivePartialModel<'a> {
+    type Error = syn::Error;
 
-    match DerivePartialModel::new(input) {
-        Ok(partial_model) => partial_model.expand(),
-        Err(Error::NotSupportGeneric(span)) => Ok(quote_spanned! {
-            span => compile_error!("you can only derive `DerivePartialModel` on concrete struct");
-        }),
-        Err(Error::OverlappingAttributes(span)) => Ok(quote_spanned! {
-            span => compile_error!("you can only use one of `from_col`, `from_expr`, `nested`");
-        }),
-        Err(Error::EntityNotSpecified) => Ok(quote_spanned! {
-            ident_span => compile_error!("you need specific which entity you are using")
-        }),
-        Err(Error::InputNotStruct) => Ok(quote_spanned! {
-            ident_span => compile_error!("you can only derive `DerivePartialModel` on named struct");
-        }),
-        Err(Error::Syn(err)) => Err(err),
+    fn try_from(input: &'a DeriveInput) -> syn::Result<Self> {
+        if !input.generics.params.is_empty() {
+            return Err(syn::Error::new(
+                input.generics.params.span(),
+                "you can only derive `DerivePartialModel` on concrete struct",
+            ));
+        }
+
+        let syn::Data::Struct(syn::DataStruct {
+            fields: syn::Fields::Named(syn::FieldsNamed { named, .. }),
+            ..
+        }) = &input.data
+        else {
+            return Err(syn::Error::new(
+                input.ident.span(),
+                "you can only derive `DerivePartialModel` on named struct",
+            ));
+        };
+
+        let attrs = PartialModelAttrs::try_from(input.attrs.as_slice())?;
+        let fields = named
+            .iter()
+            .map(PartialModelField::try_from)
+            .collect::<syn::Result<Vec<_>>>()?;
+        let model = Self {
+            ident: &input.ident,
+            attrs,
+            fields,
+        };
+
+        if model.attrs.entity.is_none() && model.requires_entity() {
+            return Err(syn::Error::new(
+                input.ident.span(),
+                "you need specific which entity you are using",
+            ));
+        }
+
+        check_nested_prefixes(
+            model
+                .fields
+                .iter()
+                .filter_map(|parsed| match &parsed.column_as {
+                    ColumnAs::Nested {
+                        field,
+                        prefix: Some(prefix),
+                        ..
+                    } => Some((*field, prefix.as_str())),
+                    _ => None,
+                }),
+        )?;
+
+        Ok(model)
+    }
+}
+
+impl ToTokens for DerivePartialModel<'_> {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        let Self {
+            ident,
+            attrs,
+            fields,
+        } = self;
+        let span = Span::mixed_site();
+        let columns = fields.iter().map(|field| self.select_column(field));
+
+        tokens.extend(quote_spanned! {span=>
+            #[automatically_derived]
+            impl sea_orm::PartialModelTrait for #ident {
+                fn select_cols_nested<S: sea_orm::QuerySelect>(
+                    select: S,
+                    pre: Option<&str>,
+                    nested_alias: Option<&'static str>,
+                ) -> S {
+                    #(#columns)*
+                    select
+                }
+            }
+        });
+
+        if attrs.from_query_result {
+            DeriveFromQueryResult {
+                ident,
+                generics: &Default::default(),
+                fields: fields.iter().map(FromQueryResultField::from).collect(),
+            }
+            .to_tokens(tokens);
+        }
+
+        if attrs.into_active_model {
+            let entity = attrs
+                .entity
+                .as_ref()
+                .expect("into_active_model requires an entity");
+            DeriveIntoActiveModel {
+                ident,
+                active_model: Some(ActiveModelType::FromEntity(entity)),
+                fields: fields
+                    .iter()
+                    .filter_map(|field| match field.column_as {
+                        ColumnAs::Col(_) | ColumnAs::Expr(_) => Some(IntoActiveModelField {
+                            source: field.ident,
+                            target: None,
+                            default: None,
+                        }),
+                        ColumnAs::Nested { .. } | ColumnAs::Skip => None,
+                    })
+                    .collect(),
+                set_fields: Vec::new(),
+                exhaustive: false,
+            }
+            .to_tokens(tokens);
+        }
     }
 }
 
 #[cfg(test)]
 mod test {
-    use quote::format_ident;
-    use syn::{DeriveInput, Type, parse_str};
-
-    use crate::derives::partial_model::ColumnAs;
-
-    use super::DerivePartialModel;
-
-    type StdResult<T> = Result<T, Box<dyn std::error::Error>>;
-
-    const CODE_SNIPPET_1: &str = r#"
-        #[sea_orm(entity = "Entity")]
-        struct PartialModel {
-            default_field: i32,
-            #[sea_orm(from_col = "bar")]
-            alias_field: i32,
-            #[sea_orm(from_expr = "Expr::val(1).add(1)")]
-            expr_field : i32
-        }
-        "#;
+    use super::{ColumnAs, DerivePartialModel, PartialModelField};
+    use syn::{DeriveInput, Field, parse_quote};
 
     #[test]
-    fn test_load_macro_input_1() -> StdResult<()> {
-        let input = parse_str::<DeriveInput>(CODE_SNIPPET_1)?;
+    fn duplicate_or_conflicting_field_mappings_are_rejected() {
+        let fields: &[Field] = &[
+            parse_quote!(#[sea_orm(from_col = "a")] #[sea_orm(from_col = "b")] name: String),
+            parse_quote!(#[sea_orm(nested, alias = "a", alias = "b")] person: Person),
+            parse_quote!(#[sea_orm(skip, skip)] name: String),
+            parse_quote!(#[sea_orm(skip, from_col = "first")] name: String),
+            parse_quote!(#[sea_orm(from_expr = "1", skip)] count: i32),
+            parse_quote!(#[sea_orm(nested)] #[sea_orm(skip)] person: Person),
+        ];
+        for field in fields {
+            assert!(PartialModelField::try_from(field).is_err(), "{field:?}");
+        }
+    }
 
-        let middle = DerivePartialModel::new(input).unwrap();
-        assert_eq!(middle.entity, Some(parse_str::<Type>("Entity").unwrap()));
-        assert_eq!(middle.ident, format_ident!("PartialModel"));
-        assert_eq!(middle.fields.len(), 3);
-        assert_eq!(
-            middle.fields[0],
-            ColumnAs::Col {
-                col: None,
-                field: format_ident!("default_field")
-            }
-        );
-        assert_eq!(
-            middle.fields[1],
-            ColumnAs::Col {
-                col: Some(format_ident!("Bar")),
-                field: format_ident!("alias_field"),
+    #[test]
+    fn invalid_mappings_cannot_fall_back_to_the_field_name() {
+        let fields: &[Field] = &[
+            parse_quote!(#[sea_orm(from_col = "")] name: String),
+            parse_quote!(#[sea_orm(skip, from_col =)] name: String),
+        ];
+        for field in fields {
+            assert!(PartialModelField::try_from(field).is_err(), "{field:?}");
+        }
+    }
+
+    #[test]
+    fn duplicate_model_attributes_are_rejected() {
+        let inputs: &[DeriveInput] = &[
+            parse_quote!(
+                #[sea_orm(entity = "A", entity = "B")]
+                struct Row {}
+            ),
+            parse_quote!(
+                #[sea_orm(alias = "a")]
+                #[sea_orm(alias = "b")]
+                struct Row {}
+            ),
+            parse_quote!(
+                #[sea_orm(from_query_result = "false", from_query_result)]
+                struct Row {}
+            ),
+            parse_quote! {
+                #[sea_orm(entity = "A", into_active_model, into_active_model)]
+                struct Row {}
             },
-        );
-        assert_eq!(
-            middle.fields[2],
-            ColumnAs::Expr {
-                expr: syn::parse_str("Expr::val(1).add(1)").unwrap(),
-                field: format_ident!("expr_field"),
-            }
-        );
-        assert_eq!(middle.from_query_result, true);
-
-        Ok(())
-    }
-
-    const CODE_SNIPPET_2: &str = r#"
-        #[sea_orm(entity = "MyEntity", from_query_result = "false")]
-        struct PartialModel {
-            default_field: i32,
+        ];
+        for input in inputs {
+            assert!(DerivePartialModel::try_from(input).is_err(), "{input:?}");
         }
-        "#;
+    }
 
     #[test]
-    fn test_load_macro_input_2() -> StdResult<()> {
-        let input = parse_str::<DeriveInput>(CODE_SNIPPET_2)?;
-
-        let middle = DerivePartialModel::new(input).unwrap();
-        assert_eq!(middle.entity, Some(parse_str::<Type>("MyEntity").unwrap()));
-        assert_eq!(middle.ident, format_ident!("PartialModel"));
-        assert_eq!(middle.fields.len(), 1);
-        assert_eq!(
-            middle.fields[0],
-            ColumnAs::Col {
-                col: None,
-                field: format_ident!("default_field")
-            }
-        );
-        assert_eq!(middle.from_query_result, false);
-
-        Ok(())
-    }
-
-    const CODE_SNIPPET_3: &str = r#"
-        struct PartialModel {
-            #[sea_orm(nested(prefix = "mgr_"))]
-            manager: Person,
-            #[sea_orm(nested(prefix = "csh_"))]
-            cashier: Person,
+    fn nested_alias_is_independent_of_attribute_order() {
+        let before: Field = parse_quote! {
+            #[sea_orm(alias = "manager", nested(prefix = ""))]
+            manager: Person
+        };
+        let after: Field = parse_quote! {
+            #[sea_orm(nested)]
+            #[sea_orm(alias = "manager")]
+            manager: Person
+        };
+        for field in [&before, &after] {
+            let parsed = PartialModelField::try_from(field).unwrap();
+            assert_eq!(
+                parsed.column_as,
+                ColumnAs::Nested {
+                    field,
+                    alias: Some("manager".to_string()),
+                    prefix: None,
+                }
+            );
         }
-        "#;
+    }
 
     #[test]
-    fn test_load_macro_input_3() -> StdResult<()> {
-        let input = parse_str::<DeriveInput>(CODE_SNIPPET_3)?;
-        let middle = DerivePartialModel::new(input).unwrap();
-        assert_eq!(middle.fields.len(), 2);
-        assert_eq!(
-            middle.fields[0],
-            ColumnAs::Nested {
-                typ: parse_str("Person").unwrap(),
-                field: format_ident!("manager"),
-                alias: None,
-                prefix: Some("mgr_".to_string()),
+    fn from_query_result_can_be_disabled() {
+        let input: DeriveInput = parse_quote! {
+            #[sea_orm(entity = "MyEntity", from_query_result = "false")]
+            struct PartialModel {
+                id: i32,
             }
-        );
-        assert_eq!(
-            middle.fields[1],
-            ColumnAs::Nested {
-                typ: parse_str("Person").unwrap(),
-                field: format_ident!("cashier"),
-                alias: None,
-                prefix: Some("csh_".to_string()),
-            }
-        );
-        assert_eq!(middle.from_query_result, true);
-        Ok(())
+        };
+        let model = DerivePartialModel::try_from(&input).unwrap();
+        assert!(!model.attrs.from_query_result);
     }
 
-    const CODE_SNIPPET_4: &str = r#"
-        struct PartialModel {
-            #[sea_orm(nested(prefix = "x_"))]
-            manager: Person,
-            #[sea_orm(nested(prefix = "x_"))]
-            cashier: Person,
+    #[test]
+    fn nested_fields_keep_their_explicit_prefixes_without_aliases() {
+        let input: DeriveInput = parse_quote! {
+            struct PartialModel {
+                #[sea_orm(nested(prefix = "mgr_"))]
+                manager: Person,
+                #[sea_orm(nested(prefix = "csh_"))]
+                cashier: Person,
+            }
+        };
+        let model = DerivePartialModel::try_from(&input).unwrap();
+        assert_eq!(model.fields.len(), 2);
+        for (field, expected) in model.fields.iter().zip(["mgr_", "csh_"]) {
+            assert!(matches!(
+                &field.column_as,
+                ColumnAs::Nested { alias: None, prefix: Some(prefix), .. } if prefix == expected
+            ));
         }
-        "#;
+    }
 
     #[test]
     fn test_duplicate_prefix_error() {
-        let input: DeriveInput = parse_str(CODE_SNIPPET_4).unwrap();
-        assert!(DerivePartialModel::new(input).is_err());
+        let input: DeriveInput = parse_quote! {
+            struct PartialModel {
+                #[sea_orm(nested(prefix = "x_"))]
+                manager: Person,
+                #[sea_orm(nested(prefix = "x_"))]
+                cashier: Person,
+            }
+        };
+        assert!(DerivePartialModel::try_from(&input).is_err());
     }
 
-    const CODE_SNIPPET_5: &str = r#"
-        struct PartialModel {
-            #[sea_orm(nested)]
-            manager: Person,
-            #[sea_orm(nested)]
-            cashier: Person,
-        }
-        "#;
-
     #[test]
-    fn test_duplicate_nested_without_prefix_is_accepted() -> StdResult<()> {
-        let input = parse_str::<DeriveInput>(CODE_SNIPPET_5)?;
-        let middle = DerivePartialModel::new(input).unwrap();
-        assert_eq!(middle.fields.len(), 2);
-        assert_eq!(
-            middle.fields[0],
-            ColumnAs::Nested {
-                typ: parse_str("Person").unwrap(),
-                field: format_ident!("manager"),
-                alias: None,
-                prefix: None,
+    fn test_duplicate_nested_without_prefix_is_accepted() {
+        let input: DeriveInput = parse_quote! {
+            struct PartialModel {
+                #[sea_orm(nested)]
+                manager: Person,
+                #[sea_orm(nested)]
+                cashier: Person,
             }
-        );
-        assert_eq!(
-            middle.fields[1],
-            ColumnAs::Nested {
-                typ: parse_str("Person").unwrap(),
-                field: format_ident!("cashier"),
-                alias: None,
-                prefix: None,
-            }
-        );
-        Ok(())
+        };
+        assert!(DerivePartialModel::try_from(&input).is_ok());
     }
 }
