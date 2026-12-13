@@ -12,9 +12,9 @@ define_attrs! {
     }
 }
 
-struct ColumnVariant<'a> {
-    ident: &'a Ident,
-    column_name: Option<String>,
+pub(super) struct ColumnVariant<'a> {
+    pub(super) ident: &'a Ident,
+    pub(super) column_name: Option<String>,
 }
 
 impl<'a> TryFrom<&'a Variant> for ColumnVariant<'a> {
@@ -110,8 +110,8 @@ impl ToTokens for ColumnIdenImpl<'_> {
 
 /// Derive a Column name for an enum type
 pub(super) struct ColumnIden<'a> {
-    ident: &'a Ident,
-    variants: Vec<ColumnVariant<'a>>,
+    pub(super) ident: &'a Ident,
+    pub(super) variants: Vec<ColumnVariant<'a>>,
 }
 
 impl<'a> ColumnIden<'a> {
