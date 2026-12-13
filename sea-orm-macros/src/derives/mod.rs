@@ -40,7 +40,7 @@ pub(crate) use derive_iden::DeriveIden;
 pub use entity::*;
 pub use entity_model::*;
 pub use from_query_result::*;
-pub use into_active_model::*;
+pub(crate) use into_active_model::DeriveIntoActiveModel;
 pub use migration::*;
 pub use model::*;
 pub use model_ex::*;

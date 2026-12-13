@@ -10,7 +10,7 @@ use syn::{
 use super::from_query_result::{
     DeriveFromQueryResult, FromQueryResultItem, ItemType as FqrItemType,
 };
-use super::into_active_model::{DeriveIntoActiveModel, IntoActiveModelField};
+use super::into_active_model::{ActiveModelType, DeriveIntoActiveModel, IntoActiveModelField};
 use super::util::GetMeta;
 
 #[derive(Debug)]
@@ -46,7 +46,6 @@ enum ColumnAs {
 
 struct DerivePartialModel {
     entity: Option<syn::Type>,
-    active_model: Option<syn::Type>,
     model_alias: Option<String>,
     ident: syn::Ident,
     fields: Vec<ColumnAs>,
@@ -69,8 +68,6 @@ impl DerivePartialModel {
         };
 
         let mut entity = None;
-        let mut entity_string = String::new();
-        let mut active_model = None;
         let mut model_alias = None;
         let mut from_query_result = true;
         let mut into_active_model = false;
@@ -84,7 +81,6 @@ impl DerivePartialModel {
                 for meta in list {
                     if let Some(s) = meta.get_as_kv("entity") {
                         entity = Some(syn::parse_str::<syn::Type>(&s).map_err(Error::Syn)?);
-                        entity_string = s;
                     } else if let Some(s) = meta.get_as_kv("alias") {
                         model_alias = Some(s);
                     } else if let Some(s) = meta.get_as_kv("from_query_result") {
@@ -98,13 +94,8 @@ impl DerivePartialModel {
             }
         }
 
-        if into_active_model {
-            active_model = Some(
-                syn::parse_str::<syn::Type>(&format!(
-                    "<{entity_string} as EntityTrait>::ActiveModel"
-                ))
-                .map_err(Error::Syn)?,
-            );
+        if into_active_model && entity.is_none() {
+            return Err(Error::EntityNotSpecified);
         }
 
         let mut column_as_list = Vec::with_capacity(fields.len());
@@ -219,7 +210,6 @@ impl DerivePartialModel {
 
         Ok(Self {
             entity,
-            active_model,
             model_alias,
             ident: input.ident,
             fields: column_as_list,
@@ -262,34 +252,29 @@ impl DerivePartialModel {
             quote!()
         };
 
-        let impl_into_active_model = if self.into_active_model {
-            DeriveIntoActiveModel {
-                ident: self.ident.clone(),
-                active_model: self.active_model.clone(),
-                fields: self
-                    .fields
-                    .iter()
-                    .filter_map(|col_as| {
-                        match col_as {
-                            ColumnAs::Col { field, .. } => Some(field),
-                            ColumnAs::Expr { field, .. } => Some(field),
-                            ColumnAs::Nested { .. } => None,
-                            ColumnAs::Skip(_) => None,
-                        }
-                        .map(|f| IntoActiveModelField {
-                            source: f.clone(),
-                            target: f.clone(),
-                            default: None,
-                        })
+        let impl_into_active_model = self.into_active_model.then(|| DeriveIntoActiveModel {
+            ident: &self.ident,
+            active_model: self.entity.as_ref().map(ActiveModelType::FromEntity),
+            fields: self
+                .fields
+                .iter()
+                .filter_map(|col_as| {
+                    match col_as {
+                        ColumnAs::Col { field, .. } => Some(field),
+                        ColumnAs::Expr { field, .. } => Some(field),
+                        ColumnAs::Nested { .. } => None,
+                        ColumnAs::Skip(_) => None,
+                    }
+                    .map(|f| IntoActiveModelField {
+                        source: f,
+                        target: None,
+                        default: None,
                     })
-                    .collect(),
-                set_fields: Vec::new(),
-                exhaustive: false,
-            }
-            .impl_into_active_model()
-        } else {
-            quote!()
-        };
+                })
+                .collect(),
+            set_fields: Vec::new(),
+            exhaustive: false,
+        });
 
         Ok(quote! {
             #impl_partial_model
