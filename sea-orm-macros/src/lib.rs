@@ -1264,10 +1264,11 @@ pub fn derive_value_type(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(DeriveDisplay, attributes(sea_orm))]
 pub fn derive_active_enum_display(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    match derives::expand_derive_active_enum_display(input) {
-        Ok(ts) => ts.into(),
-        Err(e) => e.to_compile_error().into(),
+    match derives::Display::try_from(&input) {
+        Ok(display) => display.to_token_stream(),
+        Err(err) => err.to_compile_error(),
     }
+    .into()
 }
 
 /// The DeriveIden derive macro will implement `sea_orm::Iden` for simplify Iden implementation.

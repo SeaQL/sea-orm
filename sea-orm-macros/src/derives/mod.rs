@@ -30,7 +30,7 @@ mod value_type;
 mod value_type_match;
 
 pub(crate) use active_enum::DeriveActiveEnum;
-pub use active_enum_display::*;
+pub(crate) use active_enum_display::Display;
 pub use active_model::*;
 pub use active_model_behavior::*;
 pub use active_model_ex::*;
