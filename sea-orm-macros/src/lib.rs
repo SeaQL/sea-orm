@@ -679,17 +679,26 @@ pub fn derive_active_enum(input: TokenStream) -> TokenStream {
     .into()
 }
 
-/// Convert a query result into the corresponding Model.
+/// Derives `FromQueryResult` for a struct with named fields.
+///
+/// By default, each field reads the column with the same name from the query result.
+/// Use field attributes to match the column names returned by your query.
 ///
 /// ### Attributes
 ///
-/// - `skip`: will not try to pull this field from the query result. And set it to the default value of the type.
-/// - `nested`: allows nesting models. can be any type that implements `FromQueryResult`. supports `nested(prefix = "...")` to set an explicit column prefix.
-/// - `alias` / `from_alias`: get the value from this column alias
+/// Choose at most one mapping per field. `alias` and `from_alias` are synonyms.
 ///
-/// ### Usage
+/// - `alias = "name"` or `from_alias = "name"` reads the column named `name`.
+/// - `skip` uses `Default::default()` for the field without reading a column.
+/// - `nested` reads a value of a type that implements `FromQueryResult` from the same row.
+///   The nested type inherits the current column prefix.
+/// - `nested(prefix = "reviewer_")` appends `reviewer_` to the current prefix before reading the nested fields.
+///   Specify `prefix` at most once per nested field.
 ///
-/// For more complete examples, please refer to https://github.com/SeaQL/sea-orm/blob/master/tests/from_query_result_tests.rs
+/// ### Reading a joined row
+///
+/// In this example, the query returns `id`, `name`, `bakery_id`, and `bakery_name`.
+/// The aliases on `CakeBakery` distinguish its columns from those of `Cake`.
 ///
 /// ```
 /// use sea_orm::{FromQueryResult, entity::prelude::*};
@@ -713,30 +722,39 @@ pub fn derive_active_enum(input: TokenStream) -> TokenStream {
 /// }
 /// ```
 ///
-/// You can compose this with regular Models, if there's no column collision:
+/// ### Reading two fields of the same type
 ///
-/// ```ignore
+/// Use distinct prefixes when the same nested type appears more than once.
+/// Here, `baker.id` reads `id` and `reviewer.id` reads `reviewer_id`.
+/// You can also use an entity's `Model` as the nested type.
+///
+/// ```
+/// use sea_orm::FromQueryResult;
+///
 /// #[derive(FromQueryResult)]
-/// struct CakePlain {
+/// struct Baker {
 ///     id: i32,
-///     name: String,
-///     price: Decimal,
+/// }
+///
+/// #[derive(FromQueryResult)]
+/// struct CakeReview {
 ///     #[sea_orm(nested)]
-///     baker: Option<cakes_bakers::Model>,
-///     // prefix is optional, useful when multiple fields share the same type
+///     baker: Baker,
 ///     #[sea_orm(nested(prefix = "reviewer_"))]
-///     reviewer: Option<cakes_bakers::Model>,
+///     reviewer: Baker,
 /// }
 /// ```
+///
+/// For more examples, see the [`FromQueryResult` integration tests](https://github.com/SeaQL/sea-orm/blob/master/tests/from_query_result_tests.rs).
 #[cfg(feature = "derive")]
 #[proc_macro_derive(FromQueryResult, attributes(sea_orm))]
 pub fn derive_from_query_result(input: TokenStream) -> TokenStream {
-    let derive_input = parse_macro_input!(input);
-
-    match derives::expand_derive_from_query_result(derive_input) {
-        Ok(token_stream) => token_stream.into(),
-        Err(e) => e.to_compile_error().into(),
+    let input = parse_macro_input!(input as DeriveInput);
+    match derives::DeriveFromQueryResult::try_from(&input) {
+        Ok(result) => result.to_token_stream(),
+        Err(err) => err.to_compile_error(),
     }
+    .into()
 }
 
 /// The DeriveRelation derive macro will implement RelationTrait for Relation.

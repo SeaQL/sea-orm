@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, hash_map::Entry};
 
 use heck::ToUpperCamelCase;
@@ -7,9 +8,7 @@ use syn::{
     Expr, Ident, Meta, Type, ext::IdentExt, punctuated::Punctuated, spanned::Spanned, token::Comma,
 };
 
-use super::from_query_result::{
-    DeriveFromQueryResult, FromQueryResultItem, ItemType as FqrItemType,
-};
+use super::from_query_result::{DeriveFromQueryResult, FieldKind, FromQueryResultField};
 use super::into_active_model::{ActiveModelType, DeriveIntoActiveModel, IntoActiveModelField};
 use super::util::GetMeta;
 
@@ -42,6 +41,13 @@ enum ColumnAs {
         prefix: Option<String>,
     },
     Skip(syn::Ident),
+}
+
+fn nested_prefix<'a>(field: &Ident, prefix: Option<&'a str>) -> Cow<'a, str> {
+    match prefix {
+        Some(prefix) => Cow::Borrowed(prefix),
+        None => Cow::Owned(format!("{}_", field.unraw())),
+    }
 }
 
 struct DerivePartialModel {
@@ -221,36 +227,30 @@ impl DerivePartialModel {
     fn expand(&self) -> syn::Result<TokenStream> {
         let impl_partial_model = self.impl_partial_model();
 
-        let impl_from_query_result = if self.from_query_result {
-            DeriveFromQueryResult {
-                ident: self.ident.clone(),
-                generics: Default::default(),
-                fields: self
-                    .fields
-                    .iter()
-                    .map(|col_as| FromQueryResultItem {
-                        typ: match col_as {
-                            ColumnAs::Nested { prefix, .. } => FqrItemType::Nested {
-                                prefix: prefix.clone(),
-                            },
-                            ColumnAs::Skip(_) => FqrItemType::Skip,
-                            _ => FqrItemType::Flat,
-                        },
-                        ident: match col_as {
-                            ColumnAs::Col { field, .. } => field,
-                            ColumnAs::Expr { field, .. } => field,
-                            ColumnAs::Nested { field, .. } => field,
-                            ColumnAs::Skip(field) => field,
+        let generics = Default::default();
+        let impl_from_query_result = self.from_query_result.then(|| DeriveFromQueryResult {
+            ident: &self.ident,
+            generics: &generics,
+            fields: self
+                .fields
+                .iter()
+                .map(|column| {
+                    let (ident, kind) = match column {
+                        ColumnAs::Col { field, .. } | ColumnAs::Expr { field, .. } => {
+                            (field, FieldKind::Column { alias: None })
                         }
-                        .to_owned(),
-                        alias: None,
-                    })
-                    .collect(),
-            }
-            .impl_from_query_result(true)
-        } else {
-            quote!()
-        };
+                        ColumnAs::Nested { field, prefix, .. } => (
+                            field,
+                            FieldKind::Nested {
+                                prefix: Some(nested_prefix(field, prefix.as_deref())),
+                            },
+                        ),
+                        ColumnAs::Skip(field) => (field, FieldKind::Skip),
+                    };
+                    FromQueryResultField { ident, kind }
+                })
+                .collect(),
+        });
 
         let impl_into_active_model = self.into_active_model.then(|| DeriveIntoActiveModel {
             ident: &self.ident,
