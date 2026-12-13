@@ -297,12 +297,12 @@ pub fn derive_active_model_ex(input: TokenStream) -> TokenStream {
 #[cfg(feature = "derive")]
 #[proc_macro_derive(DerivePrimaryKey, attributes(sea_orm))]
 pub fn derive_primary_key(input: TokenStream) -> TokenStream {
-    let DeriveInput { ident, data, .. } = parse_macro_input!(input);
-
-    match derives::expand_derive_primary_key(&ident, &data) {
-        Ok(ts) => ts.into(),
-        Err(e) => e.to_compile_error().into(),
+    let input = parse_macro_input!(input as DeriveInput);
+    match derives::DerivePrimaryKey::try_from(&input) {
+        Ok(primary_key) => primary_key.to_token_stream(),
+        Err(err) => err.to_compile_error(),
     }
+    .into()
 }
 
 /// The DeriveColumn derive macro will implement [ColumnTrait] for Columns.

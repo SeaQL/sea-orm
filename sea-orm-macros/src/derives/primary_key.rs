@@ -1,60 +1,65 @@
 use super::column::ColumnIden;
 use proc_macro2::{Ident, TokenStream};
-use quote::{quote, quote_spanned};
-use syn::{Data, DataEnum, Fields, Variant};
+use quote::{ToTokens, quote};
+use syn::{Data, DeriveInput};
 
-fn impl_primary_key_to_column(ident: &Ident, data: &DataEnum) -> TokenStream {
-    let variants = &data.variants;
-    if variants.is_empty() {
-        return quote_spanned! {
-            ident.span() => compile_error!("Entity must have a primary key column. See <https://github.com/SeaQL/sea-orm/issues/485> for details.");
+pub(crate) struct DerivePrimaryKey<'a>(ColumnIden<'a>);
+
+impl<'a> TryFrom<&'a DeriveInput> for DerivePrimaryKey<'a> {
+    type Error = syn::Error;
+
+    fn try_from(input: &'a DeriveInput) -> syn::Result<Self> {
+        let ident = &input.ident;
+        let Data::Enum(data) = &input.data else {
+            return Err(syn::Error::new(
+                ident.span(),
+                "you can only derive DerivePrimaryKey on enums",
+            ));
         };
-    }
-
-    let variant: Vec<TokenStream> = variants
-        .iter()
-        .map(|Variant { ident, fields, .. }| match fields {
-            Fields::Named(_) => quote! { #ident{..} },
-            Fields::Unnamed(_) => quote! { #ident(..) },
-            Fields::Unit => quote! { #ident },
-        })
-        .collect();
-
-    quote!(
-        #[automatically_derived]
-        impl sea_orm::PrimaryKeyToColumn for #ident {
-            type Column = Column;
-
-            fn into_column(self) -> Self::Column {
-                match self {
-                    #(Self::#variant => Self::Column::#variant,)*
-                }
-            }
-
-            fn from_column(col: Self::Column) -> Option<Self> {
-                match col {
-                    #(Self::Column::#variant => Some(Self::#variant),)*
-                    _ => None,
-                }
-            }
+        if data.variants.is_empty() {
+            return Err(syn::Error::new(
+                ident.span(),
+                "Entity must have a primary key column. See <https://github.com/SeaQL/sea-orm/issues/485> for details.",
+            ));
         }
-    )
+
+        Ok(Self(ColumnIden::new(ident, data)?))
+    }
 }
 
-/// Method to derive a Primary Key for a Model using the [PrimaryKeyTrait](sea_orm::PrimaryKeyTrait)
-pub fn expand_derive_primary_key(ident: &Ident, data: &Data) -> syn::Result<TokenStream> {
-    let Data::Enum(data) = data else {
-        return Err(syn::Error::new(
-            ident.span(),
-            "you can only derive DerivePrimaryKey on enums",
-        ));
-    };
-    let impl_primary_key_to_column = impl_primary_key_to_column(ident, data);
-    let impl_iden = ColumnIden::new(ident, data)?;
+impl<'a> DerivePrimaryKey<'a> {
+    fn variant_idents(&self) -> impl Iterator<Item = &'a Ident> {
+        self.0.variants.iter().map(|variant| variant.ident)
+    }
+}
 
-    Ok(quote!(
-        #impl_primary_key_to_column
+impl ToTokens for DerivePrimaryKey<'_> {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        let Self(iden) = self;
+        let ident = iden.ident;
+        let primary_key = self.variant_idents();
+        let column = self.variant_idents();
 
-        #impl_iden
-    ))
+        tokens.extend(quote! {
+            #[automatically_derived]
+            impl sea_orm::PrimaryKeyToColumn for #ident {
+                type Column = Column;
+
+                fn into_column(self) -> Self::Column {
+                    match self {
+                        #(Self::#primary_key { .. } => Self::Column::#primary_key,)*
+                    }
+                }
+
+                fn from_column(col: Self::Column) -> Option<Self> {
+                    match col {
+                        #(Self::Column::#column { .. } => Some(Self::#column),)*
+                        _ => None,
+                    }
+                }
+            }
+
+            #iden
+        });
+    }
 }

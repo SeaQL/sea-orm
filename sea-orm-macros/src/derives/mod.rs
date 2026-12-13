@@ -45,7 +45,7 @@ pub use migration::*;
 pub use model::*;
 pub use model_ex::*;
 pub use partial_model::*;
-pub use primary_key::*;
+pub(crate) use primary_key::DerivePrimaryKey;
 pub use related_entity::*;
 pub use relation::*;
 pub use try_getable_from_json::*;
