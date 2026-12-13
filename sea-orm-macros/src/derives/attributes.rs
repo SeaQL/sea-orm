@@ -33,6 +33,18 @@ pub(super) fn parse_meta(meta: ParseNestedMeta<'_>) -> syn::Result<Meta> {
     }))
 }
 
+pub(super) fn require_lit_str(meta: &Meta) -> syn::Result<&LitStr> {
+    let value = &meta.require_name_value()?.value;
+    let syn::Expr::Lit(syn::ExprLit {
+        lit: syn::Lit::Str(lit),
+        ..
+    }) = value
+    else {
+        return Err(syn::Error::new_spanned(value, "expected a string literal"));
+    };
+    Ok(lit)
+}
+
 pub(super) fn parse_attr_value<T: Parse>(
     key: impl std::fmt::Display,
     value: &LitStr,
