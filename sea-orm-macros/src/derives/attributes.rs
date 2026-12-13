@@ -1,3 +1,58 @@
+use syn::{Attribute, meta::ParseNestedMeta};
+
+pub(super) fn parse_attrs(
+    attrs: &[Attribute],
+    namespace: &str,
+    mut parse: impl FnMut(ParseNestedMeta<'_>) -> syn::Result<()>,
+) -> syn::Result<()> {
+    for attr in attrs {
+        if attr.path().is_ident(namespace) {
+            attr.parse_nested_meta(&mut parse)?;
+        }
+    }
+    Ok(())
+}
+
+macro_rules! define_attrs {
+    (
+        #[attrs($namespace:ident)]
+        struct $name:ident {
+            $($field:ident: $ty:ty $(= $default:ident)?),* $(,)?
+        }
+    ) => {
+        struct $name {
+            $($field: $ty,)*
+        }
+
+        impl TryFrom<&[syn::Attribute]> for $name {
+            type Error = syn::Error;
+
+            fn try_from(attrs: &[syn::Attribute]) -> syn::Result<Self> {
+                $(let mut $field = None;)*
+
+                $crate::derives::attributes::parse_attrs(attrs, stringify!($namespace), |meta| {
+                    $(
+                        if meta.path.is_ident(stringify!($field)) {
+                            if $field.is_some() {
+                                return Err(meta.error(concat!("duplicate `", stringify!($field), "` attribute")));
+                            }
+                            $field = Some(meta.value()?.parse()?);
+                            return Ok(());
+                        }
+                    )*
+                    Err(meta.error("unknown attribute"))
+                })?;
+
+                Ok(Self {
+                    $($field: $field$(.unwrap_or_else(|| quote::format_ident!(stringify!($default))))?,)*
+                })
+            }
+        }
+    };
+}
+
+pub(super) use define_attrs;
+
 pub mod derive_attr {
     use bae::FromAttributes;
 

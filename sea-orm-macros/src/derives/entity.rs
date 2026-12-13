@@ -1,9 +1,9 @@
 use std::iter::FromIterator;
 
 use proc_macro2::TokenStream;
-use quote::{format_ident, quote};
+use quote::{ToTokens, format_ident, quote};
 
-use super::{attributes::derive_attr, impl_iden_for_unit_struct};
+use super::{attributes::derive_attr, derive_iden::UnitStructIden};
 
 struct DeriveEntity {
     column_ident: syn::Ident,
@@ -135,7 +135,11 @@ impl DeriveEntity {
         let ident = &self.ident;
 
         match &self.table_name {
-            Some(table_name) => impl_iden_for_unit_struct(ident, &table_name.value()),
+            Some(table_name) => UnitStructIden {
+                ident,
+                name: table_name.value(),
+            }
+            .into_token_stream(),
             None => quote!(
                 #[automatically_derived]
                 impl sea_orm::Iden for #ident {
