@@ -1,22 +1,14 @@
-use super::impl_iden;
+use super::column::ColumnIden;
 use proc_macro2::{Ident, TokenStream};
 use quote::{quote, quote_spanned};
 use syn::{Data, DataEnum, Fields, Variant};
 
-fn impl_primary_key_to_column(ident: &Ident, data: &Data) -> syn::Result<TokenStream> {
-    let variants = match data {
-        syn::Data::Enum(DataEnum { variants, .. }) => variants,
-        _ => {
-            return Ok(quote_spanned! {
-                ident.span() => compile_error!("you can only derive DerivePrimaryKey on enums");
-            });
-        }
-    };
-
+fn impl_primary_key_to_column(ident: &Ident, data: &DataEnum) -> TokenStream {
+    let variants = &data.variants;
     if variants.is_empty() {
-        return Ok(quote_spanned! {
+        return quote_spanned! {
             ident.span() => compile_error!("Entity must have a primary key column. See <https://github.com/SeaQL/sea-orm/issues/485> for details.");
-        });
+        };
     }
 
     let variant: Vec<TokenStream> = variants
@@ -28,7 +20,7 @@ fn impl_primary_key_to_column(ident: &Ident, data: &Data) -> syn::Result<TokenSt
         })
         .collect();
 
-    Ok(quote!(
+    quote!(
         #[automatically_derived]
         impl sea_orm::PrimaryKeyToColumn for #ident {
             type Column = Column;
@@ -46,13 +38,19 @@ fn impl_primary_key_to_column(ident: &Ident, data: &Data) -> syn::Result<TokenSt
                 }
             }
         }
-    ))
+    )
 }
 
 /// Method to derive a Primary Key for a Model using the [PrimaryKeyTrait](sea_orm::PrimaryKeyTrait)
 pub fn expand_derive_primary_key(ident: &Ident, data: &Data) -> syn::Result<TokenStream> {
-    let impl_primary_key_to_column = impl_primary_key_to_column(ident, data)?;
-    let impl_iden = impl_iden(ident, data)?;
+    let Data::Enum(data) = data else {
+        return Err(syn::Error::new(
+            ident.span(),
+            "you can only derive DerivePrimaryKey on enums",
+        ));
+    };
+    let impl_primary_key_to_column = impl_primary_key_to_column(ident, data);
+    let impl_iden = ColumnIden::new(ident, data)?;
 
     Ok(quote!(
         #impl_primary_key_to_column
