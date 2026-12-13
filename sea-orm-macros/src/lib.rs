@@ -89,9 +89,11 @@ pub fn raw_sql(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(DeriveEntity, attributes(sea_orm))]
 pub fn derive_entity(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    derives::expand_derive_entity(input)
-        .unwrap_or_else(Error::into_compile_error)
-        .into()
+    match derives::DeriveEntity::try_from(&input) {
+        Ok(entity) => entity.to_token_stream(),
+        Err(err) => err.to_compile_error(),
+    }
+    .into()
 }
 
 /// This derive macro is the 'almighty' macro which automatically generates
