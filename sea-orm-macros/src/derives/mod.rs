@@ -37,7 +37,7 @@ pub use active_model_ex::*;
 pub use arrow_schema::*;
 pub(crate) use column::DeriveColumn;
 pub(crate) use derive_iden::DeriveIden;
-pub use entity::*;
+pub(crate) use entity::DeriveEntity;
 pub use entity_model::*;
 pub(crate) use from_query_result::DeriveFromQueryResult;
 pub(crate) use into_active_model::DeriveIntoActiveModel;
