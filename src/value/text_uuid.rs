@@ -46,7 +46,7 @@ impl TryGetable for TextUuid {
         res: &sea_orm::QueryResult,
         index: I,
     ) -> Result<Self, sea_orm::TryGetError> {
-        let uuid_str: String = res.try_get_by(index)?;
+        let uuid_str: String = TryGetable::try_get_by(res, index)?;
         let uuid = uuid::Uuid::parse_str(&uuid_str).map_err(|e| {
             TryGetError::DbErr(DbErr::Type(format!("Failed to parse string as UUID: {e}")))
         })?;
@@ -133,5 +133,25 @@ impl From<uuid::Uuid> for TextUuid {
 impl From<TextUuid> for uuid::Uuid {
     fn from(value: TextUuid) -> Self {
         value.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{MockRow, QueryResult, QueryResultRow};
+    use std::collections::BTreeMap;
+
+    // NULL must surface as `TryGetError::Null`
+    #[test]
+    fn null_column_is_try_get_error_null() {
+        let values = BTreeMap::from([("id".to_owned(), sea_query::Value::String(None))]);
+        let res = QueryResult {
+            row: QueryResultRow::Mock(MockRow { values }),
+        };
+        assert!(matches!(
+            TextUuid::try_get_by(&res, "id"),
+            Err(TryGetError::Null(_))
+        ));
     }
 }

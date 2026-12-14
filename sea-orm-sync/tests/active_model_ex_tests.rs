@@ -882,6 +882,161 @@ fn test_belongs_to_duplicate_target() -> Result<(), DbErr> {
     Ok(())
 }
 
+mod many_to_many_duplicate_target {
+    use super::*;
+    use crate::common::blogger::user;
+
+    mod post {
+        use sea_orm::entity::prelude::*;
+
+        #[sea_orm::model]
+        #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+        #[sea_orm(table_name = "post")]
+        pub struct Model {
+            #[sea_orm(primary_key)]
+            pub id: i32,
+            pub author_id: i32,
+            #[sea_orm(belongs_to, relation_enum = "Author", from = "author_id", to = "id")]
+            pub author: BelongsTo<super::user::Entity>,
+            #[sea_orm(has_many, relation_enum = "Viewer", via = "post_view")]
+            pub viewers: HasMany<super::user::Entity>,
+            #[sea_orm(has_many, via = "post_like")]
+            pub likes: HasMany<super::user::Entity>,
+        }
+
+        impl ActiveModelBehavior for ActiveModel {}
+    }
+
+    mod post_view {
+        use sea_orm::entity::prelude::*;
+
+        #[sea_orm::model]
+        #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+        #[sea_orm(table_name = "post_view")]
+        pub struct Model {
+            #[sea_orm(primary_key, auto_increment = false)]
+            pub post_id: i32,
+            #[sea_orm(primary_key, auto_increment = false)]
+            pub user_id: i32,
+            #[sea_orm(belongs_to, from = "post_id", to = "id")]
+            pub post: BelongsTo<super::post::Entity>,
+            #[sea_orm(belongs_to, from = "user_id", to = "id")]
+            pub user: BelongsTo<super::user::Entity>,
+        }
+
+        impl ActiveModelBehavior for ActiveModel {}
+    }
+
+    mod post_like {
+        use sea_orm::entity::prelude::*;
+
+        #[sea_orm::model]
+        #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+        #[sea_orm(table_name = "post_like")]
+        pub struct Model {
+            #[sea_orm(primary_key, auto_increment = false)]
+            pub post_id: i32,
+            #[sea_orm(primary_key, auto_increment = false)]
+            pub user_id: i32,
+            #[sea_orm(belongs_to, from = "post_id", to = "id")]
+            pub post: BelongsTo<super::post::Entity>,
+            #[sea_orm(belongs_to, from = "user_id", to = "id")]
+            pub user: BelongsTo<super::user::Entity>,
+        }
+
+        impl ActiveModelBehavior for ActiveModel {}
+    }
+
+    #[sea_orm_macros::test]
+    fn writes_each_junction_independently() -> Result<(), DbErr> {
+        let ctx = TestContext::new("test_many_to_many_duplicate_target");
+        let db = &ctx.db;
+
+        db.get_schema_builder()
+            .register(user::Entity)
+            .register(post::Entity)
+            .register(post_view::Entity)
+            .register(post_like::Entity)
+            .apply(db)?;
+
+        let alice = user::ActiveModel::builder()
+            .set_name("Alice")
+            .set_email("alice@sea-ql.org")
+            .insert(db)?;
+        let bob = user::ActiveModel::builder()
+            .set_name("Bob")
+            .set_email("bob@sea-ql.org")
+            .insert(db)?;
+        let mut post = post::ActiveModel::builder()
+            .set_author(bob.clone())
+            .save(db)?;
+        let post_id = *post.id.as_ref();
+        let alice_view = post_view::Model {
+            post_id,
+            user_id: alice.id,
+        };
+        let views = post_view::Entity::find().order_by_asc(post_view::COLUMN.user_id);
+
+        post.viewers
+            .replace_all([alice.clone().into_active_model()]);
+        let mut post = post.save(db)?;
+        assert_eq!(views.clone().all(db)?, [alice_view.clone()]);
+
+        let loaded = post::Entity::load()
+            .filter_by_id(post_id)
+            .with(post::RelatedEntity::Viewer)
+            .one(db)?
+            .expect("post");
+        assert_eq!(loaded.viewers, [user::Model::from(alice)]);
+        assert!(loaded.likes.is_unloaded());
+
+        post.viewers.not_set();
+        post.viewers.append(bob.clone());
+        post.likes.append(bob.clone());
+        let mut post = post.save(db)?;
+        let bob_view = post_view::Model {
+            post_id,
+            user_id: bob.id,
+        };
+        let bob_like = post_like::Model {
+            post_id,
+            user_id: bob.id,
+        };
+        let both_views = [alice_view, bob_view.clone()];
+        assert_eq!(views.clone().all(db)?, both_views);
+        assert_eq!(post_like::Entity::find().all(db)?, [bob_like.clone()]);
+
+        let loaded = post::Entity::load()
+            .filter_by_id(post_id)
+            .with(post::RelatedEntity::User)
+            .one(db)?
+            .expect("post");
+        assert_eq!(loaded.likes, [user::Model::from(bob.clone())]);
+        assert!(loaded.viewers.is_unloaded());
+
+        post.viewers.not_set();
+        post.likes.replace_all([]);
+        let mut post = post.save(db)?;
+        assert!(post_like::Entity::find().all(db)?.is_empty());
+        assert_eq!(views.clone().all(db)?, both_views);
+
+        post.viewers.replace_all([bob.into_active_model()]);
+        let post = post.save(db)?;
+        assert_eq!(views.all(db)?, [bob_view]);
+
+        bob_like.into_active_model().insert(db)?;
+        post.delete(db)?;
+        assert!(post::Entity::find_by_id(post_id).one(db)?.is_none());
+        assert!(post_view::Entity::find().all(db)?.is_empty());
+        assert!(post_like::Entity::find().all(db)?.is_empty());
+        assert_eq!(user::Entity::find().count(db)?, 2);
+
+        ctx.delete();
+
+        Ok(())
+    }
+}
+
 mod many_to_many_junction_relations {
     use super::*;
     use crate::common::blogger::user;
