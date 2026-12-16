@@ -2,7 +2,7 @@ use heck::ToUpperCamelCase;
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::quote;
 use syn::{
-    Field, GenericArgument, LitStr, PathArguments, Type, TypePath, meta::ParseNestedMeta,
+    GenericArgument, LitStr, PathArguments, Type, TypePath, meta::ParseNestedMeta,
     punctuated::Punctuated, token::Comma,
 };
 
@@ -312,38 +312,6 @@ pub(crate) fn consume_meta(meta: ParseNestedMeta<'_>) {
     } else {
         let _ = meta.value().and_then(|v| v.parse::<syn::Expr>());
     }
-}
-
-/// Remove ignored fields and compound fields
-pub(crate) fn field_not_ignored(field: &Field) -> bool {
-    if let Type::Path(type_path) = &field.ty
-        && CompoundType::matches_type(type_path)
-    {
-        return false;
-    }
-
-    !field_ignored(field)
-}
-
-fn field_ignored(field: &Field) -> bool {
-    let mut ignored = false;
-
-    for attr in &field.attrs {
-        if !attr.path().is_ident("sea_orm") {
-            continue;
-        }
-
-        let _ = attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("ignore") {
-                ignored = true;
-            } else {
-                consume_meta(meta);
-            }
-            Ok(())
-        });
-    }
-
-    ignored
 }
 
 fn entity_generic_arg(args: &Punctuated<GenericArgument, Comma>) -> Option<TypePath> {

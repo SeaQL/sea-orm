@@ -164,18 +164,24 @@ fn expand_entity_model(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStr
     }
 
     let schema = derives::ModelSchema::try_from(input)?;
-    let active_model = derives::DeriveActiveModel::try_from(input)?;
+    #[cfg(feature = "with-json")]
+    let serde_meta = derives::SerdeMeta::new(input)?;
 
     let entity = derives::DeriveEntityModel::new(
         &schema,
         #[cfg(feature = "with-json")]
-        &active_model.serde_meta,
+        &serde_meta,
     )?;
     let model = derives::DeriveModel(&schema);
+    let active_model = derives::DeriveActiveModel {
+        schema: &schema,
+        #[cfg(feature = "with-json")]
+        serde_meta: &serde_meta,
+    };
 
     let mut ts = entity.into_token_stream();
     model.to_tokens(&mut ts);
-    ts.extend(active_model.expand());
+    active_model.to_tokens(&mut ts);
     Ok(ts)
 }
 
@@ -194,19 +200,8 @@ pub fn derive_model_ex(input: TokenStream) -> TokenStream {
 #[cfg(feature = "derive")]
 #[proc_macro_derive(DeriveActiveModelEx, attributes(sea_orm, seaography))]
 pub fn derive_active_model_ex(input: TokenStream) -> TokenStream {
-    let DeriveInput {
-        vis,
-        ident,
-        data,
-        attrs,
-        ..
-    } = parse_macro_input!(input as DeriveInput);
-
-    if ident != "ModelEx" {
-        panic!("Struct name must be ModelEx");
-    }
-
-    derives::expand_derive_active_model_ex(&vis, &ident, &data, &attrs)
+    let input = parse_macro_input!(input as DeriveInput);
+    derives::expand_derive_active_model_ex(&input)
         .unwrap_or_else(Error::into_compile_error)
         .into()
 }
@@ -458,12 +453,22 @@ pub fn derive_model(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(DeriveActiveModel, attributes(sea_orm))]
 pub fn derive_active_model(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    let expanded = derives::DeriveActiveModel::try_from(&input).map(|model| model.expand());
-
-    match expanded {
-        Ok(ts) => ts.into(),
-        Err(e) => e.to_compile_error().into(),
+    let schema = match derives::ModelSchema::try_from(&input) {
+        Ok(schema) => schema,
+        Err(error) => return error.into_compile_error().into(),
+    };
+    #[cfg(feature = "with-json")]
+    let serde_meta = match derives::SerdeMeta::new(&input) {
+        Ok(meta) => meta,
+        Err(error) => return error.into_compile_error().into(),
+    };
+    derives::DeriveActiveModel {
+        schema: &schema,
+        #[cfg(feature = "with-json")]
+        serde_meta: &serde_meta,
     }
+    .into_token_stream()
+    .into()
 }
 
 /// Derives `IntoActiveModel` for a struct with named fields.
