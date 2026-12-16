@@ -992,7 +992,7 @@ mod tests {
                         auto_increment: true,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "name".to_owned(),
@@ -1000,7 +1000,7 @@ mod tests {
                         auto_increment: false,
                         not_null: false,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                 ],
                 relations: vec![Relation {
@@ -1031,7 +1031,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "filling_id".to_owned(),
@@ -1039,7 +1039,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                 ],
                 relations: vec![
@@ -1085,7 +1085,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "filling_id".to_owned(),
@@ -1093,7 +1093,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "price".to_owned(),
@@ -1101,7 +1101,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                 ],
                 relations: vec![Relation {
@@ -1134,7 +1134,7 @@ mod tests {
                         auto_increment: true,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "name".to_owned(),
@@ -1142,7 +1142,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                 ],
                 relations: vec![],
@@ -1163,7 +1163,7 @@ mod tests {
                         auto_increment: true,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "name".to_owned(),
@@ -1171,7 +1171,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "cake_id".to_owned(),
@@ -1179,7 +1179,7 @@ mod tests {
                         auto_increment: false,
                         not_null: false,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                 ],
                 relations: vec![
@@ -1220,7 +1220,7 @@ mod tests {
                         auto_increment: true,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "_name_".to_owned(),
@@ -1228,7 +1228,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "fruitId".to_owned(),
@@ -1236,7 +1236,7 @@ mod tests {
                         auto_increment: false,
                         not_null: false,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                 ],
                 relations: vec![Relation {
@@ -1264,7 +1264,7 @@ mod tests {
                         auto_increment: true,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "testing".to_owned(),
@@ -1272,7 +1272,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "rust".to_owned(),
@@ -1280,7 +1280,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "keywords".to_owned(),
@@ -1288,7 +1288,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "type".to_owned(),
@@ -1296,7 +1296,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "typeof".to_owned(),
@@ -1304,7 +1304,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "crate".to_owned(),
@@ -1312,7 +1312,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "self".to_owned(),
@@ -1320,7 +1320,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "self_id1".to_owned(),
@@ -1328,7 +1328,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "self_id2".to_owned(),
@@ -1336,7 +1336,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "fruit_id1".to_owned(),
@@ -1344,7 +1344,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "fruit_id2".to_owned(),
@@ -1352,7 +1352,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "cake_id".to_owned(),
@@ -1360,7 +1360,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                 ],
                 relations: vec![
@@ -1434,7 +1434,7 @@ mod tests {
                         auto_increment: true,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "name".to_owned(),
@@ -1442,7 +1442,7 @@ mod tests {
                         auto_increment: false,
                         not_null: false,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "price".to_owned(),
@@ -1450,7 +1450,7 @@ mod tests {
                         auto_increment: false,
                         not_null: false,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                 ],
                 relations: vec![Relation {
@@ -1481,7 +1481,7 @@ mod tests {
                         auto_increment: true,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "name".to_owned(),
@@ -1489,7 +1489,7 @@ mod tests {
                         auto_increment: false,
                         not_null: false,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "price".to_owned(),
@@ -1497,7 +1497,7 @@ mod tests {
                         auto_increment: false,
                         not_null: false,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                 ],
                 relations: vec![Relation {
@@ -1528,7 +1528,7 @@ mod tests {
                         auto_increment: true,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "integers".to_owned(),
@@ -1536,7 +1536,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "integers_opt".to_owned(),
@@ -1544,7 +1544,7 @@ mod tests {
                         auto_increment: false,
                         not_null: false,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                 ],
                 relations: vec![],
@@ -1562,7 +1562,7 @@ mod tests {
                         auto_increment: true,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "floats".to_owned(),
@@ -1570,7 +1570,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "doubles".to_owned(),
@@ -1578,7 +1578,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                 ],
                 relations: vec![],
@@ -1596,7 +1596,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "id2".to_owned(),
@@ -1604,7 +1604,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                 ],
                 relations: vec![Relation {
@@ -1637,7 +1637,7 @@ mod tests {
                         auto_increment: true,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "parent_id1".to_owned(),
@@ -1645,7 +1645,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "parent_id2".to_owned(),
@@ -1653,7 +1653,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                 ],
                 relations: vec![Relation {
@@ -1681,7 +1681,7 @@ mod tests {
                         auto_increment: true,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "b".to_owned(),
@@ -1689,7 +1689,7 @@ mod tests {
                         auto_increment: true,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "c".to_owned(),
@@ -1697,7 +1697,7 @@ mod tests {
                         auto_increment: true,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "d".to_owned(),
@@ -1705,7 +1705,7 @@ mod tests {
                         auto_increment: true,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "e".to_owned(),
@@ -1713,7 +1713,7 @@ mod tests {
                         auto_increment: true,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "f".to_owned(),
@@ -1721,7 +1721,7 @@ mod tests {
                         auto_increment: true,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "g".to_owned(),
@@ -1729,7 +1729,7 @@ mod tests {
                         auto_increment: true,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "h".to_owned(),
@@ -1737,7 +1737,7 @@ mod tests {
                         auto_increment: true,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "i".to_owned(),
@@ -1745,7 +1745,7 @@ mod tests {
                         auto_increment: true,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "j".to_owned(),
@@ -1753,7 +1753,7 @@ mod tests {
                         auto_increment: true,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "k".to_owned(),
@@ -1763,7 +1763,7 @@ mod tests {
                         auto_increment: true,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                 ],
                 relations: vec![],
@@ -1822,7 +1822,7 @@ mod tests {
             auto_increment: false,
             not_null: true,
             unique: false,
-            unique_key: None,
+            unique_keys: vec![],
         };
         let entity = Entity {
             table_name: "model_example".to_owned(),
@@ -1833,7 +1833,7 @@ mod tests {
                     auto_increment: true,
                     not_null: true,
                     unique: false,
-                    unique_key: None,
+                    unique_keys: vec![],
                 },
                 enum_column("model"),
                 enum_column("active_model"),
@@ -1912,7 +1912,7 @@ mod tests {
                     auto_increment: false,
                     not_null: true,
                     unique: false,
-                    unique_key: None,
+                    unique_keys: vec![],
                 },
                 Column {
                     name: "status".to_owned(),
@@ -1920,7 +1920,7 @@ mod tests {
                     auto_increment: false,
                     not_null: true,
                     unique: false,
-                    unique_key: None,
+                    unique_keys: vec![],
                 },
             ],
             relations: vec![],
@@ -2482,7 +2482,7 @@ mod tests {
                     auto_increment: true,
                     not_null: true,
                     unique: false,
-                    unique_key: None,
+                    unique_keys: vec![],
                 },
                 Column {
                     name: "name".to_owned(),
@@ -2490,7 +2490,7 @@ mod tests {
                     auto_increment: false,
                     not_null: false,
                     unique: false,
-                    unique_key: None,
+                    unique_keys: vec![],
                 },
                 Column {
                     name: "base_id".to_owned(),
@@ -2498,7 +2498,7 @@ mod tests {
                     auto_increment: false,
                     not_null: false,
                     unique: false,
-                    unique_key: None,
+                    unique_keys: vec![],
                 },
             ],
             relations: vec![
@@ -3185,7 +3185,7 @@ mod tests {
                         auto_increment: true,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "payload".to_owned(),
@@ -3193,7 +3193,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                     Column {
                         name: "payload_binary".to_owned(),
@@ -3201,7 +3201,7 @@ mod tests {
                         auto_increment: false,
                         not_null: true,
                         unique: false,
-                        unique_key: None,
+                        unique_keys: vec![],
                     },
                 ],
                 relations: vec![],

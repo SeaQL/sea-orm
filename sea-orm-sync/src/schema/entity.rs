@@ -162,7 +162,7 @@ where
             indexes.push(stmt);
         }
 
-        if let Some(key) = column_def.unique_key {
+        for key in column_def.unique_keys {
             unique_keys.entry(key).or_default().push(SeaRc::new(column));
         }
     }
