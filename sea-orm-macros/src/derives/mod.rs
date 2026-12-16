@@ -44,7 +44,7 @@ pub(crate) use entity_model::DeriveEntityModel;
 pub(crate) use from_query_result::DeriveFromQueryResult;
 pub(crate) use into_active_model::DeriveIntoActiveModel;
 pub use migration::*;
-pub use model::*;
+pub(crate) use model::DeriveModel;
 pub use model_ex::*;
 pub(crate) use model_schema::ModelSchema;
 pub(crate) use partial_model::DerivePartialModel;

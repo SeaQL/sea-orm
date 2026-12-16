@@ -329,29 +329,6 @@ fn flattened_enum_without_custom_error_rejects_conflicting_attributes() {
     assert!(Attrs::try_from(&attrs[..]).is_err());
 }
 
-pub mod derive_attr {
-    use bae::FromAttributes;
-
-    /// Attributes for Models and ActiveModels
-    #[derive(Default, FromAttributes)]
-    #[allow(dead_code)]
-    pub struct SeaOrm {
-        pub column: Option<syn::Ident>,
-        pub entity: Option<syn::Ident>,
-        pub model: Option<syn::Ident>,
-        pub model_ex: Option<syn::Ident>,
-        pub active_model: Option<syn::Ident>,
-        pub active_model_ex: Option<syn::Ident>,
-        pub primary_key: Option<syn::Ident>,
-        pub relation: Option<syn::Ident>,
-        pub schema_name: Option<syn::LitStr>,
-        pub table_name: Option<syn::LitStr>,
-        pub comment: Option<syn::LitStr>,
-        pub table_iden: Option<()>,
-        pub rename_all: Option<syn::LitStr>,
-    }
-}
-
 pub mod compound_attr {
     use bae::FromAttributes;
 
