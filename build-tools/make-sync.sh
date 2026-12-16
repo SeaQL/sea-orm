@@ -88,6 +88,17 @@ replace_rs '
 
 # Async syntax.
 replace_rs '
+/Box::pin(/ {
+    :pinned_call
+    /)[[:space:]]*\.await/! {
+        N
+        b pinned_call
+    }
+    s/Box::pin(\(.*\))[[:space:]]*\.await/\1/
+}
+' src/schema/builder.rs
+
+replace_rs '
 s/\.left_future()//g
 s/\.right_future()//g
 s/TryFutureExt::map_ok(/Result::map(/g

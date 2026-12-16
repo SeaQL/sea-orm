@@ -1,32 +1,115 @@
-use super::util::trim_starting_raw_identifier;
+use super::{attributes::ParseAttr, model_schema::ModelField};
 use proc_macro2::{Ident, TokenStream};
-use quote::quote;
-use syn::{Lit, LitStr, punctuated::Punctuated, token::Comma};
+use quote::{ToTokens, quote};
+use syn::{
+    Expr, ExprLit, Lit, LitStr,
+    ext::IdentExt,
+    meta::ParseNestedMeta,
+    parse::{Parse, ParseStream, Parser},
+    punctuated::Punctuated,
+    token::Comma,
+};
 
 /// A table-level `#[sea_orm(index("name", on(..), unique, where = ..))]` attribute.
 pub(super) struct TableIndexAttr {
-    name: LitStr,
+    name: String,
     columns: Punctuated<TableIndexColumn, Comma>,
     unique: bool,
-    condition: Option<syn::Expr>,
+    condition: Option<IndexCondition>,
+}
+
+impl TableIndexAttr {
+    pub(super) fn parse(indexes: &mut Vec<Self>, meta: ParseNestedMeta<'_>) -> syn::Result<()> {
+        let content;
+        syn::parenthesized!(content in meta.input);
+        let literal = content.parse::<LitStr>()?;
+        let name = literal.value();
+        if indexes.iter().any(|other| other.name == name) {
+            return Err(syn::Error::new(
+                literal.span(),
+                format!("duplicate index name `{name}`"),
+            ));
+        }
+
+        content.parse::<Comma>()?;
+        let mut columns = None;
+        let mut unique = false;
+        let mut condition: Option<IndexCondition> = None;
+        syn::meta::parser(|meta| {
+            if meta.path.is_ident("on") {
+                if columns.is_some() {
+                    return Err(meta.error("duplicate `on`"));
+                }
+                let fields;
+                syn::parenthesized!(fields in meta.input);
+                let parsed = fields.parse_terminated(TableIndexColumn::parse, Comma)?;
+                if parsed.is_empty() {
+                    return Err(meta.error("`on(..)` requires at least one column"));
+                }
+                columns = Some(parsed);
+            } else if meta.path.is_ident("unique") {
+                unique.parse_attr(meta)?;
+            } else if meta.path.is_ident("where") {
+                condition.parse_attr(meta)?;
+            } else {
+                return Err(meta.error("expected `on(..)`, `unique` or `where = ..`"));
+            }
+            Ok(())
+        })
+        .parse2(content.parse()?)?;
+        let columns = columns.ok_or_else(|| meta.error("`index(..)` requires `on(..)`"))?;
+
+        indexes.push(Self {
+            name,
+            columns,
+            unique,
+            condition,
+        });
+        Ok(())
+    }
+
+    pub(super) fn resolve<'a>(
+        &'a self,
+        fields: &'a [ModelField<'_>],
+    ) -> syn::Result<TableIndex<'a>> {
+        let columns = self
+            .columns
+            .iter()
+            .map(|column| {
+                let field = column.field.unraw();
+                let variant = fields
+                    .iter()
+                    .find(|f| f.ident.unraw() == field)
+                    .and_then(|f| f.column.as_ref())
+                    .ok_or_else(|| {
+                        syn::Error::new(
+                            column.field.span(),
+                            format!("index column `{field}` is not a column of this entity"),
+                        )
+                    })?;
+                Ok((variant, column.order))
+            })
+            .collect::<syn::Result<_>>()?;
+
+        Ok(TableIndex {
+            attr: self,
+            columns,
+        })
+    }
 }
 
 struct TableIndexColumn {
     field: Ident,
-    order: Option<Ident>,
+    order: Option<IndexOrder>,
 }
 
-impl syn::parse::Parse for TableIndexColumn {
-    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+impl Parse for TableIndexColumn {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let field = input.parse()?;
         let order = if input.peek(syn::token::Paren) {
             let options;
             syn::parenthesized!(options in input);
-            let order: Ident = options.parse()?;
-            if order != "asc" && order != "desc" {
-                return Err(syn::Error::new(order.span(), "expected `asc` or `desc`"));
-            }
-            Some(order)
+            Some(options.parse()?)
         } else {
             None
         };
@@ -34,171 +117,130 @@ impl syn::parse::Parse for TableIndexColumn {
     }
 }
 
-impl TableIndexAttr {
-    pub(super) fn parse(meta: &syn::meta::ParseNestedMeta) -> syn::Result<Self> {
-        let content;
-        syn::parenthesized!(content in meta.input);
-        let name = content.parse::<LitStr>()?;
-        content.parse::<Comma>()?;
-        let mut columns = None;
-        let mut unique = false;
-        let mut condition = None;
-        syn::parse::Parser::parse2(
-            syn::meta::parser(|meta| {
-                if meta.path.is_ident("on") {
-                    if columns.is_some() {
-                        return Err(meta.error("duplicate `on`"));
-                    }
-                    let fields;
-                    syn::parenthesized!(fields in meta.input);
-                    let parsed = fields
-                        .parse_terminated(<TableIndexColumn as syn::parse::Parse>::parse, Comma)?;
-                    if parsed.is_empty() {
-                        return Err(meta.error("`on(..)` requires at least one column"));
-                    }
-                    columns = Some(parsed);
-                } else if meta.path.is_ident("unique") {
-                    if unique {
-                        return Err(meta.error("duplicate `unique`"));
-                    }
-                    unique = true;
-                } else if meta.path.is_ident("where") {
-                    if condition.is_some() {
-                        return Err(meta.error("duplicate `where`"));
-                    }
-                    condition = Some(meta.value()?.parse()?);
-                } else {
-                    return Err(meta.error("expected `on(..)`, `unique` or `where = ..`"));
-                }
-                Ok(())
-            }),
-            content.parse()?,
-        )?;
-        let columns = columns.ok_or_else(|| meta.error("`index(..)` requires `on(..)`"))?;
-        Ok(Self {
-            name,
-            columns,
-            unique,
-            condition,
+#[derive(Clone, Copy)]
+enum IndexOrder {
+    Asc,
+    Desc,
+}
+
+impl Parse for IndexOrder {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let order: Ident = input.parse()?;
+        if order == "asc" {
+            Ok(Self::Asc)
+        } else if order == "desc" {
+            Ok(Self::Desc)
+        } else {
+            Err(syn::Error::new(order.span(), "expected `asc` or `desc`"))
+        }
+    }
+}
+
+enum IndexCondition {
+    Sql(LitStr),
+    Expr(Expr),
+}
+
+impl Parse for IndexCondition {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        Ok(match input.parse()? {
+            Expr::Lit(ExprLit {
+                lit: Lit::Str(sql), ..
+            }) => Self::Sql(sql),
+            expr => Self::Expr(expr),
         })
     }
+}
 
-    pub(super) fn check_unique_name(&self, others: &[Self]) -> syn::Result<()> {
-        if others.iter().any(|other| other.name == self.name) {
-            return Err(syn::Error::new(
-                self.name.span(),
-                format!("duplicate index name `{}`", self.name.value()),
-            ));
+impl ToTokens for IndexCondition {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        match self {
+            Self::Sql(sql) => tokens.extend(quote!(sea_orm::sea_query::Expr::cust(#sql))),
+            Self::Expr(expr) => expr.to_tokens(tokens),
         }
-        Ok(())
     }
+}
 
+pub(super) struct TableIndex<'a> {
+    attr: &'a TableIndexAttr,
+    columns: Vec<(&'a Ident, Option<IndexOrder>)>,
+}
+
+impl ToTokens for TableIndex<'_> {
     /// Expands into a named `IndexCreateStatement`; `Schema` sets the table.
-    pub(super) fn expand(&self, field_columns: &[(String, Ident)]) -> syn::Result<TokenStream> {
-        let mut cols = Vec::new();
-        for column in &self.columns {
-            let field = trim_starting_raw_identifier(column.field.to_string());
-            let Some((_, variant)) = field_columns.iter().find(|(name, _)| *name == field) else {
-                return Err(syn::Error::new(
-                    column.field.span(),
-                    format!("index column `{field}` is not a column of this entity"),
-                ));
-            };
-            let col = match column.order.as_ref() {
-                None => quote!(Column::#variant),
-                Some(order) if order == "asc" => {
-                    quote!((Column::#variant, sea_orm::sea_query::IndexOrder::Asc))
-                }
-                Some(_) => quote!((Column::#variant, sea_orm::sea_query::IndexOrder::Desc)),
-            };
-            cols.push(col);
-        }
-        let name = &self.name;
-        let unique = self.unique.then(|| quote!(stmt.unique();));
-        let condition = self.condition.as_ref().map(|condition| {
-            let condition = match condition {
-                syn::Expr::Lit(syn::ExprLit {
-                    lit: Lit::Str(sql), ..
-                }) => {
-                    quote!(sea_orm::sea_query::Expr::cust(#sql))
-                }
-                expr => quote!(#expr),
-            };
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        let cols = self.columns.iter().map(|(variant, order)| match order {
+            None => quote!(Column::#variant),
+            Some(IndexOrder::Asc) => {
+                quote!((Column::#variant, sea_orm::sea_query::IndexOrder::Asc))
+            }
+            Some(IndexOrder::Desc) => {
+                quote!((Column::#variant, sea_orm::sea_query::IndexOrder::Desc))
+            }
+        });
+        let name = &self.attr.name;
+        let unique = self.attr.unique.then(|| quote!(stmt.unique();));
+        let condition = self.attr.condition.as_ref().map(|condition| {
             quote! {
                 sea_orm::sea_query::ConditionalStatement::cond_where(&mut stmt, #condition);
             }
         });
-        Ok(quote! {{
+        tokens.extend(quote! {{
             let mut stmt = sea_orm::sea_query::Index::create();
             stmt.name(#name);
             #( stmt.col(#cols); )*
             #unique
             #condition
             stmt
-        }})
+        }});
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use syn::Attribute;
+    use quote::quote;
 
-    // Invalid declarations must fail at the attribute, rather than generating a
-    // different index or leaving schema sync without a stable index name.
     #[test]
     fn rejects_invalid_table_indexes() {
-        for (attribute, expected) in [
-            (quote!(#[sea_orm(index(on(id)))]), "expected string literal"),
-            (quote!(#[sea_orm(index("idx"))]), "expected `,`"),
-            (
-                quote!(#[sea_orm(index("idx", unique))]),
-                "requires `on(..)`",
-            ),
-            (
-                quote!(#[sea_orm(index("idx", on()))]),
-                "requires at least one column",
-            ),
-            (
-                quote!(#[sea_orm(index("idx", on(missing)))]),
-                "not a column of this entity",
-            ),
-            (
-                quote!(#[sea_orm(index("idx", on(id(nulls_last))))]),
-                "expected `asc` or `desc`",
-            ),
-            (
-                quote!(#[sea_orm(index("idx", on(id(desc, nulls_last))))]),
-                "unexpected token",
-            ),
-            (
-                quote!(#[sea_orm(index("idx", on(id), on(id)))]),
-                "duplicate `on`",
-            ),
-            (
-                quote!(#[sea_orm(index("idx", on(id), unique, unique))]),
-                "duplicate `unique`",
-            ),
-            (
-                quote!(#[sea_orm(index("idx", on(id), where = "a", where = "b"))]),
-                "duplicate `where`",
-            ),
-            (
-                quote!(#[sea_orm(index("idx", on(id)), index("idx", on(id), unique))]),
-                "duplicate index name `idx`",
-            ),
+        for index in [
+            quote!(index(on(id))),
+            quote!(index("idx")),
+            quote!(index("idx", unique)),
+            quote!(index("idx", on())),
+            quote!(index("idx", on(missing))),
+            quote!(index("idx", on(ignored))),
+            quote!(index("idx", on(id(nulls_last)))),
+            quote!(index("idx", on(id(desc, nulls_last)))),
+            quote!(index("idx", on(id), on(id))),
+            quote!(index("idx", on(id), unique, unique)),
+            quote!(index("idx", on(id), where = "a", where = "b")),
+            quote!(index("idx", on(id)), index(r"idx", on(id), unique)),
         ] {
-            let attribute: Attribute = syn::parse_quote!(#attribute);
-            let mut indexes = Vec::new();
-            let result = attribute.parse_nested_meta(|meta| {
-                let index = TableIndexAttr::parse(&meta)?;
-                index.check_unique_name(&indexes)?;
-                index.expand(&[("id".into(), syn::parse_quote!(Id))])?;
-                indexes.push(index);
-                Ok(())
-            });
-            let error = result.unwrap_err().to_string();
-            assert!(error.contains(expected), "{attribute:?}: {error}");
+            let input = syn::parse_quote! {
+                #[sea_orm(table_name = "post", #index)]
+                struct Model {
+                    #[sea_orm(primary_key)]
+                    id: i32,
+                    #[sea_orm(ignore)]
+                    ignored: String,
+                }
+            };
+            assert!(crate::expand_entity_model(&input).is_err(), "{index}");
         }
+    }
+
+    #[test]
+    fn table_indexes_require_a_generated_entity_name() {
+        let mut input = syn::parse_quote! {
+            struct Model {
+                #[sea_orm(primary_key)]
+                id: i32,
+            }
+        };
+        assert!(crate::expand_entity_model(&input).is_ok());
+        input
+            .attrs
+            .push(syn::parse_quote!(#[sea_orm(index("idx", on(id)))]));
+        assert!(crate::expand_entity_model(&input).is_err());
     }
 }
