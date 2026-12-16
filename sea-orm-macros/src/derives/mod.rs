@@ -16,6 +16,7 @@ mod into_active_model;
 mod migration;
 mod model;
 mod model_ex;
+mod model_schema;
 mod partial_model;
 mod primary_key;
 #[cfg(feature = "seaography")]
@@ -39,12 +40,13 @@ pub use arrow_schema::*;
 pub(crate) use column::DeriveColumn;
 pub(crate) use derive_iden::DeriveIden;
 pub(crate) use entity::DeriveEntity;
-pub use entity_model::*;
+pub(crate) use entity_model::DeriveEntityModel;
 pub(crate) use from_query_result::DeriveFromQueryResult;
 pub(crate) use into_active_model::DeriveIntoActiveModel;
 pub use migration::*;
 pub use model::*;
 pub use model_ex::*;
+pub(crate) use model_schema::ModelSchema;
 pub(crate) use partial_model::DerivePartialModel;
 pub(crate) use primary_key::DerivePrimaryKey;
 #[cfg(feature = "seaography")]

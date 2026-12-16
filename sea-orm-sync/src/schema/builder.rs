@@ -1,8 +1,12 @@
-use super::{Schema, TopologicalSort, entity::index_table_ref};
+use super::{
+    Schema, TopologicalSort,
+    entity::{create_index_from_entity, create_table_index_from_entity, index_table_ref},
+};
 use crate::{ConnectionTrait, DbBackend, DbErr, EntityTrait, Statement};
 use sea_query::{
-    ForeignKeyCreateStatement, Index, IndexCreateStatement, IntoIden, TableAlterStatement,
-    TableCreateStatement, TableName, TableRef, extension::postgres::TypeCreateStatement,
+    Expr, ExprTrait, ForeignKeyCreateStatement, Index, IndexCreateStatement, IntoIden,
+    TableAlterStatement, TableCreateStatement, TableName, TableRef,
+    extension::postgres::TypeCreateStatement,
 };
 
 /// A schema builder that can take a registry of Entities and synchronize it with database.
@@ -16,6 +20,8 @@ pub struct EntitySchemaInfo {
     table: TableCreateStatement,
     enums: Vec<TypeCreateStatement>,
     indexes: Vec<IndexCreateStatement>,
+    /// See [`EntityName::table_indexes`](crate::EntityName::table_indexes).
+    table_indexes: Vec<IndexCreateStatement>,
     /// The schema name from the entity definition (e.g., `#[sea_orm(schema_name = "sys")]`).
     /// `None` means the entity uses the database's current/default schema.
     schema_name: Option<String>,
@@ -128,7 +134,15 @@ impl SchemaBuilder {
 
                     tables_by_schema.insert(
                         schema_name.clone(),
-                        schema.tables.iter().map(|table| table.write()).collect(),
+                        schema
+                            .tables
+                            .iter()
+                            .map(|table| ExistingTable {
+                                stmt: table.write(),
+                                // MySQL has no partial indexes
+                                partial_indexes: Default::default(),
+                            })
+                            .collect(),
                     );
                 }
 
@@ -167,7 +181,19 @@ impl SchemaBuilder {
 
                     tables_by_schema.insert(
                         schema_name.clone(),
-                        schema.tables.iter().map(|table| table.write()).collect(),
+                        schema
+                            .tables
+                            .iter()
+                            .map(|table| ExistingTable {
+                                stmt: table.write(),
+                                partial_indexes: table
+                                    .unique_constraints
+                                    .iter()
+                                    .filter(|index| index.is_partial)
+                                    .map(|index| index.name.clone())
+                                    .collect(),
+                            })
+                            .collect(),
                     );
                     enums_by_schema.insert(
                         schema_name.clone(),
@@ -197,7 +223,19 @@ impl SchemaBuilder {
                 let mut tables_by_schema = std::collections::HashMap::new();
                 tables_by_schema.insert(
                     String::new(),
-                    schema.tables.iter().map(|table| table.write()).collect(),
+                    schema
+                        .tables
+                        .iter()
+                        .map(|table| ExistingTable {
+                            stmt: table.write(),
+                            partial_indexes: table
+                                .constraints
+                                .iter()
+                                .filter(|index| index.partial != 0)
+                                .map(|index| index.index_name.clone())
+                                .collect(),
+                        })
+                        .collect(),
                 );
                 DiscoveredSchema {
                     current_schema: String::new(),
@@ -221,7 +259,19 @@ impl SchemaBuilder {
                 let mut tables_by_schema = std::collections::HashMap::new();
                 tables_by_schema.insert(
                     String::new(),
-                    schema.tables.iter().map(|table| table.write()).collect(),
+                    schema
+                        .tables
+                        .iter()
+                        .map(|table| ExistingTable {
+                            stmt: table.write(),
+                            partial_indexes: table
+                                .constraints
+                                .iter()
+                                .filter(|index| index.partial != 0)
+                                .map(|index| index.index_name.clone())
+                                .collect(),
+                        })
+                        .collect(),
                 );
                 DiscoveredSchema {
                     current_schema: String::new(),
@@ -323,11 +373,47 @@ impl SchemaBuilder {
     }
 }
 
+struct ExistingTable {
+    stmt: TableCreateStatement,
+    /// Names of the partial indexes, which `stmt` does not tell apart from the others.
+    partial_indexes: std::collections::HashSet<String>,
+}
+
+impl ExistingTable {
+    /// Whether the index covers only the rows matching its `WHERE` clause. Such an index
+    /// cannot stand in for one declared on a column, even if it is on the same column.
+    fn is_partial(&self, index: &IndexCreateStatement) -> bool {
+        index
+            .get_index_spec()
+            .get_name()
+            .is_some_and(|name| self.partial_indexes.contains(name))
+    }
+}
+
+struct DeclaredIndex {
+    stmt: IndexCreateStatement,
+    /// Table-level indexes are matched by name, column-level ones by columns.
+    by_name: bool,
+}
+
+impl DeclaredIndex {
+    fn matches(&self, table: &ExistingTable, index: &IndexCreateStatement) -> bool {
+        let (existing, declared) = (index.get_index_spec(), self.stmt.get_index_spec());
+        if self.by_name {
+            existing.get_name().is_some() && existing.get_name() == declared.get_name()
+        } else {
+            !table.is_partial(index)
+                && index.is_unique_key() == self.stmt.is_unique_key()
+                && existing.get_column_names() == declared.get_column_names()
+        }
+    }
+}
+
 struct DiscoveredSchema {
     /// The current/default schema of the database connection (e.g., "public" for Postgres).
     current_schema: String,
     /// Tables discovered from the database, grouped by schema name.
-    tables_by_schema: std::collections::HashMap<String, Vec<TableCreateStatement>>,
+    tables_by_schema: std::collections::HashMap<String, Vec<ExistingTable>>,
     /// Enums discovered from the database, grouped by schema name.
     enums_by_schema: std::collections::HashMap<String, Vec<TypeCreateStatement>>,
 }
@@ -345,7 +431,7 @@ impl DiscoveredSchema {
         &self,
         entity_schema: Option<&str>,
         entity_table_name: &TableName,
-    ) -> Option<&TableCreateStatement> {
+    ) -> Option<&ExistingTable> {
         let schema = entity_schema.unwrap_or(&self.current_schema);
         let schema_tables = self.tables_by_schema.get(schema)?;
         // Strip schema from entity table name for comparison, because discovered
@@ -353,7 +439,7 @@ impl DiscoveredSchema {
         let bare_entity_name = TableName(None, entity_table_name.1.clone());
         schema_tables
             .iter()
-            .find(|tbl| get_table_name(tbl.get_table_name()) == &bare_entity_name)
+            .find(|tbl| get_table_name(tbl.stmt.get_table_name()) == &bare_entity_name)
     }
 
     fn find_enums(&self, entity_schema: Option<&str>) -> &[TypeCreateStatement] {
@@ -371,7 +457,8 @@ impl EntitySchemaInfo {
         Self {
             table: helper.create_table_from_entity(entity),
             enums: helper.create_enum_from_entity(entity),
-            indexes: helper.create_index_from_entity(entity),
+            indexes: create_index_from_entity(entity, helper.backend),
+            table_indexes: create_table_index_from_entity(entity, helper.backend),
             schema_name: entity.schema_name().map(|s| s.to_string()),
         }
     }
@@ -389,7 +476,7 @@ impl EntitySchemaInfo {
             }
         }
         db.execute(&self.table)?;
-        for stmt in self.indexes.iter() {
+        for stmt in self.indexes.iter().chain(self.table_indexes.iter()) {
             db.execute(stmt)?;
         }
         Ok(())
@@ -428,6 +515,7 @@ impl EntitySchemaInfo {
         if let Some(existing_table) = existing_table {
             for column_def in self.table.get_columns() {
                 let existing_column = existing_table
+                    .stmt
                     .get_columns()
                     .iter()
                     .find(|c| c.get_column_name() == column_def.get_column_name());
@@ -482,7 +570,7 @@ impl EntitySchemaInfo {
             if db.get_database_backend() != DbBackend::Sqlite {
                 for foreign_key in self.table.get_foreign_key_create_stmts().iter() {
                     let mut key_exists = false;
-                    for existing_key in existing_table.get_foreign_key_create_stmts().iter() {
+                    for existing_key in existing_table.stmt.get_foreign_key_create_stmts().iter() {
                         if compare_foreign_key(foreign_key, existing_key) {
                             key_exists = true;
                             break;
@@ -496,128 +584,120 @@ impl EntitySchemaInfo {
         } else {
             db.execute(&self.table)?;
         }
-        for stmt in self.indexes.iter() {
-            let mut has_index = false;
-            if let Some(existing_table) = existing_table {
-                for existing_index in existing_table.get_indexes() {
-                    if existing_index.get_index_spec().get_column_names()
-                        == stmt.get_index_spec().get_column_names()
-                    {
-                        has_index = true;
-                        break;
-                    }
-                }
+        let existing_indexes = existing_table.map_or(&[][..], |table| table.stmt.get_indexes());
+        let declared_indexes = self.declared_indexes(existing_table, db_backend);
+        let is_same = |index: &IndexCreateStatement, declared: &DeclaredIndex| {
+            existing_table.is_some_and(|table| declared.matches(table, index))
+        };
+        // unique keys that no longer exist in the new schema, to be dropped
+        let mut stale_indexes: Vec<String> = existing_indexes
+            .iter()
+            .filter(|index| index.is_unique_key())
+            .filter(|index| !declared_indexes.iter().any(|d| is_same(index, d)))
+            .filter_map(|index| index.get_index_spec().get_name().map(|s| s.to_owned()))
+            .collect();
+        for mut declared in declared_indexes {
+            if existing_indexes
+                .iter()
+                .any(|index| is_same(index, &declared))
+            {
+                continue;
             }
-            if !has_index {
-                // shall we do alter table add constraint for unique index?
-                let mut stmt = stmt.clone();
-                stmt.if_not_exists();
-                db.execute(&stmt)?;
+            // `indexed` and `unique` use the same index name, so the stale one has to
+            // make way first.
+            if let Some(name) = declared.stmt.get_index_spec().get_name()
+                && let Some(i) = stale_indexes.iter().position(|stale| stale == name)
+            {
+                let stale = stale_indexes.swap_remove(i);
+                self.drop_unique_index(db, existing, stale)?;
             }
+            // shall we do alter table add constraint for unique index?
+            db.execute(declared.stmt.if_not_exists())?;
         }
-        if let Some(existing_table) = existing_table {
-            // For columns with a column-level UNIQUE constraint (#[sea_orm(unique)]) that
-            // already exist in the table but do not yet have a unique index, create one.
-            for column_def in self.table.get_columns() {
-                if column_def.get_column_spec().unique {
-                    let col_name = column_def.get_column_name();
-                    let col_exists = existing_table
-                        .get_columns()
-                        .iter()
-                        .any(|c| c.get_column_name() == col_name);
-                    if !col_exists {
-                        // Column is being added in this sync pass; the ALTER TABLE ADD COLUMN
-                        // will include the UNIQUE inline, so no separate index needed.
-                        continue;
-                    }
-                    let already_unique = existing_table.get_indexes().iter().any(|idx| {
-                        if !idx.is_unique_key() {
-                            return false;
-                        }
-                        let cols = idx.get_index_spec().get_column_names();
-                        cols.len() == 1 && cols[0] == col_name
-                    });
-                    if !already_unique {
-                        let table_name =
-                            self.table.get_table_name().expect("table must have a name");
-                        let table_ref = index_table_ref(table_name.clone(), db_backend);
-                        db.execute(
-                            Index::create()
-                                .name(format!("idx-{}-{col_name}", table_name.sea_orm_table()))
-                                .table(table_ref)
-                                .col(col_name.into_iden())
-                                .unique()
-                                .if_not_exists(),
-                        )?;
-                    }
-                }
-            }
+        for stale in stale_indexes {
+            self.drop_unique_index(db, existing, stale)?;
         }
-        if let Some(existing_table) = existing_table {
-            // find all unique keys from existing table
-            // if it no longer exist in new schema, drop it
-            for existing_index in existing_table.get_indexes() {
-                if existing_index.is_unique_key() {
-                    let mut has_index = false;
-                    for stmt in self.indexes.iter() {
-                        if existing_index.get_index_spec().get_column_names()
-                            == stmt.get_index_spec().get_column_names()
-                        {
-                            has_index = true;
-                            break;
-                        }
-                    }
-                    // Also check if the unique index corresponds to a column-level UNIQUE
-                    // constraint (from #[sea_orm(unique)]). These are embedded in the CREATE
-                    // TABLE column definition and not tracked in self.indexes, so we must not
-                    // try to drop them during sync.
-                    if !has_index {
-                        let index_cols = existing_index.get_index_spec().get_column_names();
-                        if index_cols.len() == 1 {
-                            for column_def in self.table.get_columns() {
-                                if column_def.get_column_name() == index_cols[0]
-                                    && column_def.get_column_spec().unique
-                                {
-                                    has_index = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if !has_index
-                        && let Some(drop_existing) = existing_index
-                            .get_index_spec()
-                            .get_name()
-                            .map(|s| s.to_owned())
-                    {
-                        if db_backend == DbBackend::Postgres {
-                            // On PostgreSQL, unique indexes created via column-level UNIQUE
-                            // (e.g. ADD COLUMN ... UNIQUE) are backed by a named constraint.
-                            // DROP INDEX fails on constraint-owned indexes; use
-                            // ALTER TABLE ... DROP CONSTRAINT instead.
-                            db.execute(
-                                TableAlterStatement::new()
-                                    .table(
-                                        self.table.get_table_name().expect("Checked above").clone(),
-                                    )
-                                    .drop_constraint(drop_existing),
-                            )?;
-                        } else {
-                            // MySQL requires `DROP INDEX <name> ON <table>`; without the
-                            // target table the statement is a syntax error.
-                            let table_ref = index_table_ref(
-                                self.table.get_table_name().expect("Checked above").clone(),
-                                db_backend,
-                            );
-                            db.execute(
-                                sea_query::Index::drop()
-                                    .name(drop_existing)
-                                    .table(table_ref),
-                            )?;
-                        }
-                    }
-                }
-            }
+        Ok(())
+    }
+
+    /// Every index of this entity that `sync` creates if missing.
+    fn declared_indexes(
+        &self,
+        existing_table: Option<&ExistingTable>,
+        backend: DbBackend,
+    ) -> Vec<DeclaredIndex> {
+        // A column-level UNIQUE constraint (from #[sea_orm(unique)]) is embedded in the
+        // definition of a new column, so it only needs an index on a column that exists.
+        let table_name = self.table.get_table_name().expect("Checked above");
+        let unique_columns = self
+            .table
+            .get_columns()
+            .iter()
+            .filter(|column_def| column_def.get_column_spec().unique)
+            .map(|column_def| column_def.get_column_name())
+            .filter(|name| {
+                existing_table.is_some_and(|table| {
+                    let mut columns = table.stmt.get_columns().iter();
+                    columns.any(|column| column.get_column_name() == *name)
+                })
+            })
+            .map(|name| {
+                Index::create()
+                    .name(format!("idx-{}-{name}", table_name.sea_orm_table()))
+                    .table(index_table_ref(table_name.clone(), backend))
+                    .col(name.into_iden())
+                    .unique()
+                    .take()
+            });
+        let by_columns = self.indexes.iter().cloned().chain(unique_columns);
+        let by_name = self.table_indexes.iter().cloned();
+        by_columns
+            .map(|stmt| DeclaredIndex {
+                stmt,
+                by_name: false,
+            })
+            .chain(by_name.map(|stmt| DeclaredIndex {
+                stmt,
+                by_name: true,
+            }))
+            .collect()
+    }
+
+    fn drop_unique_index<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        existing: &DiscoveredSchema,
+        name: String,
+    ) -> Result<(), DbErr> {
+        let db_backend = db.get_database_backend();
+        let table = self.table.get_table_name().expect("Checked above").clone();
+        // On PostgreSQL, unique indexes created via column-level UNIQUE
+        // (e.g. ADD COLUMN ... UNIQUE) are backed by a named constraint.
+        // DROP INDEX fails on constraint-owned indexes, and DROP CONSTRAINT
+        // fails on those created with CREATE UNIQUE INDEX.
+        if db_backend == DbBackend::Postgres
+            && is_unique_constraint(
+                db,
+                self.schema_name
+                    .as_deref()
+                    .unwrap_or(&existing.current_schema),
+                &get_table_name(Some(&table)).1.to_string(),
+                &name,
+            )?
+        {
+            db.execute(
+                TableAlterStatement::new()
+                    .table(table)
+                    .drop_constraint(name),
+            )?;
+        } else {
+            // MySQL requires `DROP INDEX <name> ON <table>`; without the
+            // target table the statement is a syntax error.
+            db.execute(
+                Index::drop()
+                    .name(name)
+                    .table(index_table_ref(table, db_backend)),
+            )?;
         }
         Ok(())
     }
@@ -638,7 +718,12 @@ impl EntitySchemaInfo {
         }
         write!(f, " ]")?;
         write!(f, " indexes: [")?;
-        for (i, stmt) in self.indexes.iter().enumerate() {
+        for (i, stmt) in self
+            .indexes
+            .iter()
+            .chain(self.table_indexes.iter())
+            .enumerate()
+        {
             if i > 0 {
                 write!(f, ", ")?;
             }
@@ -647,6 +732,25 @@ impl EntitySchemaInfo {
         write!(f, " ]")?;
         write!(f, " }}")
     }
+}
+
+/// Whether a PostgreSQL unique index is owned by a constraint of the same name.
+fn is_unique_constraint<C: ConnectionTrait>(
+    db: &C,
+    schema: &str,
+    table: &str,
+    name: &str,
+) -> Result<bool, DbErr> {
+    let constraint = db.query_one(
+        sea_query::Query::select()
+            .column("constraint_name")
+            .from(("information_schema", "table_constraints"))
+            .and_where(Expr::col("table_schema").eq(schema))
+            .and_where(Expr::col("table_name").eq(table))
+            .and_where(Expr::col("constraint_name").eq(name))
+            .and_where(Expr::col("constraint_type").eq("UNIQUE")),
+    )?;
+    Ok(constraint.is_some())
 }
 
 /// Render a `ColumnType` to its backend-specific SQL type string. Used to compare an

@@ -356,7 +356,11 @@ async fn test_sync_change_index_uniqueness() -> Result<(), DbErr> {
 /// unique index does not make its column unique, and a unique index that is renamed or
 /// removed is dropped. MySQL is excluded because it has no partial indexes.
 #[sea_orm_macros::test]
-#[cfg(any(feature = "sqlx-sqlite", feature = "sqlx-postgres"))]
+#[cfg(any(
+    feature = "sqlx-sqlite",
+    feature = "sqlx-postgres",
+    feature = "rusqlite"
+))]
 async fn test_sync_table_level_indexes() -> Result<(), DbErr> {
     let ctx = TestContext::new("test_sync_table_level_indexes").await;
     let db = &ctx.db;

@@ -159,32 +159,25 @@ pub fn derive_entity_model(input: TokenStream) -> TokenStream {
 
 #[cfg(feature = "derive")]
 fn expand_entity_model(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
-    let DeriveInput {
-        vis,
-        ident,
-        data,
-        attrs,
-        ..
-    } = input;
-
-    if ident != "Model" {
-        panic!("Struct name must be Model");
+    if input.ident != "Model" {
+        return Err(Error::new(input.ident.span(), "Struct name must be Model"));
     }
 
+    let schema = derives::ModelSchema::try_from(input)?;
     let active_model = derives::DeriveActiveModel::try_from(input)?;
 
-    let mut ts = derives::expand_derive_entity_model(
-        vis,
-        data,
-        attrs,
+    let entity = derives::DeriveEntityModel::new(
+        &schema,
         #[cfg(feature = "with-json")]
         &active_model.serde_meta,
     )?;
-
-    ts.extend(derives::expand_derive_model(ident, data, attrs)?);
-
+    let mut ts = entity.into_token_stream();
+    ts.extend(derives::expand_derive_model(
+        &input.ident,
+        &input.data,
+        &input.attrs,
+    )?);
     ts.extend(active_model.expand());
-
     Ok(ts)
 }
 
