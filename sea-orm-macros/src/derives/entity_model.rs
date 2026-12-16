@@ -11,8 +11,6 @@ use syn::{
     token::Comma,
 };
 
-const NOT_AUTO_INCRE_TYPE_SUFFIX: [&str; 2] = ["String", "Uuid"];
-
 /// Method to derive an Model
 pub fn expand_derive_entity_model(
     vis: &Visibility,
@@ -142,7 +140,7 @@ pub fn expand_derive_entity_model(
                                 if meta.path.is_ident("column_type") {
                                     let lit = meta.value()?.parse()?;
                                     if let Lit::Str(litstr) = lit {
-                                        let ty: TokenStream = syn::parse_str(&litstr.value())?;
+                                        let ty: syn::Expr = litstr.parse()?;
                                         sql_type = Some(ty);
                                     } else {
                                         return Err(
@@ -278,12 +276,6 @@ pub fn expand_derive_entity_model(
                         },
                     };
 
-                    let field_type = &field.ty;
-                    let field_type: String = quote! { #field_type }
-                        .to_string() // e.g.: "Option < String >"
-                        .split_whitespace()
-                        .collect(); // Remove all whitespace
-
                     if ignore {
                         continue;
                     } else {
@@ -334,25 +326,23 @@ pub fn expand_derive_entity_model(
                         });
                     }
 
-                    let field_type = if field_type.starts_with("Option<") {
-                        nullable = true;
-                        &field_type["Option<".len()..(field_type.len() - 1)] // Extract `T` out of `Option<T>`
-                    } else {
-                        field_type.as_str()
-                    };
+                    let inner = super::value_type_match::option_inner_type(&field.ty);
+                    nullable |= inner.is_some();
+                    let ty = inner.unwrap_or(&field.ty);
                     let field_span = field.span();
 
-                    if is_primary_key && auto_increment.is_none() {
-                        for suffix in NOT_AUTO_INCRE_TYPE_SUFFIX {
-                            if field_type.ends_with(suffix) {
-                                auto_increment = Some(false);
-                                break;
-                            }
-                        }
+                    if is_primary_key
+                        && auto_increment.is_none()
+                        && super::value_type_match::has_non_incrementing_suffix(ty)
+                    {
+                        auto_increment = Some(false);
                     }
 
-                    let sea_query_col_type =
-                        super::value_type_match::column_type_expr(sql_type, field_type, field_span);
+                    let sea_query_col_type = super::value_type_match::column_type_expr(
+                        sql_type.as_ref(),
+                        ty,
+                        field_span,
+                    );
 
                     let col_def =
                         quote! { sea_orm::prelude::ColumnTypeTrait::def(#sea_query_col_type) };
@@ -391,9 +381,6 @@ pub fn expand_derive_entity_model(
                     // match_row = quote! { #match_row.comment() };
                     columns_trait.push(match_row);
 
-                    let ty: syn::Type = syn::LitStr::new(field_type, field_span)
-                        .parse()
-                        .expect("field type error");
                     let enum_type_name = quote::quote_spanned! { field_span =>
                         <#ty as sea_orm::sea_query::ValueType>::enum_type_name()
                     };

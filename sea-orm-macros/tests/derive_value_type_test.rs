@@ -9,7 +9,19 @@ fn when_user_alias_result_macro_still_works_test() {
     #[allow(dead_code)]
     type Result<T> = std::result::Result<T, ()>;
     #[derive(sea_orm::DeriveValueType)]
-    struct MyString(String);
+    struct MyNumber(i32);
+}
+
+#[test]
+fn tuple_struct_uses_explicit_column_and_array_types() {
+    use sea_orm::sea_query::{ArrayType, ColumnType, ValueType};
+
+    #[derive(sea_orm::DeriveValueType)]
+    #[sea_orm(column_type = "Char(Some(2))", array_type = "Char")]
+    struct CountryCode(String);
+
+    assert_eq!(CountryCode::column_type(), ColumnType::Char(Some(2)));
+    assert_eq!(CountryCode::array_type(), ArrayType::Char);
 }
 
 #[test]
