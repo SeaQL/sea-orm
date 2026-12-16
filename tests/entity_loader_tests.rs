@@ -34,7 +34,7 @@ mod unavailable_relation {
         pub struct Model {
             #[sea_orm(primary_key)]
             pub id: i32,
-            #[sea_orm(has_many, relation_enum = "Comments")]
+            #[sea_orm(has_many, relation_enum = "post_comments")]
             pub comments: HasMany<super::comment::Entity>,
             #[sea_orm(via = "post_comment")]
             pub referenced_comments: HasMany<super::comment::Entity>,
@@ -82,13 +82,14 @@ mod unavailable_relation {
         assert!(post.referenced_comments.is_unloaded());
         assert!(post.comments.is_unloaded());
 
-        let post = post::Entity::load()
-            .with(post::RelatedEntity::Comments)
-            .one(db)
-            .await?
-            .expect("post");
-        assert!(post.referenced_comments.is_unloaded());
-        assert!(matches!(post.comments, HasMany::Loaded(rows) if rows.is_empty()));
+        for loader in [
+            post::Entity::load().with(post::RelatedEntity::PostComments),
+            post::Entity::load().with(post::Relation::PostComments),
+        ] {
+            let post = loader.one(db).await?.expect("post");
+            assert!(post.referenced_comments.is_unloaded());
+            assert!(matches!(post.comments, HasMany::Loaded(rows) if rows.is_empty()));
+        }
 
         ctx.delete().await;
         Ok(())

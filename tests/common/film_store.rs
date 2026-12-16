@@ -69,13 +69,13 @@ pub mod staff {
         pub reports_to_id: Option<i32>,
         #[sea_orm(
             self_ref,
-            relation_enum = "ReportsTo",
-            relation_reverse = "Manages",
+            relation_enum = "reports_to",
+            relation_reverse = "manages-",
             from = "reports_to_id",
             to = "id"
         )]
         pub reports_to: BelongsTo<Option<Entity>>,
-        #[sea_orm(self_ref, relation_enum = "Manages", relation_reverse = "ReportsTo")]
+        #[sea_orm(self_ref, relation_enum = "manages-", relation_reverse = "reports_to")]
         pub manages: HasMany<Entity>,
     }
 
