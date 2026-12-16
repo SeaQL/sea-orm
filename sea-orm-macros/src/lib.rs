@@ -171,12 +171,10 @@ fn expand_entity_model(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStr
         #[cfg(feature = "with-json")]
         &active_model.serde_meta,
     )?;
+    let model = derives::DeriveModel(&schema);
+
     let mut ts = entity.into_token_stream();
-    ts.extend(derives::expand_derive_model(
-        &input.ident,
-        &input.data,
-        &input.attrs,
-    )?);
+    model.to_tokens(&mut ts);
     ts.extend(active_model.expand());
     Ok(ts)
 }
@@ -185,19 +183,9 @@ fn expand_entity_model(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStr
 #[cfg(feature = "derive")]
 #[proc_macro_derive(DeriveModelEx, attributes(sea_orm, seaography))]
 pub fn derive_model_ex(input: TokenStream) -> TokenStream {
-    let DeriveInput {
-        vis,
-        ident,
-        data,
-        attrs,
-        ..
-    } = parse_macro_input!(input as DeriveInput);
+    let input = parse_macro_input!(input as DeriveInput);
 
-    if ident != "ModelEx" {
-        panic!("Struct name must be ModelEx");
-    }
-
-    derives::expand_derive_model_ex(&vis, ident, data, attrs)
+    derives::expand_derive_model_ex(&input)
         .unwrap_or_else(Error::into_compile_error)
         .into()
 }
@@ -394,13 +382,12 @@ pub fn derive_column(input: TokenStream) -> TokenStream {
 #[cfg(feature = "derive")]
 #[proc_macro_derive(DeriveModel, attributes(sea_orm))]
 pub fn derive_model(input: TokenStream) -> TokenStream {
-    let DeriveInput {
-        ident, data, attrs, ..
-    } = parse_macro_input!(input as DeriveInput);
-
-    derives::expand_derive_model(&ident, &data, &attrs)
-        .unwrap_or_else(Error::into_compile_error)
-        .into()
+    let input = parse_macro_input!(input as DeriveInput);
+    match derives::ModelSchema::try_from(&input) {
+        Ok(schema) => derives::DeriveModel(&schema).to_token_stream(),
+        Err(err) => err.to_compile_error(),
+    }
+    .into()
 }
 
 /// The DeriveActiveModel derive macro will implement ActiveModelTrait for ActiveModel

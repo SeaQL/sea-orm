@@ -8,14 +8,14 @@ use super::util::{
     CardinalityKind, CompoundKind, CompoundType, Junction, RelationColumns, combine_error,
     is_self_entity,
 };
-use super::{expand_typed_column, model::DeriveModel};
+use super::{ModelSchema, expand_typed_column, model::ModelTraitImpl};
 use heck::ToUpperCamelCase;
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::{format_ident, quote};
 use std::collections::{BTreeMap, HashMap};
 use syn::{
     Attribute, Data, Expr, Field, Fields, ItemStruct, Lit, LitStr, Meta, Type, TypePath,
-    Visibility, parse_quote, punctuated::Punctuated, token::Comma,
+    parse_quote, punctuated::Punctuated, token::Comma,
 };
 
 pub fn expand_sea_orm_model(input: ItemStruct, compact: bool) -> syn::Result<TokenStream> {
@@ -1299,13 +1299,15 @@ impl<'a> ModelExSchema<'a> {
     }
 }
 
-pub fn expand_derive_model_ex(
-    vis: &Visibility,
-    ident: Ident,
-    data: Data,
-    attrs: Vec<Attribute>,
-) -> syn::Result<TokenStream> {
-    let schema = ModelExSchema::from_data(&data, &attrs, &ident)?;
+pub fn expand_derive_model_ex(input: &syn::DeriveInput) -> syn::Result<TokenStream> {
+    if input.ident != "ModelEx" {
+        return Err(syn::Error::new(
+            input.ident.span(),
+            "Struct name must be ModelEx",
+        ));
+    }
+    let vis = &input.vis;
+    let schema = ModelExSchema::from_data(&input.data, &input.attrs, &input.ident)?;
     let compact = schema.compact;
     let model_fields = schema
         .fields
@@ -1322,7 +1324,8 @@ pub fn expand_derive_model_ex(
         })
         .collect::<Vec<_>>();
 
-    let impl_model_trait = DeriveModel::new(&ident, &data, &attrs)?.impl_model_trait();
+    let model = ModelSchema::try_from(input)?;
+    let impl_model_trait = ModelTraitImpl(&model);
 
     let impl_from_model = quote! {
         impl Model {
@@ -1405,7 +1408,7 @@ pub fn expand_derive_model_ex(
         quote!()
     };
 
-    let (typed_column, typed_column_const) = expand_typed_column(vis, &data)?;
+    let (typed_column, typed_column_const) = expand_typed_column(vis, &input.data)?;
 
     let (entity_find_by_key, loader_filter_by_key) = expand_find_by_unique_key(&schema);
 
