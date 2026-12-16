@@ -621,14 +621,14 @@ impl BelongsToAttr {
             to
         };
 
-        let from = match from.map(RelationColumns::from_lit).transpose() {
+        let from = match from.as_ref().map(RelationColumns::from_lit).transpose() {
             Ok(from) => from,
             Err(err) => {
                 combine_error(&mut error, err);
                 None
             }
         };
-        let to = match to.map(RelationColumns::from_lit).transpose() {
+        let to = match to.as_ref().map(RelationColumns::from_lit).transpose() {
             Ok(to) => to,
             Err(err) => {
                 combine_error(&mut error, err);

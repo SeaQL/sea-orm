@@ -14,6 +14,10 @@ pub(crate) fn await_token() -> TokenStream {
     }
 }
 
+pub(super) fn box_pin() -> Option<TokenStream> {
+    cfg!(feature = "async").then(|| quote!(Box::pin))
+}
+
 pub(crate) fn async_body(body: TokenStream) -> TokenStream {
     if cfg!(feature = "async") {
         quote!(async move { #body })
@@ -47,7 +51,7 @@ impl RelationColumns {
     /// For example:
     /// `cake_id` or `Column::CakeId` -> `CakeId`;
     /// `(user_id, post_id)` -> `UserId`, `PostId`.
-    pub(crate) fn from_lit(lit: LitStr) -> syn::Result<Self> {
+    pub(crate) fn from_lit(lit: &LitStr) -> syn::Result<Self> {
         let paths = if lit.value().starts_with('(') {
             lit.parse_with(|input: syn::parse::ParseStream<'_>| {
                 let content;
@@ -69,10 +73,8 @@ impl RelationColumns {
                 let Some(segment) = path.segments.last() else {
                     return Err(syn::Error::new_spanned(path, "expected column path"));
                 };
-                Ok(Ident::new(
-                    &escape_rust_keyword(segment.ident.to_string().to_upper_camel_case()),
-                    segment.ident.span(),
-                ))
+                let name = segment.ident.to_string().to_upper_camel_case();
+                parse_ident(&escape_rust_keyword(name), segment.ident.span())
             })
             .collect::<syn::Result<Vec<_>>>()?;
 

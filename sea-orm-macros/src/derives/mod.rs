@@ -37,7 +37,7 @@ pub(crate) use active_enum::DeriveActiveEnum;
 pub(crate) use active_enum_display::Display;
 pub(crate) use active_model::DeriveActiveModel;
 pub use active_model_behavior::*;
-pub use active_model_ex::*;
+pub(crate) use active_model_ex::DeriveActiveModelEx;
 pub use arrow_schema::*;
 pub(crate) use column::DeriveColumn;
 pub(crate) use derive_iden::DeriveIden;
