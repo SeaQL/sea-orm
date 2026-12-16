@@ -47,7 +47,7 @@ serde = { version = "1.0", features = ["derive"] }
 [features]
 async           = []
 default         = ["derive"]
-derive          = ["syn/clone-impls", "syn/full"]
+derive          = ["syn/clone-impls", "syn/full", "syn/visit"]
 entity-registry = []
 postgres-array  = []
 seaography      = ["proc-macro-crate"]

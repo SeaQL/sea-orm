@@ -1357,16 +1357,16 @@ pub fn derive_iden(input: TokenStream) -> TokenStream {
 #[cfg(feature = "derive")]
 #[proc_macro_derive(DeriveArrowSchema, attributes(sea_orm))]
 pub fn derive_arrow_schema(input: TokenStream) -> TokenStream {
-    let derive_input = parse_macro_input!(input as DeriveInput);
-
-    match derives::expand_derive_arrow_schema(
-        derive_input.ident,
-        derive_input.data,
-        derive_input.attrs,
-    ) {
-        Ok(token_stream) => token_stream.into(),
-        Err(e) => e.to_compile_error().into(),
+    let input = parse_macro_input!(input as DeriveInput);
+    if !cfg!(feature = "with-arrow") {
+        return TokenStream::new();
     }
+
+    match derives::DeriveArrowSchema::try_from(&input) {
+        Ok(schema) => schema.to_token_stream(),
+        Err(err) => err.to_compile_error(),
+    }
+    .into()
 }
 
 #[cfg(feature = "derive")]
