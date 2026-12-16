@@ -191,9 +191,11 @@ fn expand_entity_model(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStr
 pub fn derive_model_ex(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
 
-    derives::expand_derive_model_ex(&input)
-        .unwrap_or_else(Error::into_compile_error)
-        .into()
+    match derives::DeriveModelEx::try_from(&input) {
+        Ok(model) => model.to_token_stream(),
+        Err(err) => err.to_compile_error(),
+    }
+    .into()
 }
 
 /// Derive a complex active model with relational fields

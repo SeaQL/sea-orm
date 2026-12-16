@@ -21,7 +21,6 @@ path       = "src/lib.rs"
 proc-macro = true
 
 [dependencies]
-bae = { version = "0.2", package = "sea-bae", default-features = false, optional = true }
 heck = { version = "0.5", default-features = false }
 itertools = "0.14"
 pluralizer = { version = "0.5" }
@@ -48,7 +47,7 @@ serde = { version = "1.0", features = ["derive"] }
 [features]
 async           = []
 default         = ["derive"]
-derive          = ["bae", "syn/clone-impls", "syn/full"]
+derive          = ["syn/clone-impls", "syn/full"]
 entity-registry = []
 postgres-array  = []
 seaography      = ["proc-macro-crate"]

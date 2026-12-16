@@ -328,26 +328,3 @@ fn flattened_enum_without_custom_error_rejects_conflicting_attributes() {
     assert!(matches!(second.value, Some(Value::Number(n)) if n.base10_digits() == "1"));
     assert!(Attrs::try_from(&attrs[..]).is_err());
 }
-
-pub mod compound_attr {
-    use bae::FromAttributes;
-
-    /// Attributes for compound model fields
-    #[derive(Default, FromAttributes)]
-    pub struct SeaOrm {
-        pub has_one: Option<()>,
-        pub has_many: Option<()>,
-        pub belongs_to: Option<()>,
-        pub self_ref: Option<()>,
-        pub skip_fk: Option<()>,
-        pub via: Option<syn::LitStr>,
-        pub via_rel: Option<syn::LitStr>,
-        pub from: Option<syn::LitStr>,
-        pub to: Option<syn::LitStr>,
-        pub relation_enum: Option<syn::LitStr>,
-        pub relation_reverse: Option<syn::LitStr>,
-        pub reverse: Option<()>,
-        pub on_update: Option<syn::LitStr>,
-        pub on_delete: Option<syn::LitStr>,
-    }
-}

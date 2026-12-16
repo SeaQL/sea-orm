@@ -13,26 +13,28 @@ pub fn column_type_expr(column_type: Option<&Expr>, ty: &Type, field_span: Span)
     }
 }
 
-pub fn column_type_wrapper(
-    column_type: &Option<String>,
+fn column_type_variant(expr: &Expr) -> Option<&Ident> {
+    let constructor = match expr {
+        Expr::Call(call) => call.func.as_ref(),
+        other => other,
+    };
+    let Expr::Path(path) = constructor else {
+        return None;
+    };
+    path.path.get_ident()
+}
+
+pub(super) fn column_type_wrapper(
+    column_type: Option<&Expr>,
     field_type: &Type,
     field_span: Span,
 ) -> Option<Ident> {
-    let (nullable, field_type) = if let Type::Path(type_path) = field_type
-        && let Some(inner) = generic_type_arg(type_path, "Option")
-    {
-        (true, inner)
-    } else {
-        (false, field_type)
-    };
+    let inner = type_path(field_type).and_then(|path| generic_type_arg(path, "Option"));
+    let nullable = inner.is_some();
+    let field_type = inner.unwrap_or(field_type);
 
-    if let Some(column_type) = column_type {
-        let column_type = if let Some((prefix, _)) = column_type.split_once('(') {
-            prefix
-        } else {
-            column_type
-        };
-        let value_type = match column_type {
+    if let Some(variant) = column_type.and_then(column_type_variant) {
+        let value_type = match variant.to_string().as_str() {
             "String" | "Text" => {
                 if nullable {
                     Some("StringColumnNullable")
@@ -66,9 +68,7 @@ pub fn column_type_wrapper(
         }
     }
 
-    let Type::Path(field_type) = field_type else {
-        return None;
-    };
+    let field_type = type_path(field_type)?;
 
     let value_type = if is_type(field_type, "bool") {
         Some("BoolColumn")
