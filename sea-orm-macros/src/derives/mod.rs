@@ -33,7 +33,7 @@ mod value_type_match;
 
 pub(crate) use active_enum::DeriveActiveEnum;
 pub(crate) use active_enum_display::Display;
-pub use active_model::*;
+pub(crate) use active_model::DeriveActiveModel;
 pub use active_model_behavior::*;
 pub use active_model_ex::*;
 pub use arrow_schema::*;
@@ -52,6 +52,8 @@ pub(crate) use primary_key::DerivePrimaryKey;
 #[cfg(feature = "seaography")]
 pub(crate) use related_entity::DeriveRelatedEntity;
 pub(crate) use relation::DeriveRelation;
+#[cfg(feature = "with-json")]
+pub(crate) use serde_attributes::SerdeMeta;
 pub use try_getable_from_json::*;
 pub use typed_column::*;
 pub(crate) use value_type::DeriveValueType;

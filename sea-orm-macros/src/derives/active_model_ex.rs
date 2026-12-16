@@ -1,4 +1,4 @@
-use super::active_model::ActiveModelFields;
+use super::active_model::ActiveModelTraitMethods;
 use super::attributes::compound_attr;
 use super::model_ex::{infer_relation_name_from_entity, relation_variant_ident};
 use super::util::{
@@ -6,10 +6,11 @@ use super::util::{
     async_return_type, await_token, clone_with_mixed_site_span, consume_meta, escape_rust_keyword,
     is_self_entity, trim_starting_raw_identifier,
 };
+use super::{ModelSchema, model_schema::ModelField};
 use heck::ToUpperCamelCase;
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::{format_ident, quote};
-use syn::{Attribute, Data, LitStr, PathArguments, Type, TypePath, Visibility};
+use syn::{DeriveInput, LitStr, PathArguments, Type, TypePath};
 
 enum RelationAttr {
     BelongsTo {
@@ -353,11 +354,10 @@ impl<'a> Field<'a> {
 struct Fields<'a>(Vec<Field<'a>>);
 
 impl<'a> Fields<'a> {
-    fn from_fields(fields: &'a syn::FieldsNamed, model_kind: ModelKind) -> syn::Result<Self> {
+    fn from_fields(fields: &'a [ModelField<'_>], model_kind: ModelKind) -> syn::Result<Self> {
         let fields = fields
-            .named
             .iter()
-            .map(|field| Field::from_field(field, model_kind))
+            .map(|field| Field::from_field(field.original, model_kind))
             .collect::<syn::Result<Vec<_>>>()?;
 
         Ok(Self(fields))
@@ -863,8 +863,7 @@ impl<'a> Output<'a> {
 }
 
 fn expand_active_model_ex<'a>(
-    vis: &Visibility,
-    model_fields: &syn::FieldsNamed,
+    model: &ModelSchema<'_>,
     fields: &'a Fields<'a>,
     active_model_action: TokenStream,
 ) -> syn::Result<TokenStream> {
@@ -873,8 +872,12 @@ fn expand_active_model_ex<'a>(
         Some(quote!('a, C)),
     );
 
-    let active_model_trait_methods =
-        ActiveModelFields::new(model_fields)?.impl_active_model_trait_methods();
+    let vis = model.vis;
+    let active_model_trait_methods: ActiveModelTraitMethods = model
+        .fields
+        .iter()
+        .filter_map(|field| Some((field.ident, field.column.as_ref()?)))
+        .collect();
     let Output {
         model_field_defs,
         active_model_setters,
@@ -1491,53 +1494,26 @@ impl Relation<'_> {
     }
 }
 
-pub fn expand_derive_active_model_ex(
-    vis: &Visibility,
-    ident: &Ident,
-    data: &Data,
-    attrs: &[Attribute],
-) -> syn::Result<TokenStream> {
-    let mut compact = false;
+pub fn expand_derive_active_model_ex(input: &DeriveInput) -> syn::Result<TokenStream> {
+    if input.ident != "ModelEx" {
+        return Err(syn::Error::new(
+            input.ident.span(),
+            "Struct name must be ModelEx",
+        ));
+    }
 
-    attrs
-        .iter()
-        .filter(|attr| attr.path().is_ident("sea_orm"))
-        .try_for_each(|attr| {
-            attr.parse_nested_meta(|meta| {
-                if meta.path.is_ident("compact_model") {
-                    compact = true;
-                } else {
-                    consume_meta(meta);
-                }
-                Ok(())
-            })
-        })?;
-
+    let model = ModelSchema::try_from(input)?;
+    let compact = model.attrs.compact_model;
     let model_kind = if compact {
         ModelKind::Compact
     } else {
         ModelKind::Dense
     };
-    let Data::Struct(syn::DataStruct {
-        fields: syn::Fields::Named(model_fields),
-        ..
-    }) = data
-    else {
-        return Err(syn::Error::new_spanned(
-            ident,
-            "You can only derive DeriveActiveModelEx on structs",
-        ));
-    };
-    let fields = Fields::from_fields(model_fields, model_kind)?;
+    let fields = Fields::from_fields(&model.fields, model_kind)?;
     let active_model_action_tokens = if compact {
         ActiveModelActionTokens::default()
     } else {
         ActiveModelActionTokens::from_fields(&fields)?
     };
-    expand_active_model_ex(
-        vis,
-        model_fields,
-        &fields,
-        active_model_action_tokens.expand(),
-    )
+    expand_active_model_ex(&model, &fields, active_model_action_tokens.expand())
 }
