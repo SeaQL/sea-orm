@@ -1,252 +1,240 @@
-use super::attributes::value_type_attr;
-use super::value_type_match::{array_type_expr, can_try_from_u64, column_type_expr};
-use proc_macro2::{Span, TokenStream};
-use quote::quote;
-use syn::{Field, Ident, Type, punctuated::Punctuated, spanned::Spanned, token::Comma};
+use super::attributes::{define_attrs, parse_optional_attr};
+use super::value_type_match::{
+    array_type_expr, can_try_from_u64, column_type_expr, option_inner_type,
+};
+use proc_macro2::{Ident, Span, TokenStream};
+use quote::{ToTokens, quote, quote_spanned};
+use syn::{
+    Data, DataStruct, DeriveInput, Expr, Field, Fields, LitStr, Type, parse_quote, spanned::Spanned,
+};
 
-#[allow(clippy::large_enum_variant)]
-enum DeriveValueType {
-    TupleStruct(DeriveValueTypeStruct),
-    StringLike(DeriveValueTypeString),
+define_attrs! { sea_orm =>
+    struct ValueTypeAttrs {
+        column_type: Option<LitStr>,
+        array_type: Option<LitStr>,
+        value_type: Option<LitStr>,
+        from_str: Option<LitStr>,
+        to_str: Option<LitStr>,
+        try_from_u64: bool,
+        try_getable_array: bool,
+    }
 }
 
-struct DeriveValueTypeStruct {
-    name: syn::Ident,
-    ty: Type,
-    column_type: TokenStream,
-    array_type: TokenStream,
-    can_try_from_u64: bool,
-    /// Opt-in `#[sea_orm(try_getable_array)]`: also implement `TryGetableArray`.
-    try_getable_array: bool,
+enum Storage<'a> {
+    TupleStruct {
+        field: &'a Field,
+        inner: &'a Type,
+        array_type: Option<Expr>,
+        try_from_u64: bool,
+        try_getable_array: bool,
+    },
+    String {
+        from_str: Expr,
+        to_str: Expr,
+    },
 }
 
-#[derive(Default)]
-struct DeriveValueTypeStructAttrs {
-    column_type: Option<TokenStream>,
-    array_type: Option<TokenStream>,
-    try_from_u64: bool,
-    try_getable_array: bool,
+pub(crate) struct DeriveValueType<'a> {
+    ident: &'a Ident,
+    column_type: Option<Expr>,
+    storage: Storage<'a>,
 }
 
-impl TryFrom<value_type_attr::SeaOrm> for DeriveValueTypeStructAttrs {
+impl<'a> TryFrom<&'a DeriveInput> for DeriveValueType<'a> {
     type Error = syn::Error;
 
-    fn try_from(attrs: value_type_attr::SeaOrm) -> syn::Result<Self> {
-        Ok(Self {
-            column_type: attrs.column_type.map(|s| s.parse()).transpose()?,
-            array_type: attrs.array_type.map(|s| s.parse()).transpose()?,
-            try_from_u64: attrs.try_from_u64.is_some(),
-            try_getable_array: attrs.try_getable_array.is_some(),
-        })
-    }
-}
-
-struct DeriveValueTypeString {
-    name: syn::Ident,
-    from_str: Option<TokenStream>,
-    to_str: Option<TokenStream>,
-    column_type: Option<TokenStream>,
-}
-
-struct DeriveValueTypeStringAttrs {
-    from_str: Option<TokenStream>,
-    to_str: Option<TokenStream>,
-    column_type: Option<TokenStream>,
-}
-
-impl TryFrom<value_type_attr::SeaOrm> for DeriveValueTypeStringAttrs {
-    type Error = syn::Error;
-
-    fn try_from(attrs: value_type_attr::SeaOrm) -> syn::Result<Self> {
-        let value_type = attrs.value_type.map(|s| s.value());
-        assert_eq!(value_type.as_deref(), Some("String"));
-
-        Ok(Self {
-            from_str: attrs.from_str.map(|s| s.parse()).transpose()?,
-            to_str: attrs.to_str.map(|s| s.parse()).transpose()?,
-            column_type: attrs.column_type.map(|s| s.parse()).transpose()?,
-        })
-    }
-}
-
-impl DeriveValueType {
-    fn new(input: syn::DeriveInput) -> syn::Result<Self> {
-        // Produce an error if the macro attributes are malformed
-        let value_type_attr = value_type_attr::SeaOrm::try_from_attributes(&input.attrs)?;
-
-        // If some attributes were set, inspect the optional `value_type`
-        let value_type = if let Some(ref value_type_attr) = value_type_attr {
-            value_type_attr.value_type.as_ref().map(|s| s.value())
+    fn try_from(input: &'a DeriveInput) -> syn::Result<Self> {
+        let attrs = ValueTypeAttrs::try_from(input.attrs.as_slice())?;
+        let storage = if let Some(value_type) = &attrs.value_type {
+            if value_type.value() != "String" {
+                return Err(syn::Error::new(
+                    value_type.span(),
+                    r#"`value_type` only supports "String""#,
+                ));
+            }
+            Storage::String {
+                from_str: parse_optional_attr("from_str", attrs.from_str.as_ref())?
+                    .unwrap_or_else(|| parse_quote!(std::str::FromStr::from_str)),
+                to_str: parse_optional_attr("to_str", attrs.to_str.as_ref())?
+                    .unwrap_or_else(|| parse_quote!(std::string::ToString::to_string)),
+            }
         } else {
-            None
+            let field = tuple_field(input)?;
+            let inner = option_inner_type(&field.ty).unwrap_or(&field.ty);
+            Storage::TupleStruct {
+                field,
+                inner,
+                array_type: parse_optional_attr("array_type", attrs.array_type.as_ref())?,
+                try_from_u64: attrs.try_from_u64 || can_try_from_u64(inner),
+                try_getable_array: attrs.try_getable_array,
+            }
         };
 
-        // If either `value_type` is unset, or no attributes were passed, assume
-        // `DeriveValueTypeStruct`. If no attrs were set, use default values.
-        if value_type.is_none() || value_type_attr.is_none() {
-            let value_type_attr = if let Some(value_type_attr) = value_type_attr {
-                value_type_attr.try_into()?
-            } else {
-                DeriveValueTypeStructAttrs::default()
-            };
+        Ok(Self {
+            ident: &input.ident,
+            column_type: parse_optional_attr("column_type", attrs.column_type.as_ref())?,
+            storage,
+        })
+    }
+}
 
-            match input.data {
-                syn::Data::Struct(syn::DataStruct {
-                    fields: syn::Fields::Unnamed(syn::FieldsUnnamed { unnamed, .. }),
-                    ..
-                }) => {
-                    return DeriveValueTypeStruct::new(input.ident, value_type_attr, unnamed)
-                        .map(Self::TupleStruct);
-                }
-                _ => {
-                    return Err(syn::Error::new_spanned(
-                        input,
-                        "You can only derive `DeriveValueType` on a struct with a single unnamed field, unless `value_type` is set.",
-                    ));
+impl ToTokens for DeriveValueType<'_> {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        self.impl_into_value(tokens);
+        self.impl_try_getable(tokens);
+        self.impl_value_type(tokens);
+        self.impl_nullable(tokens);
+
+        let ident = self.ident;
+        tokens.extend(quote_spanned! {Span::mixed_site()=>
+            #[automatically_derived]
+            impl sea_orm::IntoActiveValue<#ident> for #ident {
+                fn into_active_value(self) -> sea_orm::ActiveValue<#ident> {
+                    sea_orm::ActiveValue::Set(self)
                 }
             }
+        });
+
+        if cfg!(feature = "postgres-array") {
+            tokens.extend(quote! {
+                #[automatically_derived]
+                impl sea_orm::sea_query::postgres_array::NotU8 for #ident {}
+            });
         }
 
-        let value_type_attr = value_type_attr.unwrap();
-        let value_type = value_type.unwrap();
+        let Storage::TupleStruct {
+            field,
+            try_from_u64,
+            try_getable_array,
+            ..
+        } = &self.storage
+        else {
+            return;
+        };
 
-        match value_type.as_str() {
-            "String" => DeriveValueTypeString::new(input.ident, value_type_attr.try_into()?)
-                .map(Self::StringLike),
-            _ => Err(syn::Error::new_spanned(
-                input.ident,
-                r#"Please specify value_type = "String""#,
-            )),
+        if *try_from_u64 {
+            self.impl_try_from_u64(tokens);
         }
-    }
-
-    fn expand(&self) -> syn::Result<TokenStream> {
-        Ok(match self {
-            Self::TupleStruct(s) => s.impl_value_type(),
-            Self::StringLike(s) => s.impl_value_type(),
-        })
+        if cfg!(feature = "postgres-array") && *try_getable_array {
+            self.impl_try_getable_array(tokens, &field.ty);
+        }
     }
 }
 
-impl DeriveValueTypeStruct {
-    fn new(
-        name: Ident,
-        attrs: DeriveValueTypeStructAttrs,
-        fields: Punctuated<Field, Comma>,
-    ) -> syn::Result<Self> {
-        let Some(field) = fields.into_iter().next() else {
-            return Err(syn::Error::new_spanned(
-                name,
-                "You can only derive `DeriveValueType` on tuple struct with 1 inner value",
-            ));
+impl DeriveValueType<'_> {
+    fn impl_into_value(&self, tokens: &mut TokenStream) {
+        let ident = self.ident;
+        let span = Span::mixed_site();
+        let into_value = match &self.storage {
+            Storage::TupleStruct { .. } => quote_spanned!(span=> source.0.into()),
+            Storage::String { to_str, .. } => quote_spanned!(span=> (#to_str)(&source).into()),
         };
 
-        let field_span = field.span();
-        let ty = field.ty;
-        let field_type: String = quote! { #ty }
-            .to_string() //E.g.: "Option < String >"
-            .split_whitespace()
-            .collect(); // Remove all whitespace
-        let field_type = if field_type.starts_with("Option<") {
-            &field_type[7..(field_type.len() - 1)] // Extract `T` out of `Option<T>`
-        } else {
-            field_type.as_str()
-        };
-
-        let column_type = column_type_expr(attrs.column_type, field_type, field_span);
-        let array_type = array_type_expr(attrs.array_type, field_type, field_span);
-        let can_try_from_u64 = attrs.try_from_u64 || can_try_from_u64(field_type);
-
-        Ok(Self {
-            name,
-            ty,
-            column_type,
-            array_type,
-            can_try_from_u64,
-            try_getable_array: attrs.try_getable_array,
-        })
-    }
-
-    fn impl_value_type(&self) -> TokenStream {
-        let name = &self.name;
-        let field_type = &self.ty;
-        let column_type = &self.column_type;
-        let array_type = &self.array_type;
-
-        let try_from_u64_impl = if self.can_try_from_u64 {
-            quote!(
-                #[automatically_derived]
-                impl sea_orm::TryFromU64 for #name {
-                    fn try_from_u64(n: u64) -> Result<Self, sea_orm::DbErr> {
-                        use std::convert::TryInto;
-                        Ok(Self(n.try_into().map_err(|e| sea_orm::DbErr::TryIntoErr {
-                            from: stringify!(u64),
-                            into: stringify!(#name),
-                            source: std::sync::Arc::new(e),
-                        })?))
-                    }
-                }
-            )
-        } else {
-            quote!()
-        };
-
-        let impl_not_u8 = if cfg!(feature = "postgres-array") {
-            quote!(
-                #[automatically_derived]
-                impl sea_orm::sea_query::postgres_array::NotU8 for #name {}
-            )
-        } else {
-            quote!()
-        };
-
-        let impl_try_getable_array = if cfg!(feature = "postgres-array") && self.try_getable_array {
-            quote!(
-                #[automatically_derived]
-                impl sea_orm::TryGetableArray for #name {
-                    fn try_get_by<I: sea_orm::ColIdx>(res: &sea_orm::QueryResult, index: I)
-                        -> std::result::Result<Vec<Self>, sea_orm::TryGetError> {
-                        Ok(<Vec<#field_type> as sea_orm::TryGetable>::try_get_by(res, index)?
-                            .into_iter()
-                            .map(#name)
-                            .collect())
-                    }
-                }
-            )
-        } else {
-            quote!()
-        };
-
-        quote!(
+        tokens.extend(quote_spanned! {span=>
             #[automatically_derived]
-            impl std::convert::From<#name> for sea_orm::Value {
-                fn from(source: #name) -> Self {
-                    source.0.into()
+            impl std::convert::From<#ident> for sea_orm::Value {
+                fn from(source: #ident) -> Self {
+                    #into_value
                 }
             }
+        });
+    }
 
+    fn impl_try_getable(&self, tokens: &mut TokenStream) {
+        let ident = self.ident;
+        let span = Span::mixed_site();
+        let (try_get, try_get_optional) = match &self.storage {
+            Storage::TupleStruct { field, .. } => {
+                let ty = &field.ty;
+                (
+                    quote_spanned!(span=> <#ty as sea_orm::TryGetable>::try_get_by(res, idx).map(Self)),
+                    quote_spanned! {span=>
+                        <#ty as sea_orm::TryGetable>::try_get_by_optional(res, idx)
+                            .map(|value| value.map(Self))
+                    },
+                )
+            }
+            Storage::String { from_str, .. } => (
+                quote_spanned! {span=>
+                    let string = <String as sea_orm::TryGetable>::try_get_by(res, idx)?;
+                    (#from_str)(&string).map_err(|err| {
+                        sea_orm::TryGetError::DbErr(sea_orm::DbErr::TryIntoErr {
+                            from: "String",
+                            into: stringify!(#ident),
+                            source: std::sync::Arc::new(err),
+                        })
+                    })
+                },
+                quote_spanned! {span=>
+                    <String as sea_orm::TryGetable>::try_get_by_optional(res, idx)?
+                        .map(|string| (#from_str)(&string).map_err(|err| {
+                            sea_orm::TryGetError::DbErr(sea_orm::DbErr::Type(format!("{:?}", err)))
+                        }))
+                        .transpose()
+                },
+            ),
+        };
+
+        tokens.extend(quote_spanned! {span=>
             #[automatically_derived]
-            impl sea_orm::TryGetable for #name {
+            impl sea_orm::TryGetable for #ident {
                 fn try_get_by<I: sea_orm::ColIdx>(res: &sea_orm::QueryResult, idx: I)
                     -> std::result::Result<Self, sea_orm::TryGetError> {
-                    <#field_type as sea_orm::TryGetable>::try_get_by(res, idx).map(|v| #name(v))
+                    #try_get
                 }
 
                 fn try_get_by_optional<I: sea_orm::ColIdx>(res: &sea_orm::QueryResult, idx: I)
                     -> std::result::Result<Option<Self>, sea_orm::TryGetError> {
-                    <#field_type as sea_orm::TryGetable>::try_get_by_optional(res, idx)
-                        .map(|value| value.map(#name))
+                    #try_get_optional
                 }
             }
+        });
+    }
 
+    fn impl_value_type(&self, tokens: &mut TokenStream) {
+        let ident = self.ident;
+        let span = Span::mixed_site();
+        let (try_from, column_type, array_type) = match &self.storage {
+            Storage::TupleStruct {
+                field,
+                inner,
+                array_type,
+                ..
+            } => {
+                let ty = &field.ty;
+                (
+                    quote_spanned!(span=> <#ty as sea_orm::sea_query::ValueType>::try_from(v).map(Self)),
+                    column_type_expr(self.column_type.as_ref(), inner, field.span()),
+                    array_type_expr(array_type.as_ref(), inner, field.span()),
+                )
+            }
+            Storage::String { from_str, .. } => {
+                let column_type = match &self.column_type {
+                    Some(ty) => quote!(sea_orm::sea_query::ColumnType::#ty),
+                    None => quote!(sea_orm::sea_query::ColumnType::String(
+                        sea_orm::sea_query::StringLen::None
+                    )),
+                };
+                (
+                    quote_spanned! {span=>
+                        let string = <String as sea_orm::sea_query::ValueType>::try_from(v)?;
+                        (#from_str)(&string).map_err(|_| sea_orm::sea_query::ValueTypeErr)
+                    },
+                    column_type,
+                    quote!(sea_orm::sea_query::ArrayType::String),
+                )
+            }
+        };
+
+        tokens.extend(quote_spanned! {span=>
             #[automatically_derived]
-            impl sea_orm::sea_query::ValueType for #name {
+            impl sea_orm::sea_query::ValueType for #ident {
                 fn try_from(v: sea_orm::Value) -> std::result::Result<Self, sea_orm::sea_query::ValueTypeErr> {
-                    <#field_type as sea_orm::sea_query::ValueType>::try_from(v).map(|v| #name(v))
+                    #try_from
                 }
 
                 fn type_name() -> std::string::String {
-                    stringify!(#name).to_owned()
+                    stringify!(#ident).to_owned()
                 }
 
                 fn array_type() -> sea_orm::sea_query::ArrayType {
@@ -257,139 +245,88 @@ impl DeriveValueTypeStruct {
                     #column_type
                 }
             }
+        });
+    }
 
+    fn impl_nullable(&self, tokens: &mut TokenStream) {
+        let ident = self.ident;
+        let span = Span::mixed_site();
+        let null = match &self.storage {
+            Storage::TupleStruct { field, .. } => {
+                let ty = &field.ty;
+                quote!(<#ty as sea_orm::sea_query::Nullable>::null())
+            }
+            Storage::String { .. } => quote!(sea_orm::Value::String(None)),
+        };
+
+        tokens.extend(quote_spanned! {span=>
             #[automatically_derived]
-            impl sea_orm::sea_query::Nullable for #name {
+            impl sea_orm::sea_query::Nullable for #ident {
                 fn null() -> sea_orm::Value {
-                    <#field_type as sea_orm::sea_query::Nullable>::null()
+                    #null
                 }
             }
+        });
+    }
 
+    fn impl_try_from_u64(&self, tokens: &mut TokenStream) {
+        let ident = self.ident;
+        tokens.extend(quote! {
             #[automatically_derived]
-            impl sea_orm::IntoActiveValue<#name> for #name {
-                fn into_active_value(self) -> sea_orm::ActiveValue<#name> {
-                    sea_orm::ActiveValue::Set(self)
+            impl sea_orm::TryFromU64 for #ident {
+                fn try_from_u64(n: u64) -> std::result::Result<Self, sea_orm::DbErr> {
+                    use std::convert::TryInto;
+                    Ok(Self(n.try_into().map_err(|e| sea_orm::DbErr::TryIntoErr {
+                        from: stringify!(u64),
+                        into: stringify!(#ident),
+                        source: std::sync::Arc::new(e),
+                    })?))
                 }
             }
+        });
+    }
 
-            #try_from_u64_impl
-
-            #impl_not_u8
-
-            #impl_try_getable_array
-        )
+    fn impl_try_getable_array(&self, tokens: &mut TokenStream, ty: &Type) {
+        let ident = self.ident;
+        tokens.extend(quote! {
+            #[automatically_derived]
+            impl sea_orm::TryGetableArray for #ident {
+                fn try_get_by<I: sea_orm::ColIdx>(res: &sea_orm::QueryResult, index: I)
+                    -> std::result::Result<Vec<Self>, sea_orm::TryGetError> {
+                    Ok(<Vec<#ty> as sea_orm::TryGetable>::try_get_by(res, index)?
+                        .into_iter()
+                        .map(Self)
+                        .collect())
+                }
+            }
+        });
     }
 }
 
-impl DeriveValueTypeString {
-    fn new(name: Ident, attrs: DeriveValueTypeStringAttrs) -> syn::Result<Self> {
-        Ok(Self {
-            name,
-            from_str: attrs.from_str,
-            to_str: attrs.to_str,
-            column_type: attrs.column_type,
-        })
+fn tuple_field(input: &DeriveInput) -> syn::Result<&Field> {
+    let Data::Struct(DataStruct {
+        fields: Fields::Unnamed(fields),
+        ..
+    }) = &input.data
+    else {
+        return Err(syn::Error::new(
+            input.ident.span(),
+            r#"`DeriveValueType` requires a tuple struct with one field unless `value_type = "String"` is set"#,
+        ));
+    };
+    let mut iter = fields.unnamed.iter();
+    let Some(field) = iter.next() else {
+        return Err(syn::Error::new_spanned(
+            fields,
+            "expected one unnamed field",
+        ));
+    };
+    if let Some(extra) = iter.next() {
+        return Err(syn::Error::new_spanned(
+            extra,
+            "expected only one unnamed field",
+        ));
     }
 
-    fn impl_value_type(&self) -> TokenStream {
-        let name = &self.name;
-        let from_str = match &self.from_str {
-            Some(from_str) => from_str,
-            None => &quote!(std::str::FromStr::from_str),
-        };
-        let to_str = match &self.to_str {
-            Some(to_str) => to_str,
-            None => &quote!(std::string::ToString::to_string),
-        };
-        let column_type = match &self.column_type {
-            Some(column_type) => column_type,
-            None => &quote!(String(sea_orm::sea_query::StringLen::None)),
-        };
-        let source = Ident::new("source", Span::mixed_site());
-        let res = Ident::new("res", Span::mixed_site());
-        let idx = Ident::new("idx", Span::mixed_site());
-        let string = Ident::new("string", Span::mixed_site());
-        let err = Ident::new("err", Span::mixed_site());
-        let value = Ident::new("v", Span::mixed_site());
-
-        let impl_not_u8 = if cfg!(feature = "postgres-array") {
-            quote!(
-                #[automatically_derived]
-                impl sea_orm::sea_query::postgres_array::NotU8 for #name {}
-            )
-        } else {
-            quote!()
-        };
-
-        quote!(
-            #[automatically_derived]
-            impl std::convert::From<#name> for sea_orm::Value {
-                fn from(#source: #name) -> Self {
-                    #to_str(&#source).into()
-                }
-            }
-
-            #[automatically_derived]
-            impl sea_orm::TryGetable for #name {
-                fn try_get_by<I: sea_orm::ColIdx>(#res: &sea_orm::QueryResult, #idx: I)
-                    -> std::result::Result<Self, sea_orm::TryGetError> {
-                    let #string = String::try_get_by(#res, #idx)?;
-                    #from_str(&#string).map_err(|#err| {
-                        sea_orm::TryGetError::DbErr(sea_orm::DbErr::TryIntoErr {
-                            from: "String",
-                            into: stringify!(#name),
-                            source: std::sync::Arc::new(#err),
-                        })
-                    })
-                }
-
-                fn try_get_by_optional<I: sea_orm::ColIdx>(res: &sea_orm::QueryResult, idx: I)
-                    -> std::result::Result<Option<Self>, sea_orm::TryGetError> {
-                    <String as sea_orm::TryGetable>::try_get_by_optional(res, idx)?
-                        .map(|string| #from_str(&string).map_err(|err| sea_orm::TryGetError::DbErr(sea_orm::DbErr::Type(format!("{err:?}")))))
-                        .transpose()
-                }
-            }
-
-            #[automatically_derived]
-            impl sea_orm::sea_query::ValueType for #name {
-                fn try_from(#value: sea_orm::Value) -> std::result::Result<Self, sea_orm::sea_query::ValueTypeErr> {
-                    let #string = <String as sea_orm::sea_query::ValueType>::try_from(#value)?;
-                    #from_str(&#string).map_err(|_| sea_orm::sea_query::ValueTypeErr)
-                }
-
-                fn type_name() -> std::string::String {
-                    stringify!(#name).to_owned()
-                }
-
-                fn array_type() -> sea_orm::sea_query::ArrayType {
-                    sea_orm::sea_query::ArrayType::String
-                }
-
-                fn column_type() -> sea_orm::sea_query::ColumnType {
-                    sea_orm::sea_query::ColumnType::#column_type
-                }
-            }
-
-            #[automatically_derived]
-            impl sea_orm::sea_query::Nullable for #name {
-                fn null() -> sea_orm::Value {
-                    sea_orm::Value::String(None)
-                }
-            }
-
-            #[automatically_derived]
-            impl sea_orm::IntoActiveValue<#name> for #name {
-                fn into_active_value(self) -> sea_orm::ActiveValue<#name> {
-                    sea_orm::ActiveValue::Set(self)
-                }
-            }
-
-            #impl_not_u8
-        )
-    }
-}
-
-pub fn expand_derive_value_type(input: syn::DeriveInput) -> syn::Result<TokenStream> {
-    DeriveValueType::new(input)?.expand()
+    Ok(field)
 }

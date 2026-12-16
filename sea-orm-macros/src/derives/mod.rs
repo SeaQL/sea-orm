@@ -50,4 +50,4 @@ pub use related_entity::*;
 pub use relation::*;
 pub use try_getable_from_json::*;
 pub use typed_column::*;
-pub use value_type::*;
+pub(crate) use value_type::DeriveValueType;

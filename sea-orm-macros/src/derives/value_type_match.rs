@@ -1,20 +1,13 @@
 use proc_macro2::{Span, TokenStream};
 use quote::quote_spanned;
-use syn::{GenericArgument, Ident, LitStr, PathArguments, Type, TypePath};
+use syn::{Expr, GenericArgument, Ident, PathArguments, Type, TypePath};
 
-pub fn column_type_expr(
-    column_type: Option<TokenStream>,
-    field_type: &str,
-    field_span: Span,
-) -> TokenStream {
+pub fn column_type_expr(column_type: Option<&Expr>, ty: &Type, field_span: Span) -> TokenStream {
     match column_type {
         Some(column_type) => {
             quote_spanned! { field_span => sea_orm::prelude::ColumnType::#column_type }
         }
         None => {
-            let ty: Type = LitStr::new(field_type, field_span)
-                .parse()
-                .expect("field type error");
             quote_spanned! { field_span => <#ty as sea_orm::sea_query::ValueType>::column_type() }
         }
     }
@@ -126,7 +119,36 @@ pub fn column_type_wrapper(
     value_type.map(|ty| Ident::new(ty, field_span))
 }
 
-fn generic_type_arg<'a>(type_path: &'a TypePath, ident: &str) -> Option<&'a Type> {
+pub(super) fn type_path(mut ty: &Type) -> Option<&TypePath> {
+    while let Type::Group(group) = ty {
+        ty = &group.elem;
+    }
+    match ty {
+        Type::Path(path) => Some(path),
+        _ => None,
+    }
+}
+
+pub(super) fn option_inner_type(ty: &Type) -> Option<&Type> {
+    let path = type_path(ty)?;
+    if path.qself.is_some() || path.path.leading_colon.is_some() || path.path.segments.len() != 1 {
+        return None;
+    }
+    generic_type_arg(path, "Option")
+}
+
+pub(super) fn has_non_incrementing_suffix(ty: &Type) -> bool {
+    let Some(segment) = type_path(ty).and_then(|path| path.path.segments.last()) else {
+        return false;
+    };
+    if !segment.arguments.is_none() {
+        return false;
+    }
+    let name = segment.ident.to_string();
+    name.ends_with("String") || name.ends_with("Uuid")
+}
+
+pub(super) fn generic_type_arg<'a>(type_path: &'a TypePath, ident: &str) -> Option<&'a Type> {
     let segment = type_path.path.segments.last()?;
     if segment.ident != ident {
         return None;
@@ -172,14 +194,7 @@ fn is_numeric_type(type_path: &TypePath) -> bool {
     }
 
     type_path.path.segments.last().is_some_and(|segment| {
-        segment.ident == "i8"
-            || segment.ident == "i16"
-            || segment.ident == "i32"
-            || segment.ident == "i64"
-            || segment.ident == "u8"
-            || segment.ident == "u16"
-            || segment.ident == "u32"
-            || segment.ident == "u64"
+        is_integer(&segment.ident)
             || segment.ident == "f32"
             || segment.ident == "f64"
             || segment.ident == "Decimal"
@@ -187,27 +202,25 @@ fn is_numeric_type(type_path: &TypePath) -> bool {
     })
 }
 
-pub fn array_type_expr(
-    array_type: Option<TokenStream>,
-    field_type: &str,
-    field_span: Span,
-) -> TokenStream {
+pub fn array_type_expr(array_type: Option<&Expr>, ty: &Type, field_span: Span) -> TokenStream {
     match array_type {
         Some(array_type) => {
             quote_spanned! { field_span => sea_orm::sea_query::ArrayType::#array_type }
         }
         None => {
-            let ty: Type = LitStr::new(field_type, field_span)
-                .parse()
-                .expect("field type error");
             quote_spanned! { field_span => <#ty as sea_orm::sea_query::ValueType>::array_type() }
         }
     }
 }
 
-pub fn can_try_from_u64(field_type: &str) -> bool {
-    matches!(
-        field_type,
-        "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64"
-    )
+pub fn can_try_from_u64(ty: &Type) -> bool {
+    type_path(ty)
+        .and_then(|path| path.path.get_ident())
+        .is_some_and(is_integer)
+}
+
+fn is_integer(ident: &Ident) -> bool {
+    ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"]
+        .into_iter()
+        .any(|name| ident == name)
 }
