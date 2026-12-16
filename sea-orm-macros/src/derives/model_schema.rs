@@ -7,9 +7,10 @@ use super::{
 };
 use heck::ToUpperCamelCase;
 use proc_macro2::Ident;
+use std::collections::HashMap;
 use syn::{
-    Data, DataStruct, DeriveInput, Field, Fields, Lit, LitBool, LitInt, LitStr, Visibility,
-    ext::IdentExt,
+    Data, DataStruct, DeriveInput, Field, Fields, Lit, LitBool, LitInt, LitStr, TypePath,
+    Visibility, ext::IdentExt,
 };
 
 define_attrs! { sea_orm =>
@@ -159,6 +160,87 @@ impl<'a> TryFrom<&'a DeriveInput> for ModelSchema<'a> {
     }
 }
 
+#[derive(Default)]
+struct TargetCounts {
+    compound_fields: usize,
+    configured_fields: usize,
+}
+
+pub(super) struct ModelExSchema<'a> {
+    pub(super) vis: &'a Visibility,
+    pub(super) attrs: ModelAttrs,
+    pub(super) fields: Vec<ExField<'a>>,
+    targets: HashMap<&'a TypePath, TargetCounts>,
+}
+
+impl ModelExSchema<'_> {
+    pub(super) fn has_single_compound_field(&self, entity: &TypePath) -> bool {
+        self.targets[entity].compound_fields == 1
+    }
+
+    pub(super) fn has_single_configured_field(&self, entity: &TypePath) -> bool {
+        self.targets[entity].configured_fields == 1
+    }
+}
+
+impl<'a> TryFrom<&'a DeriveInput> for ModelExSchema<'a> {
+    type Error = syn::Error;
+
+    fn try_from(input: &'a DeriveInput) -> syn::Result<Self> {
+        if input.ident != "ModelEx" {
+            return Err(syn::Error::new(
+                input.ident.span(),
+                "Struct name must be ModelEx",
+            ));
+        }
+
+        let fields = named_fields(input)?;
+        let attrs = ModelAttrs::try_from(input.attrs.as_slice())?;
+        let mut targets = HashMap::<_, TargetCounts>::new();
+        let mut parsed = Vec::with_capacity(fields.named.len());
+
+        for field in &fields.named {
+            let Some(relation) = RelationField::parse(field)? else {
+                parsed.push(ExField::Scalar(ModelField::scalar(field)?));
+                continue;
+            };
+
+            let counts = targets.entry(relation.entity).or_default();
+            counts.compound_fields += 1;
+            if relation.configured {
+                counts.configured_fields += 1;
+            }
+
+            parsed.push(ExField::Relation(relation));
+        }
+
+        Ok(Self {
+            vis: &input.vis,
+            attrs,
+            fields: parsed,
+            targets,
+        })
+    }
+}
+
+pub(super) enum ExField<'a> {
+    Scalar(ModelField<'a>),
+    Relation(RelationField<'a>),
+}
+
+#[test]
+fn ordinary_model_schema_skips_relation_fields_without_validating_their_targets() {
+    let input: DeriveInput = syn::parse_quote! {
+        struct ModelEx {
+            children: HasMany<String>,
+        }
+    };
+
+    let model = ModelSchema::try_from(&input).unwrap();
+    assert!(model.fields[0].column.is_none());
+    assert!(ModelExSchema::try_from(&input).is_err());
+}
+
 #[test]
 fn a_field_cannot_repeat_primary_key_or_unique_key() {
     let primary_key: Field = syn::parse_quote! {
@@ -173,4 +255,23 @@ fn a_field_cannot_repeat_primary_key_or_unique_key() {
 
     assert!(ModelField::try_from(&primary_key).is_err());
     assert!(ModelField::try_from(&unique_key).is_err());
+}
+
+#[test]
+fn ignored_columns_cannot_define_or_shorten_unique_keys() {
+    for constraint in [
+        quote::quote!(unique),
+        quote::quote!(unique_key = "tenant_email"),
+    ] {
+        let input: DeriveInput = syn::parse_quote! {
+            struct ModelEx {
+                #[sea_orm(unique_key = "tenant_email")]
+                tenant_id: i32,
+                #[sea_orm(ignore, #constraint)]
+                email: String,
+            }
+        };
+
+        assert!(ModelExSchema::try_from(&input).is_err());
+    }
 }
