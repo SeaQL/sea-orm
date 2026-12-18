@@ -356,6 +356,32 @@ where
         self.set_ne(value);
     }
 
+    /// `Set(v)` if `Some(v) = value`, do nothing otherwise.
+    /// 
+    /// ## Examples
+    ///
+    /// ```
+    /// # use sea_orm::ActiveValue;
+    /// #
+    /// let mut value = ActiveValue::Set("old");
+    ///
+    /// // since `ActiveValue::From(value)` is not `Set`, we leave the existing set value alone
+    /// value.set_ne_from(None);
+    /// assert_eq!(value, ActiveValue::Set("old"));
+    ///
+    /// // since `ActiveValue::From(value)` is `Set`, we replace the set value
+    /// value.set_ne_from(Some("new"));
+    /// assert_eq!(value, ActiveValue::Set("new"));
+    /// ```
+    pub fn set_ne_from(&mut self, value: impl Into<ActiveValue<V>>)
+    where
+        V: PartialEq,
+    {
+        if let Self::Set(value) = value.into_active_value() {
+            self.set_ne(value);
+        }
+    }
+
     /// `Set(value)`, except when [`self.is_unchanged()`][ActiveValue#method.is_unchanged],
     /// `value` equals the current [Unchanged][ActiveValue::Unchanged] value, and `value`
     /// does not match a given predicate.
