@@ -365,20 +365,20 @@ where
     /// #
     /// let mut value = ActiveValue::Set("old");
     ///
-    /// // since `value` is None, we leave the existing set value alone
-    /// value.set_some(None);
+    /// // since `ActiveValue::From(value)` is not `Set`, we leave the existing set value alone
+    /// value.set_ne_from(None);
     /// assert_eq!(value, ActiveValue::Set("old"));
     ///
-    /// // since `value` is Some, we replace the set value
-    /// value.set_some(Some("new"));
+    /// // since `ActiveValue::From(value)` is `Set`, we replace the set value
+    /// value.set_ne_from(Some("new"));
     /// assert_eq!(value, ActiveValue::Set("new"));
     /// ```
-    pub fn set_some(&mut self, value: Option<V>)
+    pub fn set_ne_from(&mut self, value: impl Into<ActiveValue<V>>)
     where
         V: PartialEq,
     {
-        if let Some(v) = value {
-            self.set_ne(v);
+        if let Self::Set(value) = value.into_active_value() {
+            self.set_ne(value);
         }
     }
 
