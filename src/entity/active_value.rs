@@ -199,10 +199,19 @@ impl_into_active_value!(
 #[cfg(feature = "with-jiff")]
 #[cfg_attr(docsrs, doc(cfg(feature = "with-jiff")))]
 impl_into_active_value!(
-    crate::prelude::JiffDate,
-    crate::prelude::JiffTime,
-    crate::prelude::JiffDateTime,
-    crate::prelude::JiffTimestamp,
+    jiff::civil::Date,
+    jiff::civil::Time,
+    jiff::civil::DateTime,
+    jiff::Timestamp,
+);
+
+#[cfg(feature = "with-jiff-1")]
+#[cfg_attr(docsrs, doc(cfg(feature = "with-jiff-1")))]
+impl_into_active_value!(
+    jiff_1::civil::Date,
+    jiff_1::civil::Time,
+    jiff_1::civil::DateTime,
+    jiff_1::Timestamp,
 );
 
 #[cfg(feature = "with-ipnetwork")]

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ### New Features
 
+<!-- AI-generated: -->
+- Support jiff 1.x (and jiff-sqlx 1.x) behind the `with-jiff-1` feature, including Postgres arrays and rusqlite in `sea-orm-sync`. jiff 1.x types have their own prelude names (`Jiff1Date`, `Jiff1Time`, `Jiff1DateTime`, `Jiff1Timestamp`, `Jiff1UnixTimestamp`, `Jiff1UnixTimestampMillis`), so `with-jiff` and `with-jiff-1` can be enabled together and the existing `Jiff*` types stay jiff 0.2 https://github.com/SeaQL/sea-orm/issues/3283
+
 - Support joins in `Entity::load()` queries via a new trait `QueryJoin` https://github.com/SeaQL/sea-orm/pull/3213
 
 - Declare table-level indexes on an entity with `#[sea_orm(index("name", on(..)))]`, including composite, ordered and partial indexes. See `EntityName::table_indexes` https://github.com/SeaQL/sea-orm/pull/3231

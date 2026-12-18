@@ -65,7 +65,12 @@ jiff = { version = "0.2.15", default-features = false, optional = true, features
     "std",
     "perf-inline",
 ] }
+jiff-1 = { package = "jiff", version = "1.0.0", default-features = false, optional = true, features = [
+    "std",
+    "perf-inline",
+] }
 jiff-sqlx = { version = "0.2.2", default-features = false, optional = true }
+jiff-sqlx-1 = { package = "jiff-sqlx", version = "1.0.0", default-features = false, optional = true }
 log = { version = "0.4", default-features = false }
 mac_address = { version = "1.1", default-features = false, optional = true }
 ouroboros = { version = "0.18", default-features = false, optional = true }
@@ -121,6 +126,7 @@ sea-orm = { path = ".", features = [
     "postgres-array",
     "tests-cfg",
     "with-jiff",
+    "with-jiff-1",
 ] }
 smol = { version = "2.0.2" }
 smol-macros = "0.1.1"
@@ -187,6 +193,7 @@ sqlx-postgres = [
     "sea-orm-macros/sqlx-postgres",
     "sea-query-sqlx/sqlx-postgres",
     "jiff-sqlx?/postgres",
+    "jiff-sqlx-1?/postgres",
     "postgres-array",
     "sea-schema?/sqlx-postgres",
 ]
@@ -194,6 +201,7 @@ sqlx-sqlite = [
     "sqlx-dep",
     "sea-query-sqlx/sqlx-sqlite",
     "jiff-sqlx?/sqlite",
+    "jiff-sqlx-1?/sqlite",
     "sea-schema?/sqlx-sqlite",
 ]
 stream = ["dep:ouroboros"]
@@ -208,6 +216,7 @@ tests-features = [
     "with-arrow",
     "with-bigdecimal",
     "with-jiff",
+    "with-jiff-1",
     "with-ipnetwork",
 ]
 tracing-spans = []
@@ -238,6 +247,12 @@ with-jiff = [
     "sea-query/with-jiff",
     "sea-query-sqlx?/with-jiff",
 ]
+with-jiff-1 = [
+    "jiff-1",
+    "jiff-sqlx-1",
+    "sea-query/with-jiff-1",
+    "sea-query-sqlx?/with-jiff-1",
+]
 with-json = [
     "dep:serde",
     "serde/derive",
@@ -246,6 +261,7 @@ with-json = [
     "sea-orm-macros/with-json",
     "chrono?/serde",
     "jiff?/serde",
+    "jiff-1?/serde",
     "rust_decimal?/serde",
     "bigdecimal?/serde",
     "uuid?/serde",

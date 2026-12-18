@@ -39,6 +39,8 @@ mod access_log {
         pub tms: TimeUnixTimestampMillis,
         pub jts: JiffUnixTimestamp,
         pub jms: JiffUnixTimestampMillis,
+        pub j1ts: Jiff1UnixTimestamp,
+        pub j1ms: Jiff1UnixTimestampMillis,
     }
 
     impl ActiveModelBehavior for ActiveModel {}
@@ -60,6 +62,8 @@ fn entity_timestamp_test() -> Result<(), DbErr> {
     .unwrap();
     let jiff_seconds = JiffTimestamp::from_second(now.timestamp()).unwrap();
     let jiff_millis = JiffTimestamp::from_millisecond(now.timestamp_millis()).unwrap();
+    let jiff1_seconds = Jiff1Timestamp::from_second(now.timestamp()).unwrap();
+    let jiff1_millis = Jiff1Timestamp::from_millisecond(now.timestamp_millis()).unwrap();
 
     let log = access_log::ActiveModel {
         id: NotSet,
@@ -69,6 +73,8 @@ fn entity_timestamp_test() -> Result<(), DbErr> {
         tms: Set(time_now.into()),
         jts: Set(jiff_seconds.into()),
         jms: Set(JiffUnixTimestampMillis(jiff_millis)),
+        j1ts: Set(jiff1_seconds.into()),
+        j1ms: Set(Jiff1UnixTimestampMillis(jiff1_millis)),
     }
     .insert(db)?;
 
@@ -82,6 +88,8 @@ fn entity_timestamp_test() -> Result<(), DbErr> {
     );
     assert_eq!(log.jts.as_second(), jiff_seconds.as_second());
     assert_eq!(log.jms.as_millisecond(), jiff_millis.as_millisecond());
+    assert_eq!(log.j1ts.as_second(), jiff1_seconds.as_second());
+    assert_eq!(log.j1ms.as_millisecond(), jiff1_millis.as_millisecond());
 
     #[derive(DerivePartialModel)]
     #[sea_orm(entity = "access_log::Entity")]
@@ -92,6 +100,8 @@ fn entity_timestamp_test() -> Result<(), DbErr> {
         tms: i64,
         jts: i64,
         jms: i64,
+        j1ts: i64,
+        j1ms: i64,
     }
 
     let log: AccessLog = access_log::Entity::find()
@@ -105,6 +115,8 @@ fn entity_timestamp_test() -> Result<(), DbErr> {
     assert_eq!(log.tms, now.timestamp_millis());
     assert_eq!(log.jts, jiff_seconds.as_second());
     assert_eq!(log.jms, jiff_millis.as_millisecond());
+    assert_eq!(log.j1ts, jiff1_seconds.as_second());
+    assert_eq!(log.j1ms, jiff1_millis.as_millisecond());
 
     Ok(())
 }

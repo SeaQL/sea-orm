@@ -76,7 +76,12 @@ impl_expr_traits!(GenericArrayColumn);
 #[cfg(feature = "with-json")]
 mod with_json;
 
-#[cfg(any(feature = "with-chrono", feature = "with-time", feature = "with-jiff"))]
+#[cfg(any(
+    feature = "with-chrono",
+    feature = "with-time",
+    feature = "with-jiff",
+    feature = "with-jiff-1"
+))]
 mod with_datetime;
 
 #[cfg(feature = "with-uuid")]

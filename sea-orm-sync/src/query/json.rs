@@ -121,7 +121,7 @@ impl FromQueryResult for JsonValue {
                             }
                         };
                     }
-                    #[cfg(feature = "with-jiff")]
+                    #[cfg(any(feature = "with-jiff", feature = "with-jiff-1"))]
                     macro_rules! match_postgres_jiff_type {
                         ( $type: ty, $wrapper: ty ) => {
                             match col_type.kind() {
@@ -193,12 +193,20 @@ impl FromQueryResult for JsonValue {
                     match_postgres_type!(time::OffsetDateTime);
                     #[cfg(feature = "with-jiff")]
                     match_postgres_jiff_type!(jiff::civil::Date, jiff_sqlx::Date);
+                    #[cfg(feature = "with-jiff-1")]
+                    match_postgres_jiff_type!(jiff_1::civil::Date, jiff_sqlx_1::Date);
                     #[cfg(feature = "with-jiff")]
                     match_postgres_jiff_type!(jiff::civil::Time, jiff_sqlx::Time);
+                    #[cfg(feature = "with-jiff-1")]
+                    match_postgres_jiff_type!(jiff_1::civil::Time, jiff_sqlx_1::Time);
                     #[cfg(feature = "with-jiff")]
                     match_postgres_jiff_type!(jiff::civil::DateTime, jiff_sqlx::DateTime);
+                    #[cfg(feature = "with-jiff-1")]
+                    match_postgres_jiff_type!(jiff_1::civil::DateTime, jiff_sqlx_1::DateTime);
                     #[cfg(feature = "with-jiff")]
                     match_postgres_jiff_type!(jiff::Timestamp, jiff_sqlx::Timestamp);
+                    #[cfg(feature = "with-jiff-1")]
+                    match_postgres_jiff_type!(jiff_1::Timestamp, jiff_sqlx_1::Timestamp);
                     #[cfg(feature = "with-rust_decimal")]
                     match_postgres_type!(rust_decimal::Decimal);
                     #[cfg(feature = "with-json")]

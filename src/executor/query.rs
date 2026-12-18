@@ -569,9 +569,23 @@ macro_rules! try_getable_all {
     };
 }
 
-#[cfg(feature = "with-jiff")]
+#[cfg(any(feature = "with-jiff", feature = "with-jiff-1"))]
 macro_rules! try_getable_jiff {
-    ($(($type: ty, $wrapper: ty)),+ $(,)?) => {
+    (@rusqlite supported, $type: ty, $row: ident, $idx: ident) => {
+        $row.try_get::<Option<$type>, _>($idx)
+            .and_then(|opt| opt.ok_or_else(|| err_null_idx_col($idx)))
+    };
+    // AI-generated:
+    // rusqlite has no jiff 1.x `FromSql`; sea-query-rusqlite stores jiff 1.x values as text.
+    (@rusqlite text, $type: ty, $row: ident, $idx: ident) => {
+        $row.try_get::<Option<String>, _>($idx)
+            .and_then(|opt| opt.ok_or_else(|| err_null_idx_col($idx)))
+            .and_then(|s| {
+                s.parse::<$type>()
+                    .map_err(|e| type_err(format!("{}: {e}", stringify!($type))).into())
+            })
+    };
+    ($rusqlite: ident; $(($type: ty, $wrapper: ty)),+ $(,)?) => {
         $(
             impl TryGetable for $type {
                 fn try_get_by<I: ColIdx>(res: &QueryResult, idx: I) -> Result<Self, TryGetError> {
@@ -598,9 +612,9 @@ macro_rules! try_getable_jiff {
                                 opt.map(Into::into).ok_or_else(|| err_null_idx_col(idx))
                             }),
                         #[cfg(feature = "rusqlite")]
-                        QueryResultRow::Rusqlite(row) => row
-                            .try_get::<Option<$type>, _>(idx)
-                            .and_then(|opt| opt.ok_or_else(|| err_null_idx_col(idx))),
+                        QueryResultRow::Rusqlite(row) => {
+                            try_getable_jiff!(@rusqlite $rusqlite, $type, row, idx)
+                        }
                         #[cfg(feature = "mock")]
                         QueryResultRow::Mock(row) => row.try_get(idx).map_err(|err| mock_or_proxy_decode_error(err, idx)),
                         #[cfg(feature = "proxy")]
@@ -857,10 +871,20 @@ try_getable_all!(time::OffsetDateTime);
 
 #[cfg(feature = "with-jiff")]
 try_getable_jiff!(
+    supported;
     (jiff::civil::Date, jiff_sqlx::Date),
     (jiff::civil::Time, jiff_sqlx::Time),
     (jiff::civil::DateTime, jiff_sqlx::DateTime),
     (jiff::Timestamp, jiff_sqlx::Timestamp),
+);
+
+#[cfg(feature = "with-jiff-1")]
+try_getable_jiff!(
+    text;
+    (jiff_1::civil::Date, jiff_sqlx_1::Date),
+    (jiff_1::civil::Time, jiff_sqlx_1::Time),
+    (jiff_1::civil::DateTime, jiff_sqlx_1::DateTime),
+    (jiff_1::Timestamp, jiff_sqlx_1::Timestamp),
 );
 
 #[cfg(feature = "with-rust_decimal")]
@@ -1256,7 +1280,7 @@ mod postgres_array {
         };
     }
 
-    #[cfg(feature = "with-jiff")]
+    #[cfg(any(feature = "with-jiff", feature = "with-jiff-1"))]
     macro_rules! try_getable_postgres_jiff_array {
         ( $type: ty, $wrapper: ty ) => {
             impl TryGetable for Vec<$type> {
@@ -1359,6 +1383,18 @@ mod postgres_array {
 
     #[cfg(feature = "with-jiff")]
     try_getable_postgres_jiff_array!(jiff::Timestamp, jiff_sqlx::Timestamp);
+
+    #[cfg(feature = "with-jiff-1")]
+    try_getable_postgres_jiff_array!(jiff_1::civil::Date, jiff_sqlx_1::Date);
+
+    #[cfg(feature = "with-jiff-1")]
+    try_getable_postgres_jiff_array!(jiff_1::civil::Time, jiff_sqlx_1::Time);
+
+    #[cfg(feature = "with-jiff-1")]
+    try_getable_postgres_jiff_array!(jiff_1::civil::DateTime, jiff_sqlx_1::DateTime);
+
+    #[cfg(feature = "with-jiff-1")]
+    try_getable_postgres_jiff_array!(jiff_1::Timestamp, jiff_sqlx_1::Timestamp);
 
     #[cfg(feature = "with-rust_decimal")]
     try_getable_postgres_array!(rust_decimal::Decimal);
@@ -1973,6 +2009,18 @@ try_from_u64_err!(jiff::civil::DateTime);
 
 #[cfg(feature = "with-jiff")]
 try_from_u64_err!(jiff::Timestamp);
+
+#[cfg(feature = "with-jiff-1")]
+try_from_u64_err!(jiff_1::civil::Date);
+
+#[cfg(feature = "with-jiff-1")]
+try_from_u64_err!(jiff_1::civil::Time);
+
+#[cfg(feature = "with-jiff-1")]
+try_from_u64_err!(jiff_1::civil::DateTime);
+
+#[cfg(feature = "with-jiff-1")]
+try_from_u64_err!(jiff_1::Timestamp);
 
 #[cfg(feature = "with-rust_decimal")]
 try_from_u64_err!(rust_decimal::Decimal);
