@@ -82,17 +82,25 @@ impl SchemaBuilder {
         self.entities.push(entity);
     }
 
-    /// Synchronize the schema with the database: creates any missing tables, columns,
-    /// unique keys, and foreign keys.
+    /// Synchronize the database schema with the registered entities.
     ///
-    /// Non-destructive by design. Sync only adds — it never drops or alters existing tables
-    /// or columns. If a column already exists but its type or constraints differ from the
-    /// entity, sync leaves it untouched and logs a warning; apply such changes with a
-    /// migration. Destructive operations (ALTER / DROP) are intentionally out of scope and
-    /// would be a separate, explicitly-named API.
+    /// `sync` creates missing tables, columns, indexes, and foreign keys.
+    /// It never drops tables or columns.
     ///
-    /// Unstable: schema sync is experimental and exempt from semver — its behaviour and
-    /// signature may change in a minor (2.x) release.
+    /// If a column's type differs from the entity definition, `sync` logs a warning and leaves the type unchanged.
+    /// Use a migration to change column types.
+    ///
+    /// # Unique keys
+    ///
+    /// If an entity omits a unique key, `sync` can drop the corresponding constraint or index, even if you created it outside SeaORM.
+    ///
+    /// On PostgreSQL, `sync` preserves partial unique indexes.
+    /// These indexes cover only a subset of rows, so `sync` ignores them when checking for `#[sea_orm(unique)]`.
+    ///
+    /// # Stability
+    ///
+    /// Schema sync is experimental and exempt from semver.
+    /// Its signature and behaviour may change in a minor 2.x release.
     #[cfg(feature = "schema-sync")]
     #[cfg_attr(docsrs, doc(cfg(feature = "schema-sync")))]
     pub async fn sync<C>(self, db: &C) -> Result<(), DbErr>
@@ -138,6 +146,7 @@ impl SchemaBuilder {
                         current_schema,
                         tables_by_schema,
                         enums_by_schema: Default::default(),
+                        unique_constraints_by_schema: Default::default(),
                     }
                 }
                 #[cfg(feature = "sqlx-postgres")]
@@ -162,16 +171,29 @@ impl SchemaBuilder {
 
                     let mut tables_by_schema = std::collections::HashMap::new();
                     let mut enums_by_schema = std::collections::HashMap::new();
+                    let mut unique_constraints_by_schema = std::collections::HashMap::new();
                     for schema_name in &target_schemas {
                         let schema_discovery = SchemaDiscovery::new_no_exec(schema_name);
                         let schema = schema_discovery.discover_with(db).await.map_err(|err| {
                             DbErr::Query(crate::RuntimeErr::SqlxError(err.into()))
                         })?;
 
-                        tables_by_schema.insert(
-                            schema_name.clone(),
-                            schema.tables.iter().map(|table| table.write()).collect(),
-                        );
+                        let mut tables = Vec::with_capacity(schema.tables.len());
+                        let mut constraints = std::collections::HashMap::new();
+                        for mut table in schema.tables {
+                            table.unique_constraints.retain(|index| !index.is_partial);
+                            tables.push(table.write());
+
+                            // `TableDef::write()` loses the distinction between standalone indexes and
+                            // indexes owned by a UNIQUE constraint.
+                            for index in table.unique_constraints {
+                                if let Some(name) = index.constraint_name {
+                                    constraints.insert(index.name, name);
+                                }
+                            }
+                        }
+                        tables_by_schema.insert(schema_name.clone(), tables);
+                        unique_constraints_by_schema.insert(schema_name.clone(), constraints);
                         enums_by_schema.insert(
                             schema_name.clone(),
                             schema.enums.iter().map(|def| def.write()).collect(),
@@ -182,6 +204,7 @@ impl SchemaBuilder {
                         current_schema,
                         tables_by_schema,
                         enums_by_schema,
+                        unique_constraints_by_schema,
                     }
                 }
                 #[cfg(feature = "sqlx-sqlite")]
@@ -207,6 +230,7 @@ impl SchemaBuilder {
                         current_schema: String::new(),
                         tables_by_schema,
                         enums_by_schema: Default::default(),
+                        unique_constraints_by_schema: Default::default(),
                     }
                 }
                 #[cfg(feature = "rusqlite")]
@@ -231,6 +255,7 @@ impl SchemaBuilder {
                         current_schema: String::new(),
                         tables_by_schema,
                         enums_by_schema: Default::default(),
+                        unique_constraints_by_schema: Default::default(),
                     }
                 }
                 #[cfg(not(all(
@@ -330,10 +355,10 @@ impl SchemaBuilder {
 struct DiscoveredSchema {
     /// The current/default schema of the database connection (e.g., "public" for Postgres).
     current_schema: String,
-    /// Tables discovered from the database, grouped by schema name.
     tables_by_schema: std::collections::HashMap<String, Vec<TableCreateStatement>>,
-    /// Enums discovered from the database, grouped by schema name.
     enums_by_schema: std::collections::HashMap<String, Vec<TypeCreateStatement>>,
+    unique_constraints_by_schema:
+        std::collections::HashMap<String, std::collections::HashMap<String, String>>,
 }
 
 impl DiscoveredSchema {
@@ -463,8 +488,6 @@ impl EntitySchemaInfo {
                     }
                     continue;
                 };
-                // The column already exists. Sync is non-destructive and will not alter it,
-                // but warn on a type divergence so the change isn't silently ignored (#3106).
                 if let (Some(desired), Some(current)) = (
                     column_def.get_column_type(),
                     existing_column.get_column_type(),
@@ -475,7 +498,7 @@ impl EntitySchemaInfo {
                     if desired_sql != current_sql {
                         tracing::warn!(
                             "schema sync: column `{}`.`{}` is `{}` in the database but the entity \
-                             defines `{}`; sync is non-destructive and will not alter it (apply the \
+                             defines `{}`; sync will not alter the column type (apply the \
                              change with a migration)",
                             table_name.1.to_string(),
                             column_def.get_column_name(),
@@ -515,7 +538,6 @@ impl EntitySchemaInfo {
                 }
             }
             if !has_index {
-                // shall we do alter table add constraint for unique index?
                 let mut stmt = stmt.clone();
                 stmt.if_not_exists();
                 db.execute(&stmt).await?;
@@ -561,8 +583,6 @@ impl EntitySchemaInfo {
             }
         }
         if let Some(existing_table) = existing_table {
-            // find all unique keys from existing table
-            // if it no longer exist in new schema, drop it
             for existing_index in existing_table.get_indexes() {
                 if existing_index.is_unique_key() {
                     let mut has_index = false;
@@ -574,10 +594,8 @@ impl EntitySchemaInfo {
                             break;
                         }
                     }
-                    // Also check if the unique index corresponds to a column-level UNIQUE
-                    // constraint (from #[sea_orm(unique)]). These are embedded in the CREATE
-                    // TABLE column definition and not tracked in self.indexes, so we must not
-                    // try to drop them during sync.
+                    // `#[sea_orm(unique)]` is part of the column definition, so it
+                    // doesn't appear in `self.indexes`.
                     if !has_index {
                         let index_cols = existing_index.get_index_spec().get_column_names();
                         if index_cols.len() == 1 {
@@ -597,17 +615,21 @@ impl EntitySchemaInfo {
                             .get_name()
                             .map(|s| s.to_owned())
                     {
-                        if db_backend == DbBackend::Postgres {
-                            // On PostgreSQL, unique indexes created via column-level UNIQUE
-                            // (e.g. ADD COLUMN ... UNIQUE) are backed by a named constraint.
-                            // DROP INDEX fails on constraint-owned indexes; use
-                            // ALTER TABLE ... DROP CONSTRAINT instead.
+                        let schema = self
+                            .schema_name
+                            .as_deref()
+                            .unwrap_or(&existing.current_schema);
+                        if let Some(constraint) = existing
+                            .unique_constraints_by_schema
+                            .get(schema)
+                            .and_then(|constraints| constraints.get(&drop_existing))
+                        {
                             db.execute(
                                 TableAlterStatement::new()
                                     .table(
                                         self.table.get_table_name().expect("Checked above").clone(),
                                     )
-                                    .drop_constraint(drop_existing),
+                                    .drop_constraint(constraint.clone()),
                             )
                             .await?;
                         } else {
