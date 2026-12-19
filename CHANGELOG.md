@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ### New Features
 
+<!-- AI-generated: -->
+- Support jiff 1.x (and jiff-sqlx 1.x) behind the `with-jiff-1` feature, including rusqlite in `sea-orm-sync`. The Jiff types keep their names (`JiffDate`, `JiffTime`, `JiffDateTime`, `JiffTimestamp`, `JiffUnixTimestamp`, `JiffUnixTimestampMillis`); the feature only selects the jiff version, and jiff 1.x wins when both `with-jiff` and `with-jiff-1` are enabled https://github.com/SeaQL/sea-orm/issues/3283
+
 - Support joins in `Entity::load()` queries via a new trait `QueryJoin` https://github.com/SeaQL/sea-orm/pull/3213
 
 - Support invoking `sea-orm-cli` as a Cargo subcommand (`cargo sea generate entity`, `cargo sea migrate`) https://github.com/SeaQL/sea-orm/pull/3187

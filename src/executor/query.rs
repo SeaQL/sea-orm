@@ -569,7 +569,7 @@ macro_rules! try_getable_all {
     };
 }
 
-#[cfg(feature = "with-jiff")]
+#[cfg(any(feature = "with-jiff", feature = "with-jiff-1"))]
 macro_rules! try_getable_jiff {
     ($(($type: ty, $wrapper: ty)),+ $(,)?) => {
         $(
@@ -598,9 +598,16 @@ macro_rules! try_getable_jiff {
                                 opt.map(Into::into).ok_or_else(|| err_null_idx_col(idx))
                             }),
                         #[cfg(feature = "rusqlite")]
+                        // AI-generated:
+                        // sea-query-rusqlite stores Jiff values as text, for jiff 0.2 and 1 alike.
                         QueryResultRow::Rusqlite(row) => row
-                            .try_get::<Option<$type>, _>(idx)
-                            .and_then(|opt| opt.ok_or_else(|| err_null_idx_col(idx))),
+                            .try_get::<Option<String>, _>(idx)
+                            .and_then(|opt| opt.ok_or_else(|| err_null_idx_col(idx)))
+                            .and_then(|s| {
+                                s.parse::<$type>().map_err(|e| {
+                                    type_err(format!("{}: {e}", stringify!($type))).into()
+                                })
+                            }),
                         #[cfg(feature = "mock")]
                         QueryResultRow::Mock(row) => row.try_get(idx).map_err(|err| mock_or_proxy_decode_error(err, idx)),
                         #[cfg(feature = "proxy")]
@@ -855,7 +862,7 @@ try_getable_all!(time::PrimitiveDateTime);
 #[cfg(feature = "with-time")]
 try_getable_all!(time::OffsetDateTime);
 
-#[cfg(feature = "with-jiff")]
+#[cfg(any(feature = "with-jiff", feature = "with-jiff-1"))]
 try_getable_jiff!(
     (jiff::civil::Date, jiff_sqlx::Date),
     (jiff::civil::Time, jiff_sqlx::Time),
@@ -1256,7 +1263,7 @@ mod postgres_array {
         };
     }
 
-    #[cfg(feature = "with-jiff")]
+    #[cfg(any(feature = "with-jiff", feature = "with-jiff-1"))]
     macro_rules! try_getable_postgres_jiff_array {
         ( $type: ty, $wrapper: ty ) => {
             impl TryGetable for Vec<$type> {
@@ -1348,16 +1355,16 @@ mod postgres_array {
     #[cfg(feature = "with-time")]
     try_getable_postgres_array!(time::OffsetDateTime);
 
-    #[cfg(feature = "with-jiff")]
+    #[cfg(any(feature = "with-jiff", feature = "with-jiff-1"))]
     try_getable_postgres_jiff_array!(jiff::civil::Date, jiff_sqlx::Date);
 
-    #[cfg(feature = "with-jiff")]
+    #[cfg(any(feature = "with-jiff", feature = "with-jiff-1"))]
     try_getable_postgres_jiff_array!(jiff::civil::Time, jiff_sqlx::Time);
 
-    #[cfg(feature = "with-jiff")]
+    #[cfg(any(feature = "with-jiff", feature = "with-jiff-1"))]
     try_getable_postgres_jiff_array!(jiff::civil::DateTime, jiff_sqlx::DateTime);
 
-    #[cfg(feature = "with-jiff")]
+    #[cfg(any(feature = "with-jiff", feature = "with-jiff-1"))]
     try_getable_postgres_jiff_array!(jiff::Timestamp, jiff_sqlx::Timestamp);
 
     #[cfg(feature = "with-rust_decimal")]
@@ -1962,16 +1969,16 @@ try_from_u64_err!(time::PrimitiveDateTime);
 #[cfg(feature = "with-time")]
 try_from_u64_err!(time::OffsetDateTime);
 
-#[cfg(feature = "with-jiff")]
+#[cfg(any(feature = "with-jiff", feature = "with-jiff-1"))]
 try_from_u64_err!(jiff::civil::Date);
 
-#[cfg(feature = "with-jiff")]
+#[cfg(any(feature = "with-jiff", feature = "with-jiff-1"))]
 try_from_u64_err!(jiff::civil::Time);
 
-#[cfg(feature = "with-jiff")]
+#[cfg(any(feature = "with-jiff", feature = "with-jiff-1"))]
 try_from_u64_err!(jiff::civil::DateTime);
 
-#[cfg(feature = "with-jiff")]
+#[cfg(any(feature = "with-jiff", feature = "with-jiff-1"))]
 try_from_u64_err!(jiff::Timestamp);
 
 #[cfg(feature = "with-rust_decimal")]

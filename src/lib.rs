@@ -708,6 +708,17 @@
     html_logo_url = "https://raw.githubusercontent.com/SeaQL/sea-query/master/docs/SeaQL icon dark.png"
 )]
 
+// AI-generated:
+// `jiff` and `jiff_sqlx` name the jiff version selected by features; jiff 1 wins when both are enabled, as in sea-query.
+#[cfg(all(feature = "with-jiff", not(feature = "with-jiff-1")))]
+extern crate jiff_0_2 as jiff;
+#[cfg(feature = "with-jiff-1")]
+extern crate jiff_1 as jiff;
+#[cfg(all(feature = "with-jiff", not(feature = "with-jiff-1")))]
+extern crate jiff_sqlx_0_2 as jiff_sqlx;
+#[cfg(feature = "with-jiff-1")]
+extern crate jiff_sqlx_1 as jiff_sqlx;
+
 mod database;
 mod docs;
 mod driver;

@@ -47,11 +47,16 @@ ipnetwork = { version = "0.21", default-features = false, optional = true, featu
     "serde",
 ] }
 itertools = "0.14.0"
-jiff = { version = "0.2.15", default-features = false, optional = true, features = [
+jiff-0_2 = { package = "jiff", version = "0.2.15", default-features = false, optional = true, features = [
     "std",
     "perf-inline",
 ] }
-jiff-sqlx = { version = "0.2.2", default-features = false, optional = true }
+jiff-1 = { package = "jiff", version = "1.0.0", default-features = false, optional = true, features = [
+    "std",
+    "perf-inline",
+] }
+jiff-sqlx-0_2 = { package = "jiff-sqlx", version = "0.2.2", default-features = false, optional = true }
+jiff-sqlx-1 = { package = "jiff-sqlx", version = "1.0.0", default-features = false, optional = true }
 log = { version = "0.4", default-features = false }
 mac_address = { version = "1.1", default-features = false, optional = true }
 ouroboros = { version = "0.18", default-features = false, optional = true }
@@ -103,6 +108,7 @@ sea-orm-sync = { path = ".", features = [
     "postgres-array",
     "tests-cfg",
     "with-jiff",
+    "with-jiff-1",
 ] }
 time = { version = "0.3.36", features = ["macros"] }
 tracing-subscriber = { version = "0.3.17", features = ["env-filter"] }
@@ -182,10 +188,16 @@ with-ipnetwork = [
     "sea-query-rusqlite?/with-ipnetwork",
 ]
 with-jiff = [
-    "jiff",
-    "jiff-sqlx",
+    "dep:jiff-0_2",
+    "dep:jiff-sqlx-0_2",
     "sea-query/with-jiff",
     "sea-query-rusqlite?/with-jiff",
+]
+with-jiff-1 = [
+    "dep:jiff-1",
+    "dep:jiff-sqlx-1",
+    "sea-query/with-jiff-1",
+    "sea-query-rusqlite?/with-jiff-1",
 ]
 with-json = [
     "dep:serde",

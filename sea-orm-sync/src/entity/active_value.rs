@@ -196,8 +196,8 @@ impl_into_active_value!(
     crate::prelude::TimeDateTimeWithTimeZone,
 );
 
-#[cfg(feature = "with-jiff")]
-#[cfg_attr(docsrs, doc(cfg(feature = "with-jiff")))]
+#[cfg(any(feature = "with-jiff", feature = "with-jiff-1"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "with-jiff", feature = "with-jiff-1"))))]
 impl_into_active_value!(
     crate::prelude::JiffDate,
     crate::prelude::JiffTime,

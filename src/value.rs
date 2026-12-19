@@ -71,9 +71,9 @@ mod with_time;
 #[cfg(feature = "with-time")]
 pub use with_time::*;
 
-#[cfg(feature = "with-jiff")]
+#[cfg(any(feature = "with-jiff", feature = "with-jiff-1"))]
 mod with_jiff;
-#[cfg(feature = "with-jiff")]
+#[cfg(any(feature = "with-jiff", feature = "with-jiff-1"))]
 pub use with_jiff::*;
 
 #[cfg(feature = "with-uuid")]

@@ -457,7 +457,8 @@ pub(crate) fn from_sqlx_sqlite_row_to_proxy_row(row: &sqlx::sqlite::SqliteRow) -
                         #[cfg(any(
                             feature = "with-chrono",
                             feature = "with-time",
-                            feature = "with-jiff"
+                            feature = "with-jiff",
+                            feature = "with-jiff-1"
                         ))]
                         "DATETIME" => {
                             #[allow(unreachable_code)]
@@ -479,7 +480,7 @@ pub(crate) fn from_sqlx_sqlite_row_to_proxy_row(row: &sqlx::sqlite::SqliteRow) -
                                             .expect("Failed to get timestamp"),
                                     );
                                 }
-                                #[cfg(feature = "with-jiff")]
+                                #[cfg(any(feature = "with-jiff", feature = "with-jiff-1"))]
                                 break 'value Value::JiffDateTime(
                                     row.try_get::<Option<jiff_sqlx::DateTime>, _>(c.ordinal())
                                         .expect("Failed to get timestamp")
@@ -492,7 +493,8 @@ pub(crate) fn from_sqlx_sqlite_row_to_proxy_row(row: &sqlx::sqlite::SqliteRow) -
                         #[cfg(any(
                             feature = "with-chrono",
                             feature = "with-time",
-                            feature = "with-jiff"
+                            feature = "with-jiff",
+                            feature = "with-jiff-1"
                         ))]
                         "DATE" => {
                             #[allow(unreachable_code)]
@@ -513,7 +515,7 @@ pub(crate) fn from_sqlx_sqlite_row_to_proxy_row(row: &sqlx::sqlite::SqliteRow) -
                                             .expect("Failed to get date"),
                                     );
                                 }
-                                #[cfg(feature = "with-jiff")]
+                                #[cfg(any(feature = "with-jiff", feature = "with-jiff-1"))]
                                 break 'value Value::JiffDate(
                                     row.try_get::<Option<jiff_sqlx::Date>, _>(c.ordinal())
                                         .expect("Failed to get date")
@@ -526,7 +528,8 @@ pub(crate) fn from_sqlx_sqlite_row_to_proxy_row(row: &sqlx::sqlite::SqliteRow) -
                         #[cfg(any(
                             feature = "with-chrono",
                             feature = "with-time",
-                            feature = "with-jiff"
+                            feature = "with-jiff",
+                            feature = "with-jiff-1"
                         ))]
                         "TIME" => {
                             #[allow(unreachable_code)]
@@ -547,7 +550,7 @@ pub(crate) fn from_sqlx_sqlite_row_to_proxy_row(row: &sqlx::sqlite::SqliteRow) -
                                             .expect("Failed to get time"),
                                     );
                                 }
-                                #[cfg(feature = "with-jiff")]
+                                #[cfg(any(feature = "with-jiff", feature = "with-jiff-1"))]
                                 break 'value Value::JiffTime(
                                     row.try_get::<Option<jiff_sqlx::Time>, _>(c.ordinal())
                                         .expect("Failed to get time")
