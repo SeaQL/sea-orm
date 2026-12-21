@@ -494,6 +494,72 @@ mod tests {
         );
     }
 
+    mod status {
+        use crate as sea_orm;
+        use crate::entity::prelude::*;
+
+        #[derive(Debug, Clone, PartialEq, Eq, EnumIter, DeriveActiveEnum)]
+        #[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "status")]
+        pub enum Status {
+            #[sea_orm(string_value = "open")]
+            Open,
+            #[sea_orm(string_value = "closed")]
+            Closed,
+        }
+    }
+
+    mod order {
+        use crate as sea_orm;
+        use crate::entity::prelude::*;
+
+        #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+        #[sea_orm(table_name = "order")]
+        pub struct Model {
+            #[sea_orm(primary_key)]
+            pub id: i32,
+            pub status: super::status::Status,
+        }
+
+        #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+        pub enum Relation {}
+
+        impl ActiveModelBehavior for ActiveModel {}
+    }
+
+    mod invoice {
+        use crate as sea_orm;
+        use crate::entity::prelude::*;
+
+        #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+        #[sea_orm(table_name = "invoice")]
+        pub struct Model {
+            #[sea_orm(primary_key)]
+            pub id: i32,
+            pub status: super::status::Status,
+        }
+
+        #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+        pub enum Relation {}
+
+        impl ActiveModelBehavior for ActiveModel {}
+    }
+
+    /// Enum shared by two entities is created once, as `apply` does.
+    #[test]
+    fn test_schema_statements_shared_enum_created_once() {
+        let builder = Schema::new(DbBackend::Postgres)
+            .builder()
+            .register(order::Entity)
+            .register(invoice::Entity);
+        let sql: Vec<String> = builder
+            .schema_statements()
+            .into_iter()
+            .map(|s| s.sql)
+            .collect();
+        let creates = sql.iter().filter(|s| s.contains("CREATE TYPE")).count();
+        assert_eq!(creates, 1, "{sql:?}");
+    }
+
     /// Non-Postgres backends have no separate namespace-creation step —
     /// `schema_name` there is just a qualifier baked into the table name.
     #[test]

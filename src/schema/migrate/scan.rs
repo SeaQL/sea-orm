@@ -142,6 +142,8 @@ where
             use sea_schema::postgres::discovery::SchemaDiscovery;
             let current =
                 current.ok_or_else(|| DbErr::Custom("No current Postgres schema".into()))?;
+            // Unlike is MySQL every non-system namespace (unless skipped using exclude) is
+            // scanned, so orphan tables anywhere are dropped.
             let mut namespaces = pg_list_namespaces(db, &opts.excluded_namespaces).await?;
             namespaces.sort_unstable();
             for ns in &namespaces {
