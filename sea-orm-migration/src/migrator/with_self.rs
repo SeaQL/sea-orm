@@ -328,52 +328,28 @@ where
     where
         C: ConnectionTrait,
     {
-        self.install(db).await?;
-        let migrations = self
-            .get_migration_with_status(db)
-            .await?
-            .into_iter()
-            .map(|m| MigrationEntry {
-                name: m.migration.name().to_owned(),
-                status: m.status.to_string(),
-            })
-            .collect();
-        Ok(StatusData { migrations })
+        M::status(db).await
     }
 
     async fn fresh<'c, C>(&self, db: C) -> Result<AppliedData, DbErr>
     where
         C: IntoSchemaManagerConnection<'c>,
     {
-        let db = db.into_database_executor();
-        let manager = SchemaManager::new(db);
-        let applied = exec_fresh(self, &manager).await?;
-        Ok::<_, DbErr>(applied)
+        M::fresh(db).await
     }
 
     async fn refresh<'c, C>(&self, db: C) -> Result<LifecycleData, DbErr>
     where
         C: IntoSchemaManagerConnection<'c>,
     {
-        let db = db.into_database_executor();
-        let manager = SchemaManager::new(db);
-        let rolled_back = exec_down(self, &manager, None).await?;
-        let applied = exec_up(self, &manager, None).await?;
-        Ok::<_, DbErr>(LifecycleData {
-            rolled_back,
-            applied,
-        })
+        M::refresh(db).await
     }
 
     async fn reset<'c, C>(&self, db: C) -> Result<RolledBackData, DbErr>
     where
         C: IntoSchemaManagerConnection<'c>,
     {
-        let db = db.into_database_executor();
-        let manager = SchemaManager::new(db);
-        let rolled_back = exec_down(self, &manager, None).await?;
-        uninstall(&manager, self.migration_table_name()).await?;
-        Ok::<_, DbErr>(RolledBackData { rolled_back })
+        M::reset(db).await
     }
 
     async fn uninstall<'c, C>(&self, db: C) -> Result<(), DbErr>
@@ -387,20 +363,14 @@ where
     where
         C: IntoSchemaManagerConnection<'c>,
     {
-        let db = db.into_database_executor();
-        let manager = SchemaManager::new(db);
-        let applied = exec_up(self, &manager, steps).await?;
-        Ok(AppliedData { applied })
+        M::up(db, steps).await
     }
 
     async fn down<'c, C>(&self, db: C, steps: Option<u32>) -> Result<RolledBackData, DbErr>
     where
         C: IntoSchemaManagerConnection<'c>,
     {
-        let db = db.into_database_executor();
-        let manager = SchemaManager::new(db);
-        let rolled_back = exec_down(self, &manager, steps).await?;
-        Ok(RolledBackData { rolled_back })
+        M::down(db, steps).await
     }
 }
 
