@@ -40,7 +40,7 @@ pub(crate) fn normalize_type(backend: DbBackend, ty: &ColumnType) -> NormalizedT
     }
 }
 
-/// Live Postgres enums are `Enum`, entity ones `Custom`; sea-query may quote only `Enum`.
+/// sea-query may quote `Enum` but not `Custom`; unquoted name keeps live, entity and `enum_of` aligned.
 fn enum_as_custom(ty: &ColumnType) -> ColumnType {
     match ty {
         ColumnType::Enum { name, .. } => ColumnType::Custom(name.clone()),
@@ -89,7 +89,7 @@ mod tests {
     use super::*;
     use sea_query::{Alias, IntoIden};
 
-    /// Live Postgres enums are `Enum`, entity ones `Custom`; newer sea-query quotes only `Enum`.
+    /// Newer sea-query quotes `Enum`; normalized type must stay bare name.
     #[test]
     fn postgres_enum_spelled_like_custom() {
         let live = ColumnType::Enum {
