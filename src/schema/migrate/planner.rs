@@ -186,7 +186,7 @@ pub fn plan(
 
     let mut operations = Vec::new();
     let mut warnings = Vec::new();
-    // Objects referenced by FKs that only got a warning
+    // Objects still used by changes that only got a warning
     let mut kept = BTreeSet::new();
     for change in diff.changes {
         let key = change.key();
@@ -195,6 +195,7 @@ pub fn plan(
         }
         let refs = match &change {
             Change::ForeignKeyRemoved { table, fk } => fk_refs(table, fk),
+            Change::ColumnChanged { from, .. } => vec![enum_of(from)],
             _ => vec![],
         };
         let before = operations.len();
@@ -737,7 +738,7 @@ fn keep_referenced(
             kept.extend(retains(&o.op));
             warnings.push(Warning {
                 message: format!(
-                    "{} kept: still used by foreign key that must be dropped manually",
+                    "{} kept: still used by a change left for manual migration",
                     o.key
                 ),
                 key: o.key,
@@ -1450,6 +1451,21 @@ mod tests {
         };
         let err = excluding(&live, &entities, &[column]).unwrap_err();
         assert!(err.to_string().contains("Remove enum `mood`"), "{err}");
+    }
+
+    /// Type change is only warned about, so column still uses enum.
+    #[test]
+    fn enum_of_changed_column_not_dropped() {
+        let live = with_enum(
+            snap(vec![table(
+                t("cake"),
+                vec![int("id"), enum_col("kind", "mood")],
+            )]),
+            enum_type("mood", &["a"]),
+        );
+        let entities = snap(vec![table(t("cake"), vec![int("id"), text("kind")])]);
+        let p = run(&live, &entities, &[]);
+        assert_eq!(ops(&p), Vec::<String>::new());
     }
 
     /// Unnamed FK can't be dropped, so its column and target stay too.
