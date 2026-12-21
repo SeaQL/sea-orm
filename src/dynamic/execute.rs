@@ -4,7 +4,7 @@ use crate::{
 };
 use itertools::Itertools;
 use sea_query::{DynIden, Expr, IntoIden, SelectStatement};
-use std::marker::PhantomData;
+use std::{future::Future, marker::PhantomData};
 
 #[derive(Debug)]
 pub struct SelectModelAndDynModel<M>
@@ -80,27 +80,29 @@ where
     }
 
     /// Get an item from the Select query
-    pub async fn one<C>(mut self, db: &C) -> Result<Option<S::Item>, DbErr>
+    pub fn one<C>(mut self, db: &C) -> impl Future<Output = Result<Option<S::Item>, DbErr>>
     where
         C: ConnectionTrait,
     {
         self.query.limit(1);
-        let row = db.query_one(&self.query).await?;
-        match row {
-            Some(row) => Ok(Some(self.selector.from_raw_query_result(row)?)),
-            None => Ok(None),
+        async move {
+            let row = db.query_one(&self.query).await?;
+            row.map(|row| self.selector.from_raw_query_result(row))
+                .transpose()
         }
     }
 
     /// Get all items from the Select query
-    pub async fn all<C>(self, db: &C) -> Result<Vec<S::Item>, DbErr>
+    pub fn all<C>(self, db: &C) -> impl Future<Output = Result<Vec<S::Item>, DbErr>>
     where
         C: ConnectionTrait,
     {
-        db.query_all(&self.query)
-            .await?
-            .into_iter()
-            .map(|row| self.selector.from_raw_query_result(row))
-            .try_collect()
+        let Self { query, selector } = self;
+        async move {
+            let rows = db.query_all(&query).await?;
+            rows.into_iter()
+                .map(|row| selector.from_raw_query_result(row))
+                .try_collect()
+        }
     }
 }

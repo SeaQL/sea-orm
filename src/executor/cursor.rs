@@ -286,13 +286,27 @@ where
         self.apply_limit();
         self.apply_order_by();
         self.apply_filters()?;
+        let is_result_reversed = self.is_result_reversed;
 
-        let rows = db.query_all(&self.query).await?;
-        let mut buffer = Vec::with_capacity(rows.len());
-        for row in rows.into_iter() {
-            buffer.push(S::from_raw_query_result(row)?);
-        }
-        if self.is_result_reversed {
+        #[cfg(not(feature = "sync"))]
+        let mut buffer = {
+            use futures_util::{StreamExt, TryStreamExt};
+
+            db.query_stream(&self.query)
+                .map(|row| row.and_then(S::from_raw_query_result))
+                .try_collect::<Vec<_>>()
+                .await?
+        };
+        #[cfg(feature = "sync")]
+        let mut buffer = {
+            let rows = db.query_all(&self.query)?;
+            let mut buffer = Vec::with_capacity(rows.len());
+            for row in rows.into_iter() {
+                buffer.push(S::from_raw_query_result(row)?);
+            }
+            buffer
+        };
+        if is_result_reversed {
             buffer.reverse()
         }
         Ok(buffer)
@@ -522,7 +536,7 @@ mod tests {
     use crate::{DbBackend, MockDatabase, Statement, Transaction};
     use pretty_assertions::assert_eq;
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn first_2_before_10() -> Result<(), DbErr> {
         use fruit::*;
 
@@ -573,7 +587,7 @@ mod tests {
         Ok(())
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn last_2_after_10_desc() -> Result<(), DbErr> {
         use fruit::*;
 
@@ -627,7 +641,7 @@ mod tests {
         Ok(())
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn first_2_before_10_also_related_select() -> Result<(), DbErr> {
         let models = [
             (
@@ -690,7 +704,7 @@ mod tests {
         Ok(())
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn last_2_after_10_also_related_select_desc() -> Result<(), DbErr> {
         let mut models = [
             (
@@ -756,7 +770,7 @@ mod tests {
         Ok(())
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn first_2_before_10_also_related_select_cursor_other() -> Result<(), DbErr> {
         let models = [(
             cake::Model {
@@ -806,7 +820,7 @@ mod tests {
         Ok(())
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn last_2_after_10_also_related_select_cursor_other_desc() -> Result<(), DbErr> {
         let models = [(
             cake::Model {
@@ -857,7 +871,7 @@ mod tests {
         Ok(())
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn first_2_before_10_also_linked_select() -> Result<(), DbErr> {
         let models = [
             (
@@ -919,7 +933,7 @@ mod tests {
         Ok(())
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn last_2_after_10_also_linked_select_desc() -> Result<(), DbErr> {
         let mut models = [
             (
@@ -984,7 +998,7 @@ mod tests {
         Ok(())
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn first_2_before_10_also_linked_select_cursor_other() -> Result<(), DbErr> {
         let models = [(
             cake::Model {
@@ -1034,7 +1048,7 @@ mod tests {
         Ok(())
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn last_2_after_10_also_linked_select_cursor_other_desc() -> Result<(), DbErr> {
         let mut models = [(
             cake::Model {
@@ -1087,7 +1101,7 @@ mod tests {
         Ok(())
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn last_2_after_10() -> Result<(), DbErr> {
         use fruit::*;
 
@@ -1147,7 +1161,7 @@ mod tests {
         Ok(())
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn first_2_before_10_desc() -> Result<(), DbErr> {
         use fruit::*;
 
@@ -1199,7 +1213,7 @@ mod tests {
         Ok(())
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn last_2_after_25_before_30() -> Result<(), DbErr> {
         use fruit::*;
 
@@ -1261,7 +1275,7 @@ mod tests {
         Ok(())
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn first_2_after_30_before_25_desc() -> Result<(), DbErr> {
         use fruit::*;
 
@@ -1355,7 +1369,7 @@ mod tests {
         impl ActiveModelBehavior for ActiveModel {}
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn composite_keys_1() -> Result<(), DbErr> {
         use test_entity::*;
 
@@ -1394,7 +1408,7 @@ mod tests {
         Ok(())
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn composite_keys_1_desc() -> Result<(), DbErr> {
         use test_entity::*;
 
@@ -1434,7 +1448,7 @@ mod tests {
         Ok(())
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn composite_keys_2() -> Result<(), DbErr> {
         use test_entity::*;
 
@@ -1481,7 +1495,7 @@ mod tests {
         Ok(())
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn composite_keys_error() -> Result<(), DbErr> {
         use test_entity::*;
 
@@ -1510,7 +1524,7 @@ mod tests {
         Ok(())
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn composite_keys_2_desc() -> Result<(), DbErr> {
         use test_entity::*;
 
@@ -1558,7 +1572,7 @@ mod tests {
         Ok(())
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn composite_keys_3() -> Result<(), DbErr> {
         use test_entity::*;
 
@@ -1605,7 +1619,7 @@ mod tests {
         Ok(())
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn composite_keys_3_desc() -> Result<(), DbErr> {
         use test_entity::*;
 
@@ -1653,7 +1667,7 @@ mod tests {
         Ok(())
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn composite_keys_4() -> Result<(), DbErr> {
         use xyz_entity::*;
 
@@ -1693,7 +1707,7 @@ mod tests {
         Ok(())
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn composite_keys_4_desc() -> Result<(), DbErr> {
         use xyz_entity::*;
 
@@ -1734,7 +1748,7 @@ mod tests {
         Ok(())
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn composite_keys_5() -> Result<(), DbErr> {
         use xyz_entity::*;
 
@@ -1786,7 +1800,7 @@ mod tests {
         Ok(())
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn composite_keys_5_desc() -> Result<(), DbErr> {
         use xyz_entity::*;
 
@@ -1878,7 +1892,7 @@ mod tests {
         impl ActiveModelBehavior for ActiveModel {}
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn cursor_by_many() -> Result<(), DbErr> {
         use composite_entity::*;
 
@@ -2000,7 +2014,7 @@ mod tests {
         Ok(())
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn cursor_by_many_desc() -> Result<(), DbErr> {
         use composite_entity::*;
 
@@ -2184,7 +2198,7 @@ mod tests {
         impl ActiveModelBehavior for ActiveModel {}
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn related_composite_keys_1() -> Result<(), DbErr> {
         let db = MockDatabase::new(DbBackend::Postgres)
             .append_query_results([[(
@@ -2230,7 +2244,7 @@ mod tests {
         Ok(())
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn related_composite_keys_1_desc() -> Result<(), DbErr> {
         let db = MockDatabase::new(DbBackend::Postgres)
             .append_query_results([[(
@@ -2277,7 +2291,7 @@ mod tests {
         Ok(())
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn related_composite_keys_2() -> Result<(), DbErr> {
         let db = MockDatabase::new(DbBackend::Postgres)
             .append_query_results([[(
@@ -2330,7 +2344,7 @@ mod tests {
         Ok(())
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn related_composite_keys_2_desc() -> Result<(), DbErr> {
         let db = MockDatabase::new(DbBackend::Postgres)
             .append_query_results([[(
@@ -2384,7 +2398,7 @@ mod tests {
         Ok(())
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn related_composite_keys_3() -> Result<(), DbErr> {
         let db = MockDatabase::new(DbBackend::Postgres)
             .append_query_results([[(
@@ -2440,7 +2454,7 @@ mod tests {
         Ok(())
     }
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn related_composite_keys_3_desc() -> Result<(), DbErr> {
         let db = MockDatabase::new(DbBackend::Postgres)
             .append_query_results([[(

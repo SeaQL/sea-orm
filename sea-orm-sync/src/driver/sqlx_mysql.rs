@@ -1,3 +1,4 @@
+use futures_util::TryStreamExt;
 use log::LevelFilter;
 use sea_query::Values;
 use std::sync::Arc;
@@ -12,9 +13,12 @@ use sqlx::{
 use sea_query_sqlx::SqlxValues;
 use tracing::instrument;
 
+use crate::database::tracing_spans::in_span;
+
 use crate::{
     AccessMode, ConnectOptions, DatabaseConnection, DatabaseConnectionType, DatabaseTransaction,
-    DbBackend, IsolationLevel, Statement, TransactionError, debug_print, error::*, executor::*,
+    IsolationLevel, Statement, TransactionConnection, TransactionError, debug_print, error::*,
+    executor::*,
 };
 
 use super::sqlx_common::*;
@@ -63,64 +67,73 @@ impl SqlxMySqlConnector {
     }
 
     /// Add configuration options for the MySQL database
-    #[instrument(level = "trace")]
     pub fn connect(options: ConnectOptions) -> Result<DatabaseConnection, DbErr> {
-        let record_stmt_in_spans = options.get_record_stmt_in_spans();
-        let mut sqlx_opts = options
-            .url
-            .parse::<MySqlConnectOptions>()
-            .map_err(sqlx_error_to_conn_err)?;
-        use sqlx::ConnectOptions;
-        if !options.sqlx_logging {
-            sqlx_opts = sqlx_opts.disable_statement_logging();
-        } else {
-            sqlx_opts = sqlx_opts.log_statements(options.sqlx_logging_level);
-            if options.sqlx_slow_statements_logging_level != LevelFilter::Off {
-                sqlx_opts = sqlx_opts.log_slow_statements(
-                    options.sqlx_slow_statements_logging_level,
-                    options.sqlx_slow_statements_logging_threshold,
-                );
+        let connect = |options: ConnectOptions| {
+            let record_stmt_in_spans = options.get_record_stmt_in_spans();
+            let mut sqlx_opts = options
+                .url
+                .parse::<MySqlConnectOptions>()
+                .map_err(sqlx_error_to_conn_err)?;
+            use sqlx::ConnectOptions as _;
+            if !options.sqlx_logging {
+                sqlx_opts = sqlx_opts.disable_statement_logging();
+            } else {
+                sqlx_opts = sqlx_opts.log_statements(options.sqlx_logging_level);
+                if options.sqlx_slow_statements_logging_level != LevelFilter::Off {
+                    sqlx_opts = sqlx_opts.log_slow_statements(
+                        options.sqlx_slow_statements_logging_level,
+                        options.sqlx_slow_statements_logging_threshold,
+                    );
+                }
             }
-        }
 
-        if let Some(f) = &options.mysql_opts_fn {
-            sqlx_opts = f(sqlx_opts);
-        }
-        let after_connect = options.after_connect.clone();
-        let connect_lazy = options.connect_lazy;
-        let mysql_pool_opts_fn = options.mysql_pool_opts_fn.clone();
-        let mysql_before_acquire = options.mysql_before_acquire_fn.clone();
-        let ping_after_idle = options.test_before_acquire_if_idle_for;
-        let mut pool_options = options.sqlx_pool_options();
-        pool_options = crate::ConnectOptions::apply_before_acquire::<sqlx::MySql>(
-            pool_options,
-            ping_after_idle,
-            mysql_before_acquire,
-        );
-        if let Some(f) = &mysql_pool_opts_fn {
-            pool_options = f(pool_options);
-        }
-        let pool = if connect_lazy {
-            pool_options.connect_lazy_with(sqlx_opts)
-        } else {
-            pool_options
-                .connect_with(sqlx_opts)
-                .map_err(sqlx_error_to_conn_err)?
+            if let Some(f) = &options.mysql_opts_fn {
+                sqlx_opts = f(sqlx_opts);
+            }
+            let after_connect = options.after_connect.clone();
+            let connect_lazy = options.connect_lazy;
+            let mysql_pool_opts_fn = options.mysql_pool_opts_fn.clone();
+            let mysql_before_acquire = options.mysql_before_acquire_fn.clone();
+            let ping_after_idle = options.test_before_acquire_if_idle_for;
+            let mut pool_options = options.sqlx_pool_options();
+            pool_options = ConnectOptions::apply_before_acquire::<MySql>(
+                pool_options,
+                ping_after_idle,
+                mysql_before_acquire,
+            );
+            if let Some(f) = &mysql_pool_opts_fn {
+                pool_options = f(pool_options);
+            }
+            #[cfg_attr(
+                not(feature = "sync"),
+                expect(
+                    clippy::large_futures,
+                    reason = "Await SQLx pool startup inline without a separate allocation"
+                )
+            )]
+            let pool = if connect_lazy {
+                pool_options.connect_lazy_with(sqlx_opts)
+            } else {
+                pool_options
+                    .connect_with(sqlx_opts)
+                    .map_err(sqlx_error_to_conn_err)?
+            };
+
+            let conn: DatabaseConnection =
+                DatabaseConnectionType::SqlxMySqlPoolConnection(SqlxMySqlPoolConnection {
+                    pool,
+                    metric_callback: None,
+                    record_stmt_in_spans,
+                })
+                .into();
+
+            if let Some(cb) = after_connect {
+                cb(conn.clone())?;
+            }
+
+            Ok(conn)
         };
-
-        let conn: DatabaseConnection =
-            DatabaseConnectionType::SqlxMySqlPoolConnection(SqlxMySqlPoolConnection {
-                pool,
-                metric_callback: None,
-                record_stmt_in_spans,
-            })
-            .into();
-
-        if let Some(cb) = after_connect {
-            cb(conn.clone())?;
-        }
-
-        Ok(conn)
+        in_span(options, |_| tracing::trace_span!("connect"), connect)
     }
 }
 
@@ -136,16 +149,17 @@ impl SqlxMySqlConnector {
     }
 }
 
+#[allow(clippy::large_futures)]
 impl SqlxMySqlPoolConnection {
     /// Execute a [Statement] on a MySQL backend
     #[instrument(level = "trace", skip(stmt))]
     pub fn execute(&self, stmt: Statement) -> Result<ExecResult, DbErr> {
         debug_print!("{}", stmt);
 
-        let query = sqlx_query(&stmt);
         let mut conn = self.pool.acquire().map_err(sqlx_conn_acquire_err)?;
+        let query = sqlx_query(&stmt);
         crate::metric::metric!(self.metric_callback, &stmt, {
-            match query.execute(&mut *conn) {
+            match collect_exec_results(Executor::fetch_many(&mut *conn, query)) {
                 Ok(res) => Ok(res.into()),
                 Err(err) => Err(sqlx_error_to_exec_err(err)),
             }
@@ -158,7 +172,10 @@ impl SqlxMySqlPoolConnection {
         debug_print!("{}", sql);
 
         let conn = &mut self.pool.acquire().map_err(sqlx_conn_acquire_err)?;
-        match conn.execute(sqlx::AssertSqlSafe(sql.to_owned())) {
+        match collect_exec_results(Executor::fetch_many(
+            &mut **conn,
+            sqlx::AssertSqlSafe(sql.to_owned()),
+        )) {
             Ok(res) => Ok(res.into()),
             Err(err) => Err(sqlx_error_to_exec_err(err)),
         }
@@ -169,16 +186,14 @@ impl SqlxMySqlPoolConnection {
     pub fn query_one(&self, stmt: Statement) -> Result<Option<QueryResult>, DbErr> {
         debug_print!("{}", stmt);
 
-        let query = sqlx_query(&stmt);
         let mut conn = self.pool.acquire().map_err(sqlx_conn_acquire_err)?;
+        let query = sqlx_query(&stmt);
         crate::metric::metric!(self.metric_callback, &stmt, {
-            match query.fetch_one(&mut *conn) {
-                Ok(row) => Ok(Some(row.into())),
-                Err(err) => match err {
-                    sqlx::Error::RowNotFound => Ok(None),
-                    _ => Err(sqlx_error_to_query_err(err)),
-                },
-            }
+            sqlx_optional_row_result(
+                (&mut *conn)
+                    .fetch_optional(query)
+                    .map(|row| row.map(Into::into)),
+            )
         })
     }
 
@@ -187,10 +202,10 @@ impl SqlxMySqlPoolConnection {
     pub fn query_all(&self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr> {
         debug_print!("{}", stmt);
 
-        let query = sqlx_query(&stmt);
         let mut conn = self.pool.acquire().map_err(sqlx_conn_acquire_err)?;
+        let query = sqlx_query(&stmt);
         crate::metric::metric!(self.metric_callback, &stmt, {
-            match query.fetch_all(&mut *conn) {
+            match query.fetch(&mut *conn).try_collect::<Vec<_>>() {
                 Ok(rows) => Ok(rows.into_iter().map(|r| r.into()).collect()),
                 Err(err) => Err(sqlx_error_to_query_err(err)),
             }
@@ -198,8 +213,8 @@ impl SqlxMySqlPoolConnection {
     }
 
     /// Stream the results of executing a SQL query
-    #[instrument(level = "trace", skip(stmt))]
     #[cfg(feature = "stream")]
+    #[instrument(level = "trace", name = "stream", skip(stmt))]
     pub fn stream(&self, stmt: Statement) -> Result<QueryStream, DbErr> {
         debug_print!("{}", stmt);
 
@@ -262,6 +277,13 @@ impl SqlxMySqlPoolConnection {
     /// Checks if a connection to the database is still valid.
     pub fn ping(&self) -> Result<(), DbErr> {
         let conn = &mut self.pool.acquire().map_err(sqlx_conn_acquire_err)?;
+        #[cfg_attr(
+            not(feature = "sync"),
+            expect(
+                clippy::large_futures,
+                reason = "Keep the SQLx ping future inline to avoid an extra allocation"
+            )
+        )]
         match conn.ping() {
             Ok(_) => Ok(()),
             Err(err) => Err(sqlx_error_to_conn_err(err)),
@@ -310,26 +332,26 @@ pub(crate) fn set_transaction_config(
     isolation_level: Option<IsolationLevel>,
     access_mode: Option<AccessMode>,
 ) -> Result<(), DbErr> {
-    let mut settings = Vec::new();
+    use futures_util::{FutureExt, future::OptionFuture};
 
-    if let Some(isolation_level) = isolation_level {
-        settings.push(format!("ISOLATION LEVEL {isolation_level}"));
-    }
-
-    if let Some(access_mode) = access_mode {
-        settings.push(access_mode.to_string());
-    }
-
-    if !settings.is_empty() {
-        let stmt = Statement {
-            sql: format!("SET TRANSACTION {}", settings.join(", ")),
-            values: None,
-            db_backend: DbBackend::MySql,
+    {
+        let sql = match (isolation_level, access_mode) {
+            (Some(level), Some(mode)) => format!("SET TRANSACTION ISOLATION LEVEL {level}, {mode}"),
+            (Some(level), None) => format!("SET TRANSACTION ISOLATION LEVEL {level}"),
+            (None, Some(mode)) => format!("SET TRANSACTION {mode}"),
+            (None, None) => return None,
         };
-        let query = sqlx_query(&stmt);
-        conn.execute(query).map_err(sqlx_error_to_exec_err)?;
+
+        let query = sqlx::query_with(sqlx::AssertSqlSafe(sql), SqlxValues(Values(Vec::new())));
+        Some(conn.execute(query))
     }
-    Ok(())
+    .then(OptionFuture::from)
+    .map(|result| {
+        result
+            .transpose()
+            .map(|_| ())
+            .map_err(sqlx_error_to_exec_err)
+    })
 }
 
 #[cfg(feature = "stream")]
@@ -338,7 +360,7 @@ impl
         PoolConnection<sqlx::MySql>,
         Statement,
         Option<crate::metric::Callback>,
-    )> for crate::QueryStream
+    )> for QueryStream
 {
     fn from(
         (conn, stmt, metric_callback): (
@@ -347,7 +369,7 @@ impl
             Option<crate::metric::Callback>,
         ),
     ) -> Self {
-        crate::QueryStream::build(stmt, crate::InnerConnection::MySql(conn), metric_callback)
+        QueryStream::build(stmt, crate::InnerConnection::MySql(conn), metric_callback)
     }
 }
 
@@ -360,7 +382,7 @@ impl crate::DatabaseTransaction {
         access_mode: Option<AccessMode>,
     ) -> Result<crate::DatabaseTransaction, DbErr> {
         Self::begin(
-            Arc::new(Mutex::new(crate::InnerConnection::MySql(inner))),
+            TransactionConnection::new(Mutex::new(crate::InnerConnection::MySql(inner))),
             crate::DbBackend::MySql,
             metric_callback,
             record_stmt_in_spans,
@@ -428,87 +450,74 @@ pub(crate) fn from_sqlx_mysql_row_to_proxy_row(row: &sqlx::mysql::MySqlRow) -> c
                         "BIT" | "BINARY" | "VARBINARY" | "TINYBLOB" | "BLOB" | "MEDIUMBLOB"
                         | "LONGBLOB" => Value::Bytes(
                             row.try_get::<Option<Vec<u8>>, _>(c.ordinal())
-                                .expect("Failed to get bytes")
-                                .map(Box::new),
+                                .expect("Failed to get bytes"),
                         ),
 
                         "CHAR" | "VARCHAR" | "TINYTEXT" | "TEXT" | "MEDIUMTEXT" | "LONGTEXT" => {
                             Value::String(
                                 row.try_get::<Option<String>, _>(c.ordinal())
-                                    .expect("Failed to get string")
-                                    .map(Box::new),
+                                    .expect("Failed to get string"),
                             )
                         }
 
                         #[cfg(feature = "with-chrono")]
                         "TIMESTAMP" => Value::ChronoDateTimeUtc(
                             row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>(c.ordinal())
-                                .expect("Failed to get timestamp")
-                                .map(Box::new),
+                                .expect("Failed to get timestamp"),
                         ),
                         #[cfg(all(feature = "with-time", not(feature = "with-chrono")))]
                         "TIMESTAMP" => Value::TimeDateTime(
                             row.try_get::<Option<time::PrimitiveDateTime>, _>(c.ordinal())
-                                .expect("Failed to get timestamp")
-                                .map(Box::new),
+                                .expect("Failed to get timestamp"),
                         ),
 
                         #[cfg(feature = "with-chrono")]
                         "DATE" => Value::ChronoDate(
                             row.try_get::<Option<chrono::NaiveDate>, _>(c.ordinal())
-                                .expect("Failed to get date")
-                                .map(Box::new),
+                                .expect("Failed to get date"),
                         ),
                         #[cfg(all(feature = "with-time", not(feature = "with-chrono")))]
                         "DATE" => Value::TimeDate(
                             row.try_get::<Option<time::Date>, _>(c.ordinal())
-                                .expect("Failed to get date")
-                                .map(Box::new),
+                                .expect("Failed to get date"),
                         ),
 
                         #[cfg(feature = "with-chrono")]
                         "TIME" => Value::ChronoTime(
                             row.try_get::<Option<chrono::NaiveTime>, _>(c.ordinal())
-                                .expect("Failed to get time")
-                                .map(Box::new),
+                                .expect("Failed to get time"),
                         ),
                         #[cfg(all(feature = "with-time", not(feature = "with-chrono")))]
                         "TIME" => Value::TimeTime(
                             row.try_get::<Option<time::Time>, _>(c.ordinal())
-                                .expect("Failed to get time")
-                                .map(Box::new),
+                                .expect("Failed to get time"),
                         ),
 
                         #[cfg(feature = "with-chrono")]
                         "DATETIME" => Value::ChronoDateTime(
                             row.try_get::<Option<chrono::NaiveDateTime>, _>(c.ordinal())
-                                .expect("Failed to get datetime")
-                                .map(Box::new),
+                                .expect("Failed to get datetime"),
                         ),
                         #[cfg(all(feature = "with-time", not(feature = "with-chrono")))]
                         "DATETIME" => Value::TimeDateTime(
                             row.try_get::<Option<time::PrimitiveDateTime>, _>(c.ordinal())
-                                .expect("Failed to get datetime")
-                                .map(Box::new),
+                                .expect("Failed to get datetime"),
                         ),
 
                         #[cfg(feature = "with-chrono")]
                         "YEAR" => Value::ChronoDate(
                             row.try_get::<Option<chrono::NaiveDate>, _>(c.ordinal())
-                                .expect("Failed to get year")
-                                .map(Box::new),
+                                .expect("Failed to get year"),
                         ),
                         #[cfg(all(feature = "with-time", not(feature = "with-chrono")))]
                         "YEAR" => Value::TimeDate(
                             row.try_get::<Option<time::Date>, _>(c.ordinal())
-                                .expect("Failed to get year")
-                                .map(Box::new),
+                                .expect("Failed to get year"),
                         ),
 
                         "ENUM" | "SET" | "GEOMETRY" => Value::String(
                             row.try_get::<Option<String>, _>(c.ordinal())
-                                .expect("Failed to get serialized string")
-                                .map(Box::new),
+                                .expect("Failed to get serialized string"),
                         ),
 
                         #[cfg(feature = "with-bigdecimal")]
@@ -523,8 +532,7 @@ pub(crate) fn from_sqlx_mysql_row_to_proxy_row(row: &sqlx::mysql::MySqlRow) -> c
                         ))]
                         "DECIMAL" => Value::Decimal(
                             row.try_get::<Option<rust_decimal::Decimal>, _>(c.ordinal())
-                                .expect("Failed to get decimal")
-                                .map(Box::new),
+                                .expect("Failed to get decimal"),
                         ),
 
                         #[cfg(feature = "with-json")]

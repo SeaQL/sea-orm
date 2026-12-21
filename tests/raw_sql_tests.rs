@@ -6,10 +6,16 @@ use crate::common::TestContext;
 use common::bakery_chain::*;
 use serde_json::json;
 
-mod common;
+mod common {
+    #[cfg(not(feature = "sync"))]
+    pub mod runtime;
+    pub mod setup;
+    pub use setup::TestContext;
+    pub mod bakery_chain;
+}
 
 #[sea_orm_macros::test]
-#[cfg(feature = "sqlx-sqlite")]
+#[cfg(any(feature = "sqlx-sqlite", feature = "rusqlite"))]
 async fn raw_sql_test_simple_select() {
     #[derive(FromQueryResult)]
     struct BakerySimple {
@@ -75,7 +81,7 @@ async fn raw_sql_test_simple_select() {
 }
 
 #[sea_orm_macros::test]
-#[cfg(feature = "sqlx-sqlite")]
+#[cfg(any(feature = "sqlx-sqlite", feature = "rusqlite"))]
 async fn raw_sql_test_nested_select() {
     #[derive(FromQueryResult)]
     struct Cake {

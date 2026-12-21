@@ -11,6 +11,20 @@ pub trait SelectExt {
     #[doc(hidden)]
     fn exists_query(self) -> SelectStatement;
     /// Check if any records exist
+    #[cfg(not(feature = "sync"))]
+    fn exists<'conn, 'task, C>(self, db: &'conn C) -> Result<bool, DbErr>
+    where
+        'conn: 'task,
+        C: ConnectionTrait + 'task,
+        Self: Sized + 'task,
+    {
+        // TODO: Replace the boxed future with an opaque future in the next breaking release.
+        let stmt = self.exists_query();
+        { Ok(db.query_one(&stmt)?.is_some()) }.boxed()
+    }
+
+    /// Check if any records exist
+    #[cfg(feature = "sync")]
     fn exists<C>(self, db: &C) -> Result<bool, DbErr>
     where
         C: ConnectionTrait,

@@ -5,16 +5,20 @@
 # Following jobs will always run
 #
 #   - `clippy`
-#   - `rustfmt`
-#   - `taplo`
+#   - `fmt` (rustfmt & taplo)
+#   - `deny` (build script whitelist)
 #   - `test`
+#   - `cli-test`
+#   - `compile`
 #   - `examples`
 #
 # Following jobs will be run when no keywords were found in commit message)
 #
 #   - `sqlite`
+#   - `mysql-build`
 #   - `mysql`
 #   - `mariadb`
+#   - `postgres-build`
 #   - `postgres`
 #
 # Following jobs will be run if keywords `[issues]` were found in commit message
@@ -30,20 +34,19 @@
 # Following jobs will be run if keywords `[sqlite]` were found in commit message
 #
 #   - Jobs that will always run
-#   - `compile`
 #   - `sqlite`
 #
 # Following jobs will be run if keywords `[mysql]` were found in commit message
 #
 #   - Jobs that will always run
-#   - `compile`
+#   - `mysql-build`
 #   - `mysql`
 #   - `mariadb`
 #
 # Following jobs will be run if keywords `[postgres]` were found in commit message
 #
 #   - Jobs that will always run
-#   - `compile`
+#   - `postgres-build`
 #   - `postgres`
 
 name: tests
@@ -98,11 +101,13 @@ jobs:
         with:
           fetch-depth: 0
       - id: git-log
-        run: echo "message=$(git log --no-merges -1 --oneline)" >> $GITHUB_OUTPUT
+        run: echo "message=$(git log --no-merges -1 --oneline)" >> "$GITHUB_OUTPUT"
 
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -117,31 +122,42 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
       - uses: mozilla-actions/sccache-action@v0.0.9
       - run: cargo clippy --all -- -D warnings
-      - run: cargo clippy --all --features runtime-tokio-native-tls,sqlx-all -- -D warnings
+      - run: cargo clippy --all --features runtime-tokio-native-tls,sqlx-all,proxy -- -D warnings
+      - run: cargo clippy --all --features runtime-tokio-native-tls,sqlx-all,proxy,with-bigdecimal -- -D warnings
       - run: cargo clippy --manifest-path sea-orm-cli/Cargo.toml -- -D warnings
       - run: cargo clippy --manifest-path sea-orm-migration/Cargo.toml -- -D warnings
 
-  rustfmt:
-    name: Rustfmt
+  fmt:
+    name: Rustfmt & Taplo
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: rustfmt
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: taplo
       - run: cargo fmt --all -- --check
       - run: cargo fmt --manifest-path sea-orm-cli/Cargo.toml --all -- --check
       - run: cargo fmt --manifest-path sea-orm-migration/Cargo.toml --all -- --check
+      - run: taplo fmt --check
 
-  taplo:
-    name: Taplo
+  deny:
+    name: Build Script Whitelist
     runs-on: ubuntu-latest
+    env:
+      RUSTC_WRAPPER: ""
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: mozilla-actions/sccache-action@v0.0.9
-      - run: cargo install --locked taplo-cli
-      - run: taplo fmt --check
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2
+      - run: cargo deny check bans
+      - run: cargo deny --manifest-path sea-orm-cli/Cargo.toml check bans
+      - run: cargo deny --manifest-path sea-orm-migration/Cargo.toml check bans
+      - run: cargo deny --manifest-path sea-orm-sync/Cargo.toml check bans
 
   compile:
     name: Compile (${{ matrix.label }})
@@ -153,21 +169,12 @@ jobs:
         include:
           - label: build
             kind: build
-          - label: tokio native-tls mysql
-            kind: test
-            features: sqlx-mysql,runtime-tokio-native-tls
           - label: tokio rustls mysql
             kind: test
-            features: sqlx-mysql,runtime-tokio-rustls
-          - label: tokio native-tls postgres
-            kind: test
-            features: sqlx-postgres,runtime-tokio-native-tls
+            features: sqlx-mysql,runtime-tokio-rustls,unimplemented-jiff-sqlx-mysql
           - label: tokio rustls postgres
             kind: test
             features: sqlx-postgres,runtime-tokio-rustls
-          - label: tokio sqlite
-            kind: test
-            features: sqlx-sqlite,runtime-tokio
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -205,6 +212,21 @@ jobs:
       - run: cargo test --workspace
       - run: cargo test --lib --features rbac
       - run: cargo test --lib --features entity-registry -- registry
+
+  cli-test:
+    name: CLI Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-cli-test-${{ hashFiles('**/Cargo.toml') }}
+      - uses: mozilla-actions/sccache-action@v0.0.9
       - run: cargo test --manifest-path sea-orm-cli/Cargo.toml --no-run
       - run: cargo test --manifest-path sea-orm-cli/Cargo.toml
 
@@ -219,35 +241,28 @@ jobs:
       - run: cargo install --path sea-orm-cli --debug
 
   examples:
-    name: Examples
+    name: Examples (${{ matrix.paths }})
     runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     strategy:
       fail-fast: false
       matrix:
-        path:
-          [
-            actix_example,
-            axum_example,
-            basic,
-            graphql_example,
-            jsonrpsee_example,
-            loco_example,
-            loco_seaography,
-            loco_starter,
-            parquet_example,
-            poem_example,
-            proxy_gluesql_example,
-            quickstart,
-            react_admin,
-            rocket_example,
-            rocket_okapi_example,
-            salvo_example,
-            seaography_example,
-            tonic_example,
-          ]
+        # Grouped to stay under the org's 20 concurrent job limit; balanced by measured runtime
+        include:
+          - group: 1
+            paths: loco_seaography jsonrpsee_example parquet_example proxy_gluesql_example
+          - group: 2
+            paths: rocket_okapi_example actix_example graphql_example basic
+          - group: 3
+            paths: rocket_example salvo_example tonic_example quickstart
+          - group: 4
+            paths: loco_example seaography_example axum_example
+          - group: 5
+            paths: react_admin loco_starter poem_example
     steps:
       - uses: actions/checkout@v4
-      - if: ${{ contains(matrix.path, 'tonic_example') }}
+      - if: ${{ contains(matrix.paths, 'tonic_example') }}
         uses: arduino/setup-protoc@v3
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -258,17 +273,25 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-          key: ${{ runner.os }}-cargo-examples-${{ matrix.path }}
+          key: ${{ runner.os }}-cargo-examples-group-${{ matrix.group }}
       - uses: mozilla-actions/sccache-action@v0.0.9
       - working-directory: ./examples/
         run: |
-          find ${{ matrix.path }} -type f -name 'Cargo.toml' -print0 | xargs -t -0 -I {} cargo fmt --manifest-path {} -- --check
-          find ${{ matrix.path }} -type f -name 'Cargo.toml' -print0 | xargs -t -0 -I {} cargo update --manifest-path {}
-          find ${{ matrix.path }} -type f -name 'Cargo.toml' -print0 | xargs -t -0 -I {} cargo test --manifest-path {}
-          ${{'! '}}${{ '[ -d "' }}${{ matrix.path }}${{ '/api" ]' }} || find ${{ matrix.path }}/api -type f -name 'Cargo.toml' -print0 | xargs -t -0 -I {} cargo test --manifest-path {}
-      - if: matrix.path == 'quickstart'
-        working-directory: ./examples/${{ matrix.path }}
-        run: cargo run
+          for path in ${{ matrix.paths }}; do
+            echo "::group::$path"
+            find $path -type f -name 'Cargo.toml' -print0 | xargs -t -0 -I {} cargo fmt --manifest-path {} -- --check
+            find $path -type f -name 'Cargo.toml' -print0 | xargs -t -0 -I {} cargo update --manifest-path {}
+            case $path in
+              react_admin) cargo test --workspace --manifest-path react_admin/backend/Cargo.toml ;;
+              seaography_example)
+                cargo test --workspace --manifest-path seaography_example/graphql/Cargo.toml
+                cargo test --workspace --manifest-path seaography_example/migration/Cargo.toml
+                ;;
+              *) cargo test --workspace --manifest-path $path/Cargo.toml ;;
+            esac
+            if [ "$path" = quickstart ]; then (cd quickstart && cargo run); fi
+            echo "::endgroup::"
+          done
 
   issues-matrix:
     name: Issues Matrix
@@ -278,7 +301,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - id: set-matrix
-        run: echo "path_matrix=$(find issues -type f -name 'Cargo.toml' -printf '%P\0' | jq -Rc '[  split("\u0000") | .[] | "issues/\(.)" ]')" >> $GITHUB_OUTPUT
+        run: echo "path_matrix=$(find issues -type f -name 'Cargo.toml' -printf '%P\0' | jq -Rc '[  split("\u0000") | .[] | "issues/\(.)" ]')" >> "$GITHUB_OUTPUT"
     outputs:
       path_matrix: ${{ steps.set-matrix.outputs.path_matrix }}
 
@@ -309,9 +332,7 @@ jobs:
 
   sqlite:
     name: SQLite
-    needs:
-      - init
-      - compile
+    needs: init
     if: >-
       ${{
         needs.init.outputs.run-partial == 'false' ||
@@ -319,6 +340,7 @@ jobs:
       }}
     runs-on: ubuntu-latest
     env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
       DATABASE_URL: "sqlite::memory:"
     strategy:
       fail-fast: false
@@ -339,12 +361,11 @@ jobs:
       - run: cargo test --test '*' --features tests-features,sqlx-sqlite,runtime-${{ matrix.runtime }}
       - run: cargo test --manifest-path sea-orm-migration/Cargo.toml --test '*' --features entity-first,sqlx-sqlite,runtime-${{ matrix.runtime }} --no-run
       - run: cargo test --manifest-path sea-orm-migration/Cargo.toml --test '*' --features entity-first,sqlx-sqlite,runtime-${{ matrix.runtime }}
+      - run: cargo test --manifest-path sea-orm-migration/Cargo.toml --test '*' --features entity-first,sqlx-sqlite,runtime-${{ matrix.runtime }},feat-sqlite-transactional-migrations
 
   rusqlite:
     name: rusqlite
-    needs:
-      - init
-      - compile
+    needs: init
     if: >-
       ${{
         needs.init.outputs.run-partial == 'false' ||
@@ -352,6 +373,7 @@ jobs:
       }}
     runs-on: ubuntu-latest
     env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
       DATABASE_URL: "sqlite::memory:"
     steps:
       - uses: actions/checkout@v4
@@ -365,22 +387,67 @@ jobs:
           key: ${{ runner.os }}-cargo-sqlite-tests-rusqlite-${{ hashFiles('**/Cargo.toml') }}
       - uses: mozilla-actions/sccache-action@v0.0.9
       - working-directory: ./sea-orm-sync
-        run: cargo test --test '*' --features tests-features,rusqlite
+        run: cargo test --test '*' --features tests-features,rusqlite,proxy
       - working-directory: ./sea-orm-sync/examples/quickstart
+        name: run quickstart example
         run: cargo run
       - working-directory: ./sea-orm-sync/examples/parquet_example
+        name: run parquet example
         run: cargo run
 
-  mysql:
-    name: MySQL
-    needs:
-      - init
-      - compile
+  mysql-build:
+    name: Build MySQL tests (${{ matrix.runtime }}, ${{ matrix.tls }})
+    needs: init
     if: >-
       ${{
         needs.init.outputs.run-partial == 'false' ||
         (needs.init.outputs.run-partial == 'true' && needs.init.outputs.run-mysql == 'true')
       }}
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [tokio]
+        tls: [native-tls]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-mysql-tests-${{ hashFiles('**/Cargo.toml') }}
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9.146
+      - name: Archive SeaORM tests
+        run: >-
+          cargo nextest archive --test '*'
+          --features tests-features,sqlx-mysql,runtime-${{ matrix.runtime }}-${{ matrix.tls }},unimplemented-jiff-sqlx-mysql
+          --archive-file ${{ runner.temp }}/mysql-tests.tar.zst
+      - name: Archive migration tests
+        run: >-
+          cargo nextest archive --manifest-path sea-orm-migration/Cargo.toml --test '*'
+          --features entity-first,sqlx-mysql,runtime-${{ matrix.runtime }}-${{ matrix.tls }}
+          --archive-file ${{ runner.temp }}/mysql-migration-tests.tar.zst
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mysql-tests-${{ matrix.runtime }}-${{ matrix.tls }}
+          path: |
+            ${{ runner.temp }}/mysql-tests.tar.zst
+            ${{ runner.temp }}/mysql-migration-tests.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  mysql:
+    name: MySQL
+    needs: mysql-build
     runs-on: ubuntu-latest
     env:
       DATABASE_URL: "mysql://root:@localhost"
@@ -408,30 +475,21 @@ jobs:
           --health-retries=3
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v5
+      - uses: taiki-e/install-action@v2
         with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-          key: ${{ runner.os }}-cargo-mysql-tests-${{ hashFiles('**/Cargo.toml') }}
-      - uses: mozilla-actions/sccache-action@v0.0.9
-      - run: cargo test --test '*' --features tests-features,sqlx-mysql,runtime-${{ matrix.runtime }}-${{ matrix.tls }} --no-run
-      - run: cargo test --test '*' --features tests-features,sqlx-mysql,runtime-${{ matrix.runtime }}-${{ matrix.tls }}
-      - run: cargo test --manifest-path sea-orm-migration/Cargo.toml --test '*' --features entity-first,sqlx-mysql,runtime-${{ matrix.runtime }}-${{ matrix.tls }} --no-run
-      - run: cargo test --manifest-path sea-orm-migration/Cargo.toml --test '*' --features entity-first,sqlx-mysql,runtime-${{ matrix.runtime }}-${{ matrix.tls }}
+          tool: nextest@0.9.146
+      - uses: actions/download-artifact@v8
+        with:
+          name: mysql-tests-${{ matrix.runtime }}-${{ matrix.tls }}
+          path: ${{ runner.temp }}
+      - name: Run SeaORM tests
+        run: cargo nextest run --archive-file ${{ runner.temp }}/mysql-tests.tar.zst
+      - name: Run migration tests
+        run: cargo nextest run --archive-file ${{ runner.temp }}/mysql-migration-tests.tar.zst
 
   mariadb:
     name: MariaDB
-    needs:
-      - init
-      - compile
-    if: >-
-      ${{
-        needs.init.outputs.run-partial == 'false' ||
-        (needs.init.outputs.run-partial == 'true' && needs.init.outputs.run-mysql == 'true')
-      }}
+    needs: mysql-build
     runs-on: ubuntu-latest
     env:
       DATABASE_URL: "mysql://root:@localhost"
@@ -461,6 +519,34 @@ jobs:
           --health-retries=3
     steps:
       - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9.146
+      - uses: actions/download-artifact@v8
+        with:
+          name: mysql-tests-${{ matrix.runtime }}-${{ matrix.tls }}
+          path: ${{ runner.temp }}
+      - name: Run SeaORM tests
+        run: cargo nextest run --archive-file ${{ runner.temp }}/mysql-tests.tar.zst
+
+  postgres-build:
+    name: Build Postgres tests (${{ matrix.runtime }}, ${{ matrix.tls }})
+    needs: init
+    if: >-
+      ${{
+        needs.init.outputs.run-partial == 'false' ||
+        (needs.init.outputs.run-partial == 'true' && needs.init.outputs.run-postgres == 'true')
+      }}
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [tokio]
+        tls: [native-tls]
+    steps:
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/cache@v5
         with:
@@ -468,21 +554,34 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-          key: ${{ runner.os }}-cargo-mariadb-tests-${{ hashFiles('**/Cargo.toml') }}
+          key: ${{ runner.os }}-postgres-tests-${{ matrix.runtime }}-${{ matrix.tls }}-${{ hashFiles('**/Cargo.toml') }}
       - uses: mozilla-actions/sccache-action@v0.0.9
-      - run: cargo test --test '*' --features tests-features,sqlx-mysql,runtime-${{ matrix.runtime }}-${{ matrix.tls }} --no-run
-      - run: cargo test --test '*' --features tests-features,sqlx-mysql,runtime-${{ matrix.runtime }}-${{ matrix.tls }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9.146
+      - name: Archive SeaORM tests
+        run: >-
+          cargo nextest archive --test '*'
+          --features tests-features,sqlx-postgres,runtime-${{ matrix.runtime }}-${{ matrix.tls }}
+          --archive-file ${{ runner.temp }}/postgres-tests.tar.zst
+      - name: Archive migration tests
+        run: >-
+          cargo nextest archive --manifest-path sea-orm-migration/Cargo.toml --test '*'
+          --features entity-first,sqlx-postgres,runtime-${{ matrix.runtime }}-${{ matrix.tls }}
+          --archive-file ${{ runner.temp }}/postgres-migration-tests.tar.zst
+      - uses: actions/upload-artifact@v7
+        with:
+          name: postgres-tests-${{ matrix.runtime }}-${{ matrix.tls }}
+          path: |
+            ${{ runner.temp }}/postgres-tests.tar.zst
+            ${{ runner.temp }}/postgres-migration-tests.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
 
   postgres:
     name: Postgres
-    needs:
-      - init
-      - compile
-    if: >-
-      ${{
-        needs.init.outputs.run-partial == 'false' ||
-        (needs.init.outputs.run-partial == 'true' && needs.init.outputs.run-postgres == 'true')
-      }}
+    needs: postgres-build
     runs-on: ubuntu-latest
     env:
       DATABASE_URL: "postgres://root:root@localhost"
@@ -508,16 +607,14 @@ jobs:
           --health-retries 5
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v5
+      - uses: taiki-e/install-action@v2
         with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-          key: ${{ runner.os }}-postgres-tests-${{ matrix.runtime }}-${{ matrix.tls }}-${{ hashFiles('**/Cargo.toml') }}
-      - uses: mozilla-actions/sccache-action@v0.0.9
-      - run: cargo test --test '*' --features tests-features,sqlx-postgres,runtime-${{ matrix.runtime }}-${{ matrix.tls }} --no-run
-      - run: cargo test --test '*' --features tests-features,sqlx-postgres,runtime-${{ matrix.runtime }}-${{ matrix.tls }}
-      - run: cargo test --manifest-path sea-orm-migration/Cargo.toml --test '*' --features entity-first,sqlx-postgres,runtime-${{ matrix.runtime }}-${{ matrix.tls }} --no-run
-      - run: cargo test --manifest-path sea-orm-migration/Cargo.toml --test '*' --features entity-first,sqlx-postgres,runtime-${{ matrix.runtime }}-${{ matrix.tls }}
+          tool: nextest@0.9.146
+      - uses: actions/download-artifact@v8
+        with:
+          name: postgres-tests-${{ matrix.runtime }}-${{ matrix.tls }}
+          path: ${{ runner.temp }}
+      - name: Run SeaORM tests
+        run: cargo nextest run --archive-file ${{ runner.temp }}/postgres-tests.tar.zst
+      - name: Run migration tests
+        run: cargo nextest run --archive-file ${{ runner.temp }}/postgres-migration-tests.tar.zst

@@ -1,3 +1,6 @@
+#[cfg(not(feature = "sync"))]
+use {sea_query::SelectStatement, std::borrow::Borrow};
+
 use crate::{
     DbBackend, DbErr, ExecResult, QueryResult, Statement, StatementBuilder, TransactionError,
 };
@@ -13,13 +16,17 @@ pub trait ConnectionTrait {
     /// Get the database backend for the connection. This depends on feature flags enabled.
     fn get_database_backend(&self) -> DbBackend;
 
+    /// Build a [`Statement`] for this connection's database backend.
+    fn build<S: StatementBuilder>(&self, stmt: &S) -> Statement {
+        self.get_database_backend().build(stmt)
+    }
+
     /// Execute a [Statement]
     fn execute_raw(&self, stmt: Statement) -> Result<ExecResult, DbErr>;
 
     /// Execute a [`StatementBuilder`]
     fn execute<S: StatementBuilder>(&self, stmt: &S) -> Result<ExecResult, DbErr> {
-        let db_backend = self.get_database_backend();
-        let stmt = db_backend.build(stmt);
+        let stmt = self.build(stmt);
         self.execute_raw(stmt)
     }
 
@@ -31,8 +38,7 @@ pub trait ConnectionTrait {
 
     /// Execute a [`StatementBuilder`] and return a single row of `QueryResult`
     fn query_one<S: StatementBuilder>(&self, stmt: &S) -> Result<Option<QueryResult>, DbErr> {
-        let db_backend = self.get_database_backend();
-        let stmt = db_backend.build(stmt);
+        let stmt = self.build(stmt);
         self.query_one_raw(stmt)
     }
 
@@ -41,8 +47,7 @@ pub trait ConnectionTrait {
 
     /// Execute a [`StatementBuilder`] and return a vector of `QueryResult`
     fn query_all<S: StatementBuilder>(&self, stmt: &S) -> Result<Vec<QueryResult>, DbErr> {
-        let db_backend = self.get_database_backend();
-        let stmt = db_backend.build(stmt);
+        let stmt = self.build(stmt);
         self.query_all_raw(stmt)
     }
 

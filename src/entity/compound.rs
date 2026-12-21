@@ -4,8 +4,9 @@ use crate::{
     ConnectionTrait, DbErr, IntoSimpleExpr, ItemsAndPagesNumber, Iterable, ModelTrait, QueryFilter,
     QueryOrder,
 };
+use futures_util::TryFutureExt;
 use sea_query::{IntoValueTuple, Order, TableRef};
-use std::marker::PhantomData;
+use std::{future::Future, marker::PhantomData};
 
 mod belongs_to;
 mod has_many;
@@ -133,8 +134,8 @@ where
     }
 
     /// Fetch the current page
-    pub async fn fetch(&self) -> Result<Vec<L::ModelEx>, DbErr> {
-        self.fetch_page(self.page).await
+    pub fn fetch(&self) -> impl Future<Output = Result<Vec<L::ModelEx>, DbErr>> {
+        self.fetch_page(self.page)
     }
 
     /// Get the total number of items
@@ -143,27 +144,23 @@ where
     }
 
     /// Get the total number of pages
-    pub async fn num_pages(&self) -> Result<u64, DbErr> {
-        let num_items = self.num_items().await?;
-        let num_pages = self.compute_pages_number(num_items);
-        Ok(num_pages)
+    pub fn num_pages(&self) -> impl Future<Output = Result<u64, DbErr>> {
+        TryFutureExt::map_ok(self.num_items(), |num_items| {
+            self.compute_pages_number(num_items)
+        })
     }
 
     /// Get the total number of items and pages
-    pub async fn num_items_and_pages(&self) -> Result<ItemsAndPagesNumber, DbErr> {
-        let number_of_items = self.num_items().await?;
-        let number_of_pages = self.compute_pages_number(number_of_items);
-
-        Ok(ItemsAndPagesNumber {
+    pub fn num_items_and_pages(&self) -> impl Future<Output = Result<ItemsAndPagesNumber, DbErr>> {
+        TryFutureExt::map_ok(self.num_items(), |number_of_items| ItemsAndPagesNumber {
             number_of_items,
-            number_of_pages,
+            number_of_pages: self.compute_pages_number(number_of_items),
         })
     }
 
     /// Compute the number of pages for the current page
-    #[allow(clippy::manual_is_multiple_of)]
     fn compute_pages_number(&self, num_items: u64) -> u64 {
-        (num_items / self.page_size) + (num_items % self.page_size > 0) as u64
+        num_items.div_ceil(self.page_size)
     }
 
     /// Increment the page counter
@@ -177,11 +174,19 @@ where
     }
 
     /// Fetch one page and increment the page counter
-    pub async fn fetch_and_next(&mut self) -> Result<Option<Vec<L::ModelEx>>, DbErr> {
-        let vec = self.fetch().await?;
-        self.next();
-        let opt = if !vec.is_empty() { Some(vec) } else { None };
-        Ok(opt)
+    pub fn fetch_and_next(
+        &mut self,
+    ) -> impl Future<Output = Result<Option<Vec<L::ModelEx>>, DbErr>> {
+        async move {
+            let vec = self
+                .loader
+                .clone()
+                .fetch(self.db, self.page, self.page_size)
+                .await?;
+            self.next();
+            let opt = if !vec.is_empty() { Some(vec) } else { None };
+            Ok(opt)
+        }
     }
 }
 

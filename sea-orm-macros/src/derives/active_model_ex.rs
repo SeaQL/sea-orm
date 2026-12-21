@@ -1,9 +1,10 @@
-use super::active_model::DeriveActiveModel;
+use super::active_model::ActiveModelFields;
 use super::attributes::compound_attr;
-use super::model_ex::infer_relation_name_from_entity;
+use super::model_ex::{infer_relation_name_from_entity, relation_variant_ident};
 use super::util::{
-    CardinalityKind, CompoundKind, CompoundType, Junction, RelationColumns, async_token,
-    await_token, consume_meta, escape_rust_keyword, is_self_entity, trim_starting_raw_identifier,
+    CardinalityKind, CompoundKind, CompoundType, Junction, RelationColumns, async_body,
+    async_return_type, await_token, clone_with_mixed_site_span, consume_meta, escape_rust_keyword,
+    is_self_entity, trim_starting_raw_identifier,
 };
 use heck::ToUpperCamelCase;
 use proc_macro2::{Ident, Span, TokenStream};
@@ -22,6 +23,7 @@ enum RelationAttr {
     },
     ManyToMany {
         junction: Junction,
+        relation_enum: Option<LitStr>,
     },
     ManyToManySelf {
         junction_module: Ident,
@@ -50,7 +52,7 @@ impl RelationAttr {
                     ));
                 }
                 let junction = Junction::from_lit(via)?;
-                if junction.relation.is_some() {
+                if junction.source_relation.is_some() {
                     return Err(syn::Error::new(
                         via.span(),
                         "`self_ref` via must name a junction entity",
@@ -137,6 +139,25 @@ impl RelationAttr {
                 }))
             }
             compound_attr::SeaOrm {
+                has_many: Some(_),
+                via: Some(via),
+                from,
+                to,
+                relation_enum,
+                ..
+            } => {
+                if compound_type.kind != CompoundKind::HasMany {
+                    return Err(syn::Error::new_spanned(
+                        field_ident,
+                        "has_many via must be paired with HasMany",
+                    ));
+                }
+                Ok(Some(Self::ManyToMany {
+                    junction: Junction::from_many_to_many(via, from.as_ref(), to.as_ref())?,
+                    relation_enum: relation_enum.clone(),
+                }))
+            }
+            compound_attr::SeaOrm {
                 relation_enum: Some(_),
                 ..
             } => Ok(None),
@@ -163,21 +184,6 @@ impl RelationAttr {
                     ));
                 }
                 Ok(Some(Self::HasMany))
-            }
-            compound_attr::SeaOrm {
-                has_many: Some(_),
-                via: Some(via),
-                ..
-            } => {
-                if compound_type.kind != CompoundKind::HasMany {
-                    return Err(syn::Error::new_spanned(
-                        field_ident,
-                        "has_many via must be paired with HasMany",
-                    ));
-                }
-                Ok(Some(Self::ManyToMany {
-                    junction: Junction::from_lit(via)?,
-                }))
             }
             _ => Ok(None),
         }
@@ -227,7 +233,7 @@ impl<'a> ScalarField<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum FieldParseMode {
+enum ModelKind {
     Compact,
     Dense,
 }
@@ -254,7 +260,7 @@ struct Field<'a> {
 }
 
 impl<'a> Field<'a> {
-    fn from_field(field: &'a syn::Field, mode: FieldParseMode) -> syn::Result<Self> {
+    fn from_field(field: &'a syn::Field, model_kind: ModelKind) -> syn::Result<Self> {
         let Some(ident) = &field.ident else {
             return Err(syn::Error::new_spanned(field, "expected named field"));
         };
@@ -279,9 +285,9 @@ impl<'a> Field<'a> {
         } else if let Type::Path(type_path) = &field.ty
             && let Some(compound_type) = CompoundType::from_type(type_path)?
         {
-            let relation_attr = match mode {
-                FieldParseMode::Compact => None,
-                FieldParseMode::Dense => {
+            let relation_attr = match model_kind {
+                ModelKind::Compact => None,
+                ModelKind::Dense => {
                     let attrs = compound_attr::SeaOrm::try_from_attributes(&field.attrs)?
                         .unwrap_or_default();
                     RelationAttr::from_attr(&attrs, ident, &compound_type)?
@@ -347,21 +353,12 @@ impl<'a> Field<'a> {
 struct Fields<'a>(Vec<Field<'a>>);
 
 impl<'a> Fields<'a> {
-    fn from_data(data: &'a Data, ident: &Ident, mode: FieldParseMode) -> syn::Result<Self> {
-        let fields = if let Data::Struct(r#struct) = data
-            && let syn::Fields::Named(fields) = &r#struct.fields
-        {
-            fields
-                .named
-                .iter()
-                .map(|field| Field::from_field(field, mode))
-                .collect::<syn::Result<Vec<_>>>()?
-        } else {
-            return Err(syn::Error::new_spanned(
-                ident,
-                "You can only derive DeriveActiveModelEx on structs",
-            ));
-        };
+    fn from_fields(fields: &'a syn::FieldsNamed, model_kind: ModelKind) -> syn::Result<Self> {
+        let fields = fields
+            .named
+            .iter()
+            .map(|field| Field::from_field(field, model_kind))
+            .collect::<syn::Result<Vec<_>>>()?;
 
         Ok(Self(fields))
     }
@@ -648,11 +645,32 @@ impl ActiveModelActionTokens {
                             entity: &compound_type.entity,
                         }))
                     }
-                    RelationAttr::ManyToMany { junction } if is_unique_relation_target => {
+                    RelationAttr::ManyToMany {
+                        junction,
+                        relation_enum,
+                    } => {
+                        // When a named path has a generated `Related` impl, preserve
+                        // the junction target variant that impl historically selects.
+                        let use_query_variant = is_unique_relation_target
+                            && (relation_enum.is_some() || junction.source_relation.is_some());
+                        let kind = if use_query_variant
+                            || junction.source_relation.is_some()
+                            || junction.target_relation.is_some()
+                        {
+                            let target = &compound_type.entity;
+                            let query_variant = use_query_variant
+                                .then(|| relation_variant_ident(target, relation_enum.as_ref()));
+                            ManyToManyKind::ByDefinition {
+                                source: junction.source_def(),
+                                target: junction.target_def(target, query_variant.as_ref()),
+                            }
+                        } else {
+                            ManyToManyKind::ByRelatedEntity
+                        };
                         Some(Relation::ManyToMany(ManyToManyField {
                             ident,
                             junction_module: &junction.module,
-                            kind: ManyToManyKind::Standard,
+                            kind,
                         }))
                     }
                     RelationAttr::ManyToManySelf {
@@ -674,7 +692,6 @@ impl ActiveModelActionTokens {
     }
 
     fn expand(self) -> TokenStream {
-        let async_ = async_token();
         let await_ = await_token();
         let Self {
             belongs_to_action,
@@ -690,106 +707,133 @@ impl ActiveModelActionTokens {
             many_to_many_delete,
         } = self;
 
+        let active_return =
+            async_return_type(quote!(Result<Self, sea_orm::DbErr>), Some(quote!('a, C)));
+        let model_return =
+            async_return_type(quote!(Result<ModelEx, sea_orm::DbErr>), Some(quote!('a, C)));
+        let delete_return = async_return_type(
+            quote!(Result<sea_orm::DeleteResult, sea_orm::DbErr>),
+            Some(quote!('a, C)),
+        );
+
+        let delete = async_body(quote! {
+            use sea_orm::{IntoActiveModel, TransactionSession};
+
+            let txn = db.begin()#await_?;
+            let db = &txn;
+            let mut deleted = sea_orm::DeleteResult::empty();
+
+            #has_one_delete
+            #has_many_delete
+            #many_to_many_delete
+
+            let model: ActiveModel = self.into();
+            deleted.merge(model.delete(db)#await_?);
+
+            txn.commit()#await_?;
+
+            Ok(deleted)
+        });
+        let action_body = quote! {
+            use sea_orm::{ActiveBelongsTo, ActiveHasOne, ActiveHasMany, IntoActiveModel, TransactionSession};
+            let txn = db.begin()#await_?;
+            let db = &txn;
+
+            #belongs_to_action
+            #has_one_before_action
+            #has_many_before_action
+            #many_to_many_before_action
+
+            let model: ActiveModel = self.into();
+
+            // A genuinely new row (no primary key set yet) must reach the database even
+            // when no column was explicitly `Set` — e.g. a row with only an auto-increment
+            // primary key — so the generated key is returned. An unchanged model that
+            // already has a primary key (e.g. re-saving an existing parent only to attach
+            // relations) is left untouched, as before, so it is not re-inserted.
+            let will_insert = !model.is_update()
+                && matches!(
+                    action,
+                    sea_orm::ActiveModelAction::Insert | sea_orm::ActiveModelAction::Save
+                );
+
+            let mut model: Self = if model.is_changed() || will_insert {
+                let insert = match action {
+                    sea_orm::ActiveModelAction::Insert => true,
+                    sea_orm::ActiveModelAction::Update => false,
+                    sea_orm::ActiveModelAction::Save => !model.is_update(),
+                };
+                let model = if insert {
+                    model.insert(db)#await_
+                } else {
+                    model.update(db)#await_
+                }?;
+                model.into_ex().into()
+            } else {
+                model.into()
+            };
+
+            #belongs_to_after_action
+            #has_one_action
+            #has_many_action
+            #many_to_many_action
+
+            txn.commit()#await_?;
+
+            model
+        };
+
+        let insert = async_body(quote! {
+            let action = sea_orm::ActiveModelAction::Insert;
+            let model = { #action_body };
+            model.try_into()
+        });
+        let update = async_body(quote! {
+            let action = sea_orm::ActiveModelAction::Update;
+            let model = { #action_body };
+            model.try_into()
+        });
+        let action = async_body(quote! { Ok({ #action_body }) });
+
         quote! {
             #[doc = " Generated by sea-orm-macros"]
-            pub #async_ fn insert<'a, C>(self, db: &'a C) -> Result<ModelEx, sea_orm::DbErr>
+            pub fn insert<'a, C>(mut self, db: &'a C) -> #model_return
             where
                 C: sea_orm::TransactionTrait,
             {
-                let active_model = self.action(sea_orm::ActiveModelAction::Insert, db)#await_?;
-                active_model.try_into()
+                #insert
             }
 
             #[doc = " Generated by sea-orm-macros"]
-            pub #async_ fn update<'a, C>(self, db: &'a C) -> Result<ModelEx, sea_orm::DbErr>
+            pub fn update<'a, C>(mut self, db: &'a C) -> #model_return
             where
                 C: sea_orm::TransactionTrait,
             {
-                let active_model = self.action(sea_orm::ActiveModelAction::Update, db)#await_?;
-                active_model.try_into()
+                #update
             }
 
             #[doc = " Generated by sea-orm-macros"]
-            pub #async_ fn save<'a, C>(self, db: &'a C) -> Result<Self, sea_orm::DbErr>
+            pub fn save<'a, C>(self, db: &'a C) -> #active_return
             where
                 C: sea_orm::TransactionTrait,
             {
-                self.action(sea_orm::ActiveModelAction::Save, db)#await_
+                self.action(sea_orm::ActiveModelAction::Save, db)
             }
 
             #[doc = " Generated by sea-orm-macros"]
-            pub #async_ fn delete<'a, C>(self, db: &'a C) -> Result<sea_orm::DeleteResult, sea_orm::DbErr>
+            pub fn delete<'a, C>(self, db: &'a C) -> #delete_return
             where
                 C: sea_orm::TransactionTrait,
             {
-                use sea_orm::{IntoActiveModel, TransactionSession};
-
-                let txn = db.begin()#await_?;
-                let db = &txn;
-                let mut deleted = sea_orm::DeleteResult::empty();
-
-                #has_one_delete
-                #has_many_delete
-                #many_to_many_delete
-
-                let model: ActiveModel = self.into();
-                deleted.merge(model.delete(db)#await_?);
-
-                txn.commit()#await_?;
-
-                Ok(deleted)
+                #delete
             }
 
             #[doc = " Generated by sea-orm-macros"]
-            pub #async_ fn action<'a, C>(mut self, action: sea_orm::ActiveModelAction, db: &'a C) -> Result<Self, sea_orm::DbErr>
+            pub fn action<'a, C>(mut self, action: sea_orm::ActiveModelAction, db: &'a C) -> #active_return
             where
                 C: sea_orm::TransactionTrait,
             {
-                use sea_orm::{ActiveBelongsTo, ActiveHasOne, ActiveHasMany, IntoActiveModel, TransactionSession};
-                let txn = db.begin()#await_?;
-                let db = &txn;
-                let mut deleted = sea_orm::DeleteResult::empty();
-
-                #belongs_to_action
-                #has_one_before_action
-                #has_many_before_action
-                #many_to_many_before_action
-
-                let model: ActiveModel = self.into();
-
-                // A genuinely new row (no primary key set yet) must reach the database even
-                // when no column was explicitly `Set` — e.g. a row with only an auto-increment
-                // primary key — so the generated key is returned. An unchanged model that
-                // already has a primary key (e.g. re-saving an existing parent only to attach
-                // relations) is left untouched, as before, so it is not re-inserted.
-                let will_insert = !model.is_update()
-                    && matches!(
-                        action,
-                        sea_orm::ActiveModelAction::Insert | sea_orm::ActiveModelAction::Save
-                    );
-
-                let mut model: Self = if model.is_changed() || will_insert {
-                    match action {
-                        sea_orm::ActiveModelAction::Insert => model.insert(db)#await_,
-                        sea_orm::ActiveModelAction::Update => model.update(db)#await_,
-                        sea_orm::ActiveModelAction::Save => if !model.is_update() {
-                            model.insert(db)#await_
-                        } else {
-                            model.update(db)#await_
-                        },
-                    }?.into_ex().into()
-                } else {
-                    model.into()
-                };
-
-                #belongs_to_after_action
-                #has_one_action
-                #has_many_action
-                #many_to_many_action
-
-                txn.commit()#await_?;
-
-                Ok(model)
+                #action
             }
         }
     }
@@ -820,15 +864,17 @@ impl<'a> Output<'a> {
 
 fn expand_active_model_ex<'a>(
     vis: &Visibility,
-    ident: &Ident,
-    data: &Data,
+    model_fields: &syn::FieldsNamed,
     fields: &'a Fields<'a>,
     active_model_action: TokenStream,
 ) -> syn::Result<TokenStream> {
-    let async_ = async_token();
-    let await_ = await_token();
+    let delete_return = async_return_type(
+        quote!(Result<sea_orm::DeleteResult, sea_orm::DbErr>),
+        Some(quote!('a, C)),
+    );
+
     let active_model_trait_methods =
-        DeriveActiveModel::new(vis, ident, data)?.impl_active_model_trait_methods();
+        ActiveModelFields::new(model_fields)?.impl_active_model_trait_methods();
     let Output {
         model_field_defs,
         active_model_setters,
@@ -947,22 +993,21 @@ fn expand_active_model_ex<'a>(
 
         impl Model {
             #[doc = " Generated by sea-orm-macros"]
-            pub #async_ fn cascade_delete<'a, C>(self, db: &'a C) -> Result<sea_orm::DeleteResult, sea_orm::DbErr>
+            pub fn cascade_delete<'a, C>(self, db: &'a C) -> #delete_return
             where
                 C: sea_orm::TransactionTrait,
             {
-                self.into_ex().delete(db)#await_
+                ActiveModelEx::from(self.into_ex()).delete(db)
             }
         }
 
         impl ModelEx {
             #[doc = " Generated by sea-orm-macros"]
-            pub #async_ fn delete<'a, C>(self, db: &'a C) -> Result<sea_orm::DeleteResult, sea_orm::DbErr>
+            pub fn delete<'a, C>(self, db: &'a C) -> #delete_return
             where
                 C: sea_orm::TransactionTrait,
             {
-                let active_model: ActiveModelEx = self.into();
-                active_model.delete(db)#await_
+                ActiveModelEx::from(self).delete(db)
             }
         }
 
@@ -1018,6 +1063,7 @@ impl BelongsToField<'_> {
         cardinality: CardinalityKind,
     ) -> syn::Result<()> {
         let ident = self.ident;
+        let field_binding = clone_with_mixed_site_span(ident);
         let related_entity = &self.compound_type.entity;
         let save_model = self.save_related_model();
         let from_columns = self.from;
@@ -1058,14 +1104,14 @@ impl BelongsToField<'_> {
         };
 
         output.belongs_to_action.extend(quote! {
-            let #ident = match self.#ident.take() {
+            let #field_binding = match self.#ident.take() {
                 ActiveBelongsTo::NotSet => ActiveBelongsTo::NotSet,
                 #action_arms
             };
         });
         output.belongs_to_after_action.extend(quote! {
-            if #ident.is_set() {
-                model.#ident = #ident;
+            if #field_binding.is_set() {
+                model.#ident = #field_binding;
             }
         });
         Ok(())
@@ -1073,10 +1119,11 @@ impl BelongsToField<'_> {
 
     fn expand_active_has_one_into(&self, output: &mut ActiveModelActionTokens) {
         let ident = self.ident;
+        let field_binding = clone_with_mixed_site_span(ident);
         let save_model = self.save_related_model();
 
         output.belongs_to_action.extend(quote! {
-            let #ident = match std::mem::take(&mut self.#ident) {
+            let #field_binding = match std::mem::take(&mut self.#ident) {
                 ActiveHasOne::Set(Some(model)) => {
                     #save_model
                     Some(model)
@@ -1086,8 +1133,8 @@ impl BelongsToField<'_> {
             };
         });
         output.belongs_to_after_action.extend(quote! {
-            if let Some(#ident) = #ident {
-                model.#ident = ActiveHasOne::set(Some(#ident));
+            if let Some(#field_binding) = #field_binding {
+                model.#ident = ActiveHasOne::set(Some(#field_binding));
             }
         });
     }
@@ -1114,8 +1161,9 @@ struct HasOneField<'a> {
 impl HasOneField<'_> {
     fn has_one_before_action(&self) -> TokenStream {
         let ident = self.ident;
+        let field_binding = clone_with_mixed_site_span(ident);
         quote! {
-            let #ident = std::mem::take(&mut self.#ident);
+            let #field_binding = std::mem::take(&mut self.#ident);
         }
     }
 
@@ -1131,10 +1179,11 @@ impl HasOneField<'_> {
             if item.clear_parent_key::<Entity>()? {
                 item.update(db)#await_?;
             } else {
-                deleted.merge(item.into_ex().delete(db)#await_?); // deep delete
+                item.into_ex().delete(db)#await_?; // deep delete
             }
         };
         let ident = self.ident;
+        let field_binding = clone_with_mixed_site_span(ident);
         let related_entity = self.entity;
 
         let delete_existing_child = quote! {
@@ -1158,7 +1207,7 @@ impl HasOneField<'_> {
         };
 
         quote! {
-            match #ident {
+            match #field_binding {
                 ActiveHasOne::NotSet => {}
                 ActiveHasOne::Set(Some(child)) => {
                     let mut child = *child;
@@ -1216,6 +1265,7 @@ impl HasManySelfField<'_> {
             quote!()
         };
         let ident = self.ident;
+        let field_binding = clone_with_mixed_site_span(ident);
         let relation_variant =
             Ident::new(&self.relation_variant.value(), self.relation_variant.span());
         let relation_variant = quote!(Relation::#relation_variant);
@@ -1231,26 +1281,26 @@ impl HasManySelfField<'_> {
         };
 
         let has_many_before_action = quote! {
-            let #ident = self.#ident.take();
+            let #field_binding = self.#ident.take();
         };
 
         let has_many_action = quote! {
-            if #ident.is_replace() {
+            if #field_binding.is_replace() {
                 for item in model.find_belongs_to_self(#relation_variant, db.get_database_backend())?.all(db)#await_? {
-                    if !#ident.find(&item) {
+                    if !#field_binding.find(&item) {
                         #delete_associated_model
                     }
                 }
             }
-            model.#ident = #ident.empty_holder();
-            for mut #ident in #ident.into_vec() {
-                #ident.set_parent_key_for_self_rev(&model, #relation_variant)?;
-                let #ident = if #ident.is_changed() {
-                    #box_pin(#ident.action(action, db))#await_?
+            model.#ident = #field_binding.empty_holder();
+            for mut #field_binding in #field_binding.into_vec() {
+                #field_binding.set_parent_key_for_self_rev(&model, #relation_variant)?;
+                let #field_binding = if #field_binding.is_changed() {
+                    #box_pin(#field_binding.action(action, db))#await_?
                 } else {
-                    #ident
+                    #field_binding
                 };
-                model.#ident.push(#ident);
+                model.#ident.push(#field_binding);
             }
         };
 
@@ -1267,8 +1317,14 @@ impl HasManySelfField<'_> {
 }
 
 enum ManyToManyKind {
-    Standard,
-    SelfRef { reverse: bool },
+    ByRelatedEntity,
+    ByDefinition {
+        source: TokenStream,
+        target: TokenStream,
+    },
+    SelfRef {
+        reverse: bool,
+    },
 }
 
 struct ManyToManyField<'a> {
@@ -1286,28 +1342,40 @@ impl ManyToManyField<'_> {
             quote!()
         };
         let ident = self.ident;
+        let field_binding = clone_with_mixed_site_span(ident);
         let junction_module = self.junction_module;
         let junction_entity = quote!(super::#junction_module::Entity);
-        let (establish_links, delete_links) = match &self.kind {
-            ManyToManyKind::Standard => ("establish_links", "delete_links"),
-            ManyToManyKind::SelfRef { reverse: false } => {
-                ("establish_links_self", "delete_links_self")
-            }
-            ManyToManyKind::SelfRef { reverse: true } => {
-                ("establish_links_self_rev", "delete_links_self")
+        let save_args = quote!(model.#ident.as_slice(), model.#ident.is_replace(), db);
+        let (save_links, delete_links) = match &self.kind {
+            ManyToManyKind::ByRelatedEntity => (
+                quote!(model.establish_links(#junction_entity, #save_args)),
+                quote!(self.delete_links(#junction_entity, db)),
+            ),
+            ManyToManyKind::ByDefinition { source, target } => (
+                quote!(model.establish_links_with_defs(#junction_entity, (#source, #target), #save_args)),
+                quote!(self.delete_links_with_def(#junction_entity, #source, db)),
+            ),
+            ManyToManyKind::SelfRef { reverse } => {
+                let establish_links = if *reverse {
+                    quote!(establish_links_self_rev)
+                } else {
+                    quote!(establish_links_self)
+                };
+                (
+                    quote!(model.#establish_links(#junction_entity, #save_args)),
+                    quote!(self.delete_links_self(#junction_entity, db)),
+                )
             }
         };
-        let establish_links = Ident::new(establish_links, ident.span());
-        let delete_links = Ident::new(delete_links, ident.span());
 
         let many_to_many_before_action = quote! {
-            let #ident = self.#ident.take();
+            let #field_binding = self.#ident.take();
         };
 
         let many_to_many_action = quote! {
-            model.#ident = #ident.empty_holder();
+            model.#ident = #field_binding.empty_holder();
             // TODO: Batch save?
-            for item in #ident.into_vec() {
+            for item in #field_binding.into_vec() {
                 let item = if item.is_update() && !item.is_changed() {
                     item
                 } else {
@@ -1315,16 +1383,11 @@ impl ManyToManyField<'_> {
                 };
                 model.#ident.push(item);
             }
-            model.#establish_links(
-                #junction_entity,
-                model.#ident.as_slice(),
-                model.#ident.is_replace(),
-                db
-            )#await_?;
+            #save_links #await_?;
         };
 
         let many_to_many_delete = quote! {
-            deleted.merge(self.#delete_links(#junction_entity, db)#await_?);
+            deleted.merge(#delete_links #await_?);
         };
 
         output
@@ -1343,8 +1406,9 @@ struct HasManyField<'a> {
 impl HasManyField<'_> {
     fn has_many_before_action(&self) -> TokenStream {
         let ident = self.ident;
+        let field_binding = clone_with_mixed_site_span(ident);
         quote! {
-            let #ident = self.#ident.take();
+            let #field_binding = self.#ident.take();
         }
     }
 
@@ -1356,32 +1420,33 @@ impl HasManyField<'_> {
             quote!()
         };
         let ident = self.ident;
+        let field_binding = clone_with_mixed_site_span(ident);
         let related_entity = self.entity;
         let delete_associated_model = quote! {
             let mut item = item.into_active_model();
             if item.clear_parent_key::<Entity>()? {
                 item.update(db)#await_?;
             } else {
-                deleted.merge(item.into_ex().delete(db)#await_?); // deep delete
+                item.into_ex().delete(db)#await_?; // deep delete
             }
         };
         quote! {
-            if #ident.is_replace() {
+            if #field_binding.is_replace() {
                 for item in model.find_related(#related_entity).all(db)#await_? {
-                    if !#ident.find(&item) {
+                    if !#field_binding.find(&item) {
                         #delete_associated_model
                     }
                 }
             }
-            model.#ident = #ident.empty_holder();
-            for mut #ident in #ident.into_vec() {
-                #ident.set_parent_key(&model)?;
-                let #ident = if #ident.is_changed() {
-                    #box_pin(#ident.action(action, db))#await_?
+            model.#ident = #field_binding.empty_holder();
+            for mut #field_binding in #field_binding.into_vec() {
+                #field_binding.set_parent_key(&model)?;
+                let #field_binding = if #field_binding.is_changed() {
+                    #box_pin(#field_binding.action(action, db))#await_?
                 } else {
-                    #ident
+                    #field_binding
                 };
-                model.#ident.push(#ident);
+                model.#ident.push(#field_binding);
             }
         }
     }
@@ -1448,18 +1513,31 @@ pub fn expand_derive_active_model_ex(
             })
         })?;
 
-    let mode = if compact {
-        FieldParseMode::Compact
+    let model_kind = if compact {
+        ModelKind::Compact
     } else {
-        FieldParseMode::Dense
+        ModelKind::Dense
     };
-    let fields = Fields::from_data(data, ident, mode)?;
+    let Data::Struct(syn::DataStruct {
+        fields: syn::Fields::Named(model_fields),
+        ..
+    }) = data
+    else {
+        return Err(syn::Error::new_spanned(
+            ident,
+            "You can only derive DeriveActiveModelEx on structs",
+        ));
+    };
+    let fields = Fields::from_fields(model_fields, model_kind)?;
     let active_model_action_tokens = if compact {
         ActiveModelActionTokens::default()
     } else {
         ActiveModelActionTokens::from_fields(&fields)?
     };
-    let active_model_action = active_model_action_tokens.expand();
-
-    expand_active_model_ex(vis, ident, data, &fields, active_model_action)
+    expand_active_model_ex(
+        vis,
+        model_fields,
+        &fields,
+        active_model_action_tokens.expand(),
+    )
 }

@@ -349,6 +349,48 @@ fn get_full_migration_dir(migration_dir: &str) -> PathBuf {
     }
 }
 
+fn create_new_migration(migration_name: &str, migration_dir: &str) -> Result<(), Box<dyn Error>> {
+    let migration_filepath =
+        get_full_migration_dir(migration_dir).join(format!("{}.rs", migration_name));
+    println!(
+        "Creating migration file `{}`",
+        migration_filepath.display().to_string().dimmed()
+    );
+
+    let migration_template = fmt_migration_template(migration_name);
+    let mut migration_file = fs::File::create(migration_filepath)?;
+    migration_file.write_all(migration_template.as_bytes())?;
+    Ok(())
+}
+
+fn fmt_migration_template(migration_name: &str) -> String {
+    format!(
+        r#"use sea_orm_migration::{{prelude::*, schema::*}};
+
+pub struct Migration;
+
+impl MigrationName for Migration {{
+    fn name(&self) -> &str {{
+        "{migration_name}"
+    }}
+}}
+
+#[async_trait::async_trait]
+impl MigrationTrait for Migration {{
+    async fn up(&self, _manager: &SchemaManager) -> Result<(), DbErr> {{
+        // Replace the sample below with your own migration scripts
+        todo!();
+    }}
+
+    async fn down(&self, _manager: &SchemaManager) -> Result<(), DbErr> {{
+        // Replace the sample below with your own migration scripts
+        todo!();
+    }}
+}}
+"#
+    )
+}
+
 /// `get_migrator_filepath` looks for a file `migration_dir/src/lib.rs`
 /// and returns that path if found.
 ///
@@ -368,20 +410,6 @@ fn get_migrator_filepath(migration_dir: &str) -> PathBuf {
         _ if with_lib.is_file() => with_lib,
         _ => full_migration_dir.join("mod.rs"),
     }
-}
-
-fn create_new_migration(migration_name: &str, migration_dir: &str) -> Result<(), Box<dyn Error>> {
-    let migration_filepath =
-        get_full_migration_dir(migration_dir).join(format!("{}.rs", &migration_name));
-    println!(
-        "Creating migration file `{}`",
-        migration_filepath.display().to_string().dimmed()
-    );
-    let migration_template =
-        include_str!("../../template/migration/src/m20220101_000001_create_table.rs");
-    let mut migration_file = fs::File::create(migration_filepath)?;
-    migration_file.write_all(migration_template.as_bytes())?;
-    Ok(())
 }
 
 fn update_migrator(migration_name: &str, migration_dir: &str) -> Result<(), Box<dyn Error>> {
@@ -448,8 +476,29 @@ impl Error for MigrationCommandError {}
 mod tests {
     use super::*;
 
-    const EXPECTED_TEMPLATE: &str =
-        include_str!("../../template/migration/src/m20220101_000001_create_table.rs");
+    const EXPECTED_TEMPLATE: &str = r#"use sea_orm_migration::{prelude::*, schema::*};
+
+pub struct Migration;
+
+impl MigrationName for Migration {
+    fn name(&self) -> &str {
+        "test_name"
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for Migration {
+    async fn up(&self, _manager: &SchemaManager) -> Result<(), DbErr> {
+        // Replace the sample below with your own migration scripts
+        todo!();
+    }
+
+    async fn down(&self, _manager: &SchemaManager) -> Result<(), DbErr> {
+        // Replace the sample below with your own migration scripts
+        todo!();
+    }
+}
+"#;
 
     #[test]
     fn test_create_new_migration() {

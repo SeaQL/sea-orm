@@ -5,10 +5,13 @@ pub use serde_json::Value as JsonValue;
 impl FromQueryResult for JsonValue {
     /// # Warnings
     /// If the database does not provide a data type for a value, that value may be lost.
-    #[allow(unused_variables, unused_mut)]
     fn from_query_result(res: &QueryResult, pre: &str) -> Result<Self, DbErr> {
         let mut map = Map::new();
-        #[allow(unused_macros)]
+        #[cfg(any(
+            feature = "sqlx-mysql",
+            feature = "sqlx-postgres",
+            feature = "sqlx-sqlite"
+        ))]
         macro_rules! try_get_type {
             ( $type: ty, $col: ident ) => {
                 if let Ok(v) = res.try_get::<Option<$type>>(pre, &$col) {
@@ -17,9 +20,9 @@ impl FromQueryResult for JsonValue {
                 }
             };
         }
-        match &res.row {
+        match res.row {
             #[cfg(feature = "sqlx-mysql")]
-            crate::QueryResultRow::SqlxMySql(row) => {
+            crate::QueryResultRow::SqlxMySql(ref row) => {
                 use serde_json::json;
                 use sqlx::{Column, MySql, Row, Type, TypeInfo};
                 for column in row.columns() {
@@ -89,7 +92,7 @@ impl FromQueryResult for JsonValue {
                 Ok(JsonValue::Object(map))
             }
             #[cfg(feature = "sqlx-postgres")]
-            crate::QueryResultRow::SqlxPostgres(row) => {
+            crate::QueryResultRow::SqlxPostgres(ref row) => {
                 use serde_json::json;
                 use sqlx::{Column, Postgres, Row, Type, postgres::types::Oid};
 
@@ -113,6 +116,44 @@ impl FromQueryResult for JsonValue {
                                 _ => {
                                     if <$type as Type<Postgres>>::type_info().eq(col_type) {
                                         try_get_type!($type, col);
+                                    }
+                                }
+                            }
+                        };
+                    }
+                    #[cfg(feature = "with-jiff")]
+                    macro_rules! match_postgres_jiff_type {
+                        ( $type: ty, $wrapper: ty ) => {
+                            match col_type.kind() {
+                                #[cfg(feature = "postgres-array")]
+                                sqlx::postgres::PgTypeKind::Array(_) => {
+                                    if <Vec<$wrapper> as Type<Postgres>>::type_info().eq(col_type) {
+                                        if let Ok(v) = row
+                                            .try_get::<Option<Vec<$wrapper>>, _>(column.ordinal())
+                                        {
+                                            map.insert(
+                                                col.to_owned(),
+                                                json!(v.map(|vals| {
+                                                    vals.into_iter()
+                                                        .map(Into::into)
+                                                        .collect::<Vec<$type>>()
+                                                })),
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    if <$wrapper as Type<Postgres>>::type_info().eq(col_type) {
+                                        if let Ok(v) =
+                                            row.try_get::<Option<$wrapper>, _>(column.ordinal())
+                                        {
+                                            map.insert(
+                                                col.to_owned(),
+                                                json!(v.map(|v| <$type>::from(v))),
+                                            );
+                                            continue;
+                                        }
                                     }
                                 }
                             }
@@ -150,6 +191,14 @@ impl FromQueryResult for JsonValue {
                     match_postgres_type!(time::PrimitiveDateTime);
                     #[cfg(feature = "with-time")]
                     match_postgres_type!(time::OffsetDateTime);
+                    #[cfg(feature = "with-jiff")]
+                    match_postgres_jiff_type!(jiff::civil::Date, jiff_sqlx::Date);
+                    #[cfg(feature = "with-jiff")]
+                    match_postgres_jiff_type!(jiff::civil::Time, jiff_sqlx::Time);
+                    #[cfg(feature = "with-jiff")]
+                    match_postgres_jiff_type!(jiff::civil::DateTime, jiff_sqlx::DateTime);
+                    #[cfg(feature = "with-jiff")]
+                    match_postgres_jiff_type!(jiff::Timestamp, jiff_sqlx::Timestamp);
                     #[cfg(feature = "with-rust_decimal")]
                     match_postgres_type!(rust_decimal::Decimal);
                     #[cfg(feature = "with-json")]
@@ -174,7 +223,7 @@ impl FromQueryResult for JsonValue {
                 Ok(JsonValue::Object(map))
             }
             #[cfg(feature = "sqlx-sqlite")]
-            crate::QueryResultRow::SqlxSqlite(row) => {
+            crate::QueryResultRow::SqlxSqlite(ref row) => {
                 use serde_json::json;
                 use sqlx::{Column, Row, Sqlite, Type};
                 for column in row.columns() {
@@ -216,6 +265,8 @@ impl FromQueryResult for JsonValue {
                     match_sqlite_type!(time::PrimitiveDateTime);
                     #[cfg(feature = "with-time")]
                     match_sqlite_type!(time::OffsetDateTime);
+                    // Jiff's SQLite wrappers all report TEXT. Keep text verbatim instead of
+                    // guessing temporal types, which can truncate or normalize its contents.
                     try_get_type!(String, col);
                     #[cfg(feature = "with-uuid")]
                     try_get_type!(uuid::Uuid, col);
@@ -224,7 +275,7 @@ impl FromQueryResult for JsonValue {
                 Ok(JsonValue::Object(map))
             }
             #[cfg(feature = "rusqlite")]
-            crate::QueryResultRow::Rusqlite(row) => {
+            crate::QueryResultRow::Rusqlite(ref row) => {
                 use crate::driver::rusqlite::RusqliteOwnedValue;
                 use serde_json::json;
 
@@ -248,7 +299,7 @@ impl FromQueryResult for JsonValue {
                 Ok(JsonValue::Object(map))
             }
             #[cfg(feature = "mock")]
-            crate::QueryResultRow::Mock(row) => {
+            crate::QueryResultRow::Mock(ref row) => {
                 for (column, value) in row.clone().into_column_value_tuples() {
                     let col = if !column.starts_with(pre) {
                         continue;
@@ -260,7 +311,7 @@ impl FromQueryResult for JsonValue {
                 Ok(JsonValue::Object(map))
             }
             #[cfg(feature = "proxy")]
-            crate::QueryResultRow::Proxy(row) => {
+            crate::QueryResultRow::Proxy(ref row) => {
                 for (column, value) in row.clone().into_column_value_tuples() {
                     let col = if !column.starts_with(pre) {
                         continue;
@@ -271,8 +322,6 @@ impl FromQueryResult for JsonValue {
                 }
                 Ok(JsonValue::Object(map))
             }
-            #[allow(unreachable_patterns)]
-            _ => unreachable!(),
         }
     }
 }
@@ -284,7 +333,7 @@ mod tests {
     use crate::{DbBackend, DbErr, MockDatabase, entity::*};
     use sea_query::Value;
 
-    #[smol_potat::test]
+    #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn to_json_1() -> Result<(), DbErr> {
         let db = MockDatabase::new(DbBackend::Postgres)
             .append_query_results([[maplit::btreemap! {

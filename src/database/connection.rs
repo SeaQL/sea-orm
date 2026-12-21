@@ -1,7 +1,13 @@
+use super::BoxFuture;
 use std::{future::Future, pin::Pin};
 
-#[cfg(feature = "stream")]
+#[cfg(any(feature = "stream", not(feature = "sync")))]
 use futures_util::Stream;
+use futures_util::TryFutureExt;
+#[cfg(all(not(feature = "sync"), feature = "tracing-spans"))]
+use futures_util::stream::BoxStream;
+#[cfg(not(feature = "sync"))]
+use {sea_query::SelectStatement, std::borrow::Borrow};
 
 use crate::{
     DbBackend, DbErr, ExecResult, QueryResult, Statement, StatementBuilder, TransactionError,
@@ -19,14 +25,27 @@ pub trait ConnectionTrait: Sync {
     /// Get the database backend for the connection. This depends on feature flags enabled.
     fn get_database_backend(&self) -> DbBackend;
 
+    /// Build a [`Statement`] for this connection's database backend.
+    fn build<S: StatementBuilder>(&self, stmt: &S) -> Statement {
+        self.get_database_backend().build(stmt)
+    }
+
     /// Execute a [Statement]
     async fn execute_raw(&self, stmt: Statement) -> Result<ExecResult, DbErr>;
 
     /// Execute a [`StatementBuilder`]
-    async fn execute<S: StatementBuilder>(&self, stmt: &S) -> Result<ExecResult, DbErr> {
-        let db_backend = self.get_database_backend();
-        let stmt = db_backend.build(stmt);
-        self.execute_raw(stmt).await
+    fn execute<'conn, 'query, 'task, S>(
+        &'conn self,
+        stmt: &'query S,
+    ) -> BoxFuture<'task, Result<ExecResult, DbErr>>
+    where
+        'conn: 'task,
+        'query: 'task,
+        S: StatementBuilder + 'task,
+        Self: 'task,
+    {
+        let stmt = self.build(stmt);
+        self.execute_raw(stmt)
     }
 
     /// Execute a unprepared [Statement]
@@ -36,20 +55,70 @@ pub trait ConnectionTrait: Sync {
     async fn query_one_raw(&self, stmt: Statement) -> Result<Option<QueryResult>, DbErr>;
 
     /// Execute a [`StatementBuilder`] and return a single row of `QueryResult`
-    async fn query_one<S: StatementBuilder>(&self, stmt: &S) -> Result<Option<QueryResult>, DbErr> {
-        let db_backend = self.get_database_backend();
-        let stmt = db_backend.build(stmt);
-        self.query_one_raw(stmt).await
+    fn query_one<'conn, 'query, 'task, S>(
+        &'conn self,
+        stmt: &'query S,
+    ) -> BoxFuture<'task, Result<Option<QueryResult>, DbErr>>
+    where
+        'conn: 'task,
+        'query: 'task,
+        S: StatementBuilder + 'task,
+        Self: 'task,
+    {
+        let stmt = self.build(stmt);
+        self.query_one_raw(stmt)
     }
 
     /// Execute a [Statement] and return a vector of `QueryResult`
     async fn query_all_raw(&self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr>;
 
     /// Execute a [`StatementBuilder`] and return a vector of `QueryResult`
-    async fn query_all<S: StatementBuilder>(&self, stmt: &S) -> Result<Vec<QueryResult>, DbErr> {
-        let db_backend = self.get_database_backend();
-        let stmt = db_backend.build(stmt);
-        self.query_all_raw(stmt).await
+    fn query_all<'conn, 'query, 'task, S>(
+        &'conn self,
+        stmt: &'query S,
+    ) -> BoxFuture<'task, Result<Vec<QueryResult>, DbErr>>
+    where
+        'conn: 'task,
+        'query: 'task,
+        S: StatementBuilder + 'task,
+        Self: 'task,
+    {
+        let stmt = self.build(stmt);
+        self.query_all_raw(stmt)
+    }
+
+    #[cfg(not(feature = "sync"))]
+    #[doc(hidden)]
+    fn query_stream_raw(
+        &self,
+        stmt: Statement,
+    ) -> impl Stream<Item = Result<QueryResult, DbErr>> + Send {
+        use futures_util::stream;
+
+        self.query_all_raw(stmt)
+            .map_ok(|rows| stream::iter(rows.into_iter().map(Ok)))
+            .try_flatten_stream()
+    }
+
+    #[cfg(not(feature = "sync"))]
+    #[doc(hidden)]
+    fn query_stream<'a, Q>(
+        &'a self,
+        stmt: Q,
+    ) -> impl Stream<Item = Result<QueryResult, DbErr>> + Send + use<'a, Self, Q>
+    where
+        Q: Borrow<SelectStatement> + Send,
+    {
+        use futures_util::stream;
+
+        // TODO(next breaking release): Make execute, query_one, and query_all futures independent
+        // of the query builder borrow so callers can drop the builder before awaiting.
+        async move {
+            self.query_all(stmt.borrow())
+                .await
+                .map(|rows| stream::iter(rows.into_iter().map(Ok)))
+        }
+        .try_flatten_stream()
     }
 
     /// Check if the connection supports `RETURNING` syntax on insert and update
@@ -61,6 +130,72 @@ pub trait ConnectionTrait: Sync {
     /// Check if the connection is a test connection for the Mock database
     fn is_mock_connection(&self) -> bool {
         false
+    }
+}
+
+#[cfg(all(not(feature = "sync"), feature = "tracing-spans"))]
+pub(crate) fn trace_rows<'a, S>(
+    rows: S,
+    span: tracing::Span,
+) -> BoxStream<'a, Result<QueryResult, DbErr>>
+where
+    S: Stream<Item = Result<QueryResult, DbErr>> + Send + 'a,
+{
+    use std::task::{Context, Poll};
+    use tracing::Span;
+
+    pin_project_lite::pin_project! {
+        struct TracedRows<S> {
+            #[pin]
+            rows: Option<S>,
+            span: Span,
+        }
+
+        impl<S> PinnedDrop for TracedRows<S> {
+            fn drop(this: Pin<&mut Self>) {
+                let mut this = this.project();
+                let _entered = this.span.enter();
+                this.rows.set(None);
+            }
+        }
+    }
+
+    impl<S> Stream for TracedRows<S>
+    where
+        S: Stream<Item = Result<QueryResult, DbErr>>,
+    {
+        type Item = Result<QueryResult, DbErr>;
+
+        fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let mut this = self.project();
+            let Some(rows) = this.rows.as_mut().as_pin_mut() else {
+                return Poll::Ready(None);
+            };
+            let result = {
+                let _entered = this.span.enter();
+                let result = rows.poll_next(cx);
+                let status = match &result {
+                    Poll::Ready(Some(Err(err))) => Err(err),
+                    Poll::Ready(None) => Ok(()),
+                    _ => return result,
+                };
+                super::tracing_spans::record_query_result(this.span, &status);
+
+                this.rows.set(None);
+                result
+            };
+            *this.span = Span::none();
+            result
+        }
+    }
+
+    if span.is_disabled() {
+        Box::pin(rows)
+    } else {
+        Box::pin(TracedRows {
+            rows: Some(rows),
+            span,
+        })
     }
 }
 

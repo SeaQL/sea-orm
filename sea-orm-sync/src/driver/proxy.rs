@@ -1,6 +1,6 @@
 use crate::{
     DatabaseConnection, DatabaseConnectionType, DbBackend, ExecResult, ProxyDatabaseTrait,
-    QueryResult, Statement, debug_print, error::*,
+    QueryResult, Statement, TransactionConnection, debug_print, error::*,
 };
 use std::{fmt::Debug, sync::Arc};
 use tracing::instrument;
@@ -67,13 +67,9 @@ impl ProxyDatabaseConnection {
         debug_print!("{}", statement);
         let result = self.proxy.query(statement)?;
 
-        if let Some(first) = result.first() {
-            return Ok(Some(QueryResult {
-                row: crate::QueryResultRow::Proxy(first.to_owned()),
-            }));
-        } else {
-            return Ok(None);
-        }
+        Ok(result.into_iter().next().map(|row| QueryResult {
+            row: crate::QueryResultRow::Proxy(row),
+        }))
     }
 
     /// Return all [QueryResult]s if the query was successful
@@ -147,7 +143,7 @@ impl crate::DatabaseTransaction {
         use std::sync::Mutex;
         let backend = inner.get_database_backend();
         Self::begin(
-            Arc::new(Mutex::new(crate::InnerConnection::Proxy(inner))),
+            TransactionConnection::new(Mutex::new(crate::InnerConnection::Proxy(inner))),
             backend,
             metric_callback,
             true,

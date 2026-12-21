@@ -1,12 +1,12 @@
 //! 1. Async
 //!
-//!     Relying on [SQLx](https://github.com/launchbadge/sqlx), SeaORM is a new library with support from day 1.
+//!     Relying on [SQLx](https://github.com/launchbadge/sqlx), SeaORM is a new library with async support from day 1.
 //!
 //! ```
 //! # use sea_orm::{error::*, tests_cfg::*, *};
 //! #
 //! # #[cfg(all(feature = "mock", not(feature = "sync")))]
-//! # pub fn main() -> Result<(), DbErr> {
+//! # fn main() -> Result<(), DbErr> {
 //! #
 //! # let db = MockDatabase::new(DbBackend::Postgres)
 //! #     .append_query_results([

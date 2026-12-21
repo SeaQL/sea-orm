@@ -4,14 +4,7 @@ Install and Usage:
 
 ```sh
 > cargo install sea-orm-cli 
-> sea-orm-cli help
-```
-
-Or: 
-
-```sh
-> cargo install --bin sea
-> sea help
+> sea-orm-cli help // or sea
 ```
 
 Getting Help:
@@ -74,4 +67,3 @@ cargo run -- generate entity -u postgres://sea:sea@localhost/bakery -s public -o
     ```sh
     cargo run -- migrate status
     ```
-
