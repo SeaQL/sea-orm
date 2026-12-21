@@ -6,6 +6,10 @@ pub mod common {
     pub mod setup;
     pub use setup::TestContext;
     pub mod features;
+    #[cfg(feature = "schema-sync")]
+    pub mod migrate;
+    #[cfg(feature = "schema-sync")]
+    pub use migrate::Migrate;
 }
 
 use active_enum::Entity as ActiveEnumEntity;

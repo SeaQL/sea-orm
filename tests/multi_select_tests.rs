@@ -5,6 +5,10 @@ mod common {
     pub mod runtime;
     pub mod setup;
     pub use setup::TestContext;
+    #[cfg(feature = "schema-sync")]
+    pub mod migrate;
+    #[cfg(feature = "schema-sync")]
+    pub use migrate::Migrate;
 }
 
 use crate::common::TestContext;

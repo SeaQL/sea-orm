@@ -1,7 +1,18 @@
 //! Entity-first plans against a live database: statements, warnings and
 //! questions for enum, table, column, index, and foreign key changes.
 #![allow(unused_imports, dead_code)]
-pub mod common;
+pub mod common {
+    #[cfg(not(feature = "sync"))]
+    pub mod runtime;
+    pub mod setup;
+    pub use setup::TestContext;
+    pub mod fixtures;
+    pub mod helpers;
+    #[cfg(feature = "schema-sync")]
+    pub mod migrate;
+    #[cfg(feature = "schema-sync")]
+    pub use migrate::Migrate;
+}
 
 #[cfg(feature = "schema-sync")]
 use crate::common::Migrate;

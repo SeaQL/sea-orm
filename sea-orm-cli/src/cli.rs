@@ -3,7 +3,7 @@ use colored::Colorize;
 #[cfg(feature = "cli")]
 use dotenvy::dotenv;
 use std::ffi::OsStr;
-#[cfg(feature = "codegen")]
+#[cfg(feature = "cli")]
 use std::path::Path;
 
 #[cfg(feature = "cli")]
