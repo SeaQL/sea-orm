@@ -111,11 +111,22 @@ where
 }
 
 pub(crate) fn create_enum_from_column_type(col_type: &ColumnType) -> Option<TypeCreateStatement> {
-    let (name, values) = match col_type {
-        ColumnType::Enum { name, variants } => (name.clone(), variants.clone()),
-        _ => return None,
-    };
-    Some(Type::create().as_enum(name).values(values).to_owned())
+    let (name, values) = enum_parts(col_type)?;
+    Some(
+        Type::create()
+            .as_enum(name.clone())
+            .values(values.clone())
+            .to_owned(),
+    )
+}
+
+/// Enum name and variants, also of array element.
+fn enum_parts(col_type: &ColumnType) -> Option<(&DynIden, &Vec<DynIden>)> {
+    match col_type {
+        ColumnType::Enum { name, variants } => Some((name, variants)),
+        ColumnType::Array(inner) => enum_parts(inner),
+        _ => None,
+    }
 }
 
 #[allow(clippy::needless_borrow)]
@@ -130,9 +141,6 @@ where
     for col in E::Column::iter() {
         let col_def = col.def();
         let col_type = col_def.get_column_type();
-        if !matches!(col_type, ColumnType::Enum { .. }) {
-            continue;
-        }
         if let Some(stmt) = create_enum_from_column_type(&col_type) {
             vec.push(stmt);
         }
@@ -150,12 +158,13 @@ where
         return Vec::new();
     }
     E::Column::iter()
-        .filter_map(|col| match col.def().get_column_type() {
-            ColumnType::Enum { name, variants } => Some((
+        .filter_map(|col| {
+            let def = col.def();
+            let (name, variants) = enum_parts(def.get_column_type())?;
+            Some((
                 name.to_string(),
                 variants.iter().map(|v| v.to_string()).collect(),
-            )),
-            _ => None,
+            ))
         })
         .collect()
 }
@@ -608,6 +617,52 @@ mod tests {
         );
         let sql = DbBackend::Postgres.build(&enums[0]).to_string();
         assert!(sql.contains("mood"), "should be the 'mood' enum: {sql}");
+    }
+
+    /// Enum used only as array element still needs its type.
+    #[test]
+    #[cfg(feature = "postgres-array")]
+    fn test_create_enum_from_array_column() {
+        use crate as sea_orm;
+        use crate::entity::prelude::*;
+
+        #[derive(Debug, Clone, PartialEq, Eq, EnumIter, DeriveActiveEnum)]
+        #[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "mood")]
+        pub enum Mood {
+            #[sea_orm(string_value = "happy")]
+            Happy,
+            #[sea_orm(string_value = "sad")]
+            Sad,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+        #[sea_orm(table_name = "diary")]
+        pub struct Model {
+            #[sea_orm(primary_key)]
+            pub id: i32,
+            pub moods: Vec<Mood>,
+        }
+
+        #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+        pub enum Relation {}
+        impl ActiveModelBehavior for ActiveModel {}
+
+        let sqls: Vec<String> = Schema::new(DbBackend::Postgres)
+            .create_enum_from_entity(Entity)
+            .iter()
+            .map(|e| DbBackend::Postgres.build(e).to_string())
+            .collect();
+        assert_eq!(
+            sqls,
+            [r#"CREATE TYPE "mood" AS ENUM ('happy', 'sad')"#],
+            "{sqls:?}"
+        );
+
+        #[cfg(feature = "schema-sync")]
+        assert_eq!(
+            super::enum_defs_from_entity(Entity, DbBackend::Postgres),
+            [("mood".to_owned(), vec!["happy".to_owned(), "sad".to_owned()])]
+        );
     }
 
     #[test]

@@ -96,6 +96,20 @@ mod rt_child {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
+/// Used only as array element.
+mod rt_mood {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Debug, Clone, PartialEq, Eq, EnumIter, DeriveActiveEnum)]
+    #[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "rt_mood")]
+    pub enum Mood {
+        #[sea_orm(string_value = "happy")]
+        Happy,
+        #[sea_orm(string_value = "sad")]
+        Sad,
+    }
+}
+
 /// Postgres only: arrays, jsonb, non-current namespace, cross-namespace FK.
 mod rt_pg {
     use sea_orm::entity::prelude::*;
@@ -108,6 +122,7 @@ mod rt_pg {
         pub id: i64,
         pub tags: Vec<String>,
         pub nums: Vec<i32>,
+        pub moods: Vec<super::rt_mood::Mood>,
         #[sea_orm(column_type = "JsonBinary")]
         pub doc: Json,
         pub parent_id: i32,
