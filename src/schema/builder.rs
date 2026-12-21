@@ -87,6 +87,8 @@ impl SchemaBuilder {
     /// Exclude tables from scanning.
     ///
     /// They are never show as orphans and are never diffed for column/FK changes
+    /// !!! Enums are known only through scanned columns: one used only by excluded
+    /// table looks unused will be dropped.
     #[cfg(feature = "schema-sync")]
     #[cfg_attr(docsrs, doc(cfg(feature = "schema-sync")))]
     pub fn exclude(mut self, table: impl Into<String>) -> Self {
@@ -164,7 +166,11 @@ impl SchemaBuilder {
         for table in sorted_tables(&table_refs, TableSortOrder::ParentsFirst) {
             if let Some(entity) = entities_by_table.get(&table_id(table)) {
                 for stmt in &entity.enums {
-                    stmts.push(backend.build(stmt));
+                    // Shared enum: create once, as `apply` does
+                    let stmt = backend.build(stmt);
+                    if !stmts.contains(&stmt) {
+                        stmts.push(stmt);
+                    }
                 }
                 stmts.push(backend.build(&entity.table));
                 for stmt in &entity.indexes {
@@ -245,7 +251,6 @@ impl EntitySchemaInfo {
     pub(crate) fn indexes(&self) -> &[IndexCreateStatement] {
         &self.indexes
     }
-
 
     async fn apply<C: ConnectionTrait>(
         &self,

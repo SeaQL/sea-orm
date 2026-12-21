@@ -68,9 +68,36 @@ fn render_up_body(stmts: &[Statement]) -> String {
                 let sql = stmt.sql.replace('\\', r"\\").replace('"', r#"\""#);
                 format!(r#"        db.execute_unprepared("{sql}").await?;"#)
             } else {
-                format!("        db.execute_unprepared(r#\"{}\"#).await?;", stmt.sql)
+                // More `#` than any `"#…` run in SQL, so raw string can't end early
+                let n = (1..)
+                    .find(|n| !stmt.sql.contains(&format!("\"{}", "#".repeat(*n))))
+                    .unwrap();
+                let hashes = "#".repeat(n);
+                format!(
+                    "        db.execute_unprepared(r{hashes}\"{}\"{hashes}).await?;",
+                    stmt.sql
+                )
             }
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::DbBackend;
+
+    #[test]
+    fn raw_string_outlasts_hashes_in_sql() {
+        let stmt = |sql: &str| Statement::from_string(DbBackend::Postgres, sql);
+        assert_eq!(
+            render_up_body(&[stmt(r#"DROP TABLE "t""#), stmt(r##"ALTER TABLE "t" ADD "#tag" text"##)]),
+            [
+                r###"        db.execute_unprepared(r#"DROP TABLE "t""#).await?;"###,
+                r###"        db.execute_unprepared(r##"ALTER TABLE "t" ADD "#tag" text"##).await?;"###,
+            ]
+            .join("\n")
+        );
+    }
 }
