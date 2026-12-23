@@ -54,16 +54,18 @@ enum Response {
     Error { message: String },
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Planned {
     pub operations: Vec<OperationView>,
     pub questions: Vec<QuestionView>,
     pub warnings: Vec<WarningView>,
+    #[serde(skip_serializing)]
     pub stale_answers: Vec<Value>,
+    #[serde(skip_serializing)]
     pub plan_hash: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct OperationView {
     pub key: Value,
     pub summary: String,
@@ -71,26 +73,26 @@ pub struct OperationView {
     pub destructive: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct QuestionView {
     pub id: Value,
     pub prompt: String,
     pub choices: Vec<ChoiceView>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ChoiceView {
     pub id: Value,
     pub label: String,
     pub destructive: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct WarningView {
     pub message: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Generated {
     pub migration_name: String,
     pub filepath: String,

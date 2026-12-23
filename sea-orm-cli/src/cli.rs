@@ -228,6 +228,14 @@ pub struct EntitySyncArgs {
     #[arg(long, value_name = "FILE")]
     pub decisions: Option<String>,
 
+    /// JSON array of change keys (`operations[].key` in `--json` output) to leave out.
+    #[arg(long, value_name = "FILE")]
+    pub exclude: Option<String>,
+
+    /// Print one JSON object to stdout and never prompt. Without `--name`, nothing is written.
+    #[arg(long, default_value_t = false, conflicts_with = "review_all")]
+    pub json: bool,
+
     /// Skip the Y/n confirmation prompt and generate the migration immediately.
     #[arg(long, default_value_t = false)]
     pub no_confirm: bool,
@@ -241,7 +249,19 @@ pub struct EntitySyncArgs {
 pub enum EntitySubcommands {
     #[command(
         about = "Diff entity definitions against the live database and interactively generate a migration",
-        display_order = 10
+        display_order = 10,
+        after_help = r#"Non-interactive use (scripts, agents):
+  1. sea-orm-cli entity sync --json [--decisions answers.json] [--exclude excluded.json]
+     Prints one JSON object; `status` is:
+       questions   open questions (exit code 3)
+       planned     complete plan; nothing written
+       no_changes  nothing to migrate
+       generated   migration written (only with --name)
+       error       `message` says why (exit code 1)
+  2. For each question append [question.id, choice.id] to `answers` in answers.json
+     (start from {"answers": []}) and rerun: answers can reveal new questions.
+  3. To leave a change out, add its `operations[].key` to the array in excluded.json.
+  4. Review `operations` and `warnings`, then rerun with --name NAME to write the migration."#
     )]
     Sync(EntitySyncArgs),
 
@@ -642,12 +662,13 @@ pub async fn main() {
             }
         }
         Commands::Entity { command } => match command {
-            EntitySubcommands::Sync(args) => {
-                if let Err(e) = run_entity_sync(&args) {
+            EntitySubcommands::Sync(args) => match run_entity_sync(&args) {
+                Ok(code) => std::process::exit(code),
+                Err(e) => {
                     eprintln!("{} {e}", "Error:".red().bold());
                     std::process::exit(1);
                 }
-            }
+            },
             EntitySubcommands::Schema {
                 dir,
                 database_backend,

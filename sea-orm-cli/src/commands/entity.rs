@@ -4,6 +4,7 @@ use std::error::Error;
 use std::io;
 
 use colored::Colorize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::cli::EntitySyncArgs;
@@ -12,39 +13,117 @@ use crate::commands::subprocess::{SchemaData, cargo_run, manifest_path, run_subp
 
 type BoxErr = Box<dyn Error>;
 
-pub fn run_entity_sync(args: &EntitySyncArgs) -> Result<(), BoxErr> {
-    let manifest = manifest_path(&args.dir);
+/// Exit code: 0, or 3 when `--json` leaves questions open.
+pub fn run_entity_sync(args: &EntitySyncArgs) -> Result<i32, BoxErr> {
+    if !args.json {
+        if let Some(g) = with_session(args, sync)? {
+            print_generated(&g);
+        }
+        return Ok(0);
+    }
+    match with_session(args, sync_json) {
+        Ok((out, code)) => {
+            println!("{out}");
+            Ok(code)
+        }
+        Err(e) => {
+            println!(
+                "{}",
+                serde_json::json!({"status": "error", "message": e.to_string()})
+            );
+            Err(e)
+        }
+    }
+}
+
+/// Reads input files, runs `f` in a session, shuts it down.
+fn with_session<T>(
+    args: &EntitySyncArgs,
+    f: impl FnOnce(&mut Session, &EntitySyncArgs, Decisions, Vec<Value>) -> Result<T, BoxErr>,
+) -> Result<T, BoxErr> {
+    let decisions = read_json(&args.decisions, "decisions")?;
+    let excluded = read_json(&args.exclude, "exclude")?;
     let cmd = cargo_run(
-        &manifest,
+        &manifest_path(&args.dir),
         &["session"],
         args.database_url.as_deref(),
         args.database_schema.as_deref(),
     );
     let mut session = Session::spawn(cmd)?;
-    let generated = sync(&mut session, args)?;
+    let out = f(&mut session, args, decisions, excluded)?;
     session.shutdown()?;
-    if let Some(g) = generated {
-        print_generated(&g);
+    Ok(out)
+}
+
+fn read_json<T: DeserializeOwned + Default>(
+    path: &Option<String>,
+    what: &str,
+) -> Result<T, BoxErr> {
+    let Some(p) = path else {
+        return Ok(T::default());
+    };
+    let text =
+        std::fs::read_to_string(p).map_err(|e| format!("cannot read {what} file {p}: {e}"))?;
+    serde_json::from_str(&text).map_err(|e| format!("invalid {what} file {p}: {e}").into())
+}
+
+/// One plan, no prompts. Generates only with `--name`.
+fn sync_json(
+    session: &mut Session,
+    args: &EntitySyncArgs,
+    decisions: Decisions,
+    excluded: Vec<Value>,
+) -> Result<(Value, i32), BoxErr> {
+    let planned = session.plan(&decisions, &excluded)?;
+    check_stale(&planned)?;
+    let tagged = |status: &str| -> Result<Value, BoxErr> {
+        let mut v = serde_json::to_value(&planned)?;
+        v["status"] = status.into();
+        Ok(v)
+    };
+    if !planned.questions.is_empty() {
+        return Ok((tagged("questions")?, 3));
     }
-    Ok(())
+    if planned.operations.is_empty() {
+        return Ok((tagged("no_changes")?, 0));
+    }
+    let Some(name) = &args.name else {
+        return Ok((tagged("planned")?, 0));
+    };
+    let g = session.generate(
+        name,
+        &decisions,
+        &excluded,
+        &planned.plan_hash,
+        &args.migration_dir,
+    )?;
+    let mut v = serde_json::to_value(&g)?;
+    v["status"] = "generated".into();
+    v["warnings"] = serde_json::to_value(&planned.warnings)?;
+    Ok((v, 0))
+}
+
+fn check_stale(planned: &Planned) -> Result<(), BoxErr> {
+    if planned.stale_answers.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "decisions match no current question (entities or database changed):\n  {}",
+        join_json(&planned.stale_answers)
+    )
+    .into())
 }
 
 /// Question loop, review, name, generate. `None` when nothing to do or user quits.
-fn sync(session: &mut Session, args: &EntitySyncArgs) -> Result<Option<Generated>, BoxErr> {
+fn sync(
+    session: &mut Session,
+    args: &EntitySyncArgs,
+    mut decisions: Decisions,
+    mut excluded: Vec<Value>,
+) -> Result<Option<Generated>, BoxErr> {
     let from_file = args.decisions.is_some();
-    let mut decisions = match &args.decisions {
-        Some(p) => serde_json::from_str(&std::fs::read_to_string(p)?)
-            .map_err(|e| format!("invalid decisions file {p}: {e}"))?,
-        None => Decisions::default(),
-    };
-    let mut planned = session.plan(&decisions, &[])?;
-    if !planned.stale_answers.is_empty() {
-        return Err(format!(
-            "decisions match no current question (entities or database changed):\n  {}",
-            join_json(&planned.stale_answers)
-        )
-        .into());
-    }
+    let mut planned = session.plan(&decisions, &excluded)?;
+    check_stale(&planned)?;
     while let Some(q) = planned.questions.first() {
         if from_file {
             let open: Vec<&str> = planned
@@ -53,14 +132,14 @@ fn sync(session: &mut Session, args: &EntitySyncArgs) -> Result<Option<Generated
                 .map(|q| q.prompt.as_str())
                 .collect();
             return Err(format!(
-                "decisions file leaves questions open:\n  {}",
+                "decisions file leaves questions open:\n  {}\nRerun with --json for question and choice ids.",
                 open.join("\n  ")
             )
             .into());
         }
         let choice = ask(q)?;
         decisions.answers.push((q.id.clone(), choice));
-        planned = session.plan(&decisions, &[])?;
+        planned = session.plan(&decisions, &excluded)?;
     }
     if !from_file && !decisions.answers.is_empty() {
         println!();
@@ -78,8 +157,8 @@ fn sync(session: &mut Session, args: &EntitySyncArgs) -> Result<Option<Generated
     }
     print_plan(&planned);
 
-    let mut excluded = Vec::new();
     if args.review_all {
+        let before = excluded.len();
         let full = planned;
         // Rejections conflicting with kept changes ⇒ explain, review again
         planned = loop {
@@ -89,15 +168,16 @@ fn sync(session: &mut Session, args: &EntitySyncArgs) -> Result<Option<Generated
             if rejected.is_empty() {
                 break full;
             }
-            match session.plan(&decisions, &rejected) {
+            let all = [excluded.as_slice(), &rejected].concat();
+            match session.plan(&decisions, &all) {
                 Ok(p) => {
-                    excluded = rejected;
+                    excluded = all;
                     break p;
                 }
                 Err(e) => println!("\n{}\n{}", e.to_string().red(), "Review again.".yellow()),
             }
         };
-        if !excluded.is_empty() {
+        if excluded.len() > before {
             if planned.operations.is_empty() {
                 println!("{}", "Every change excluded. Nothing to migrate.".yellow());
                 return Ok(None);
@@ -258,7 +338,9 @@ fn read_line(prompt: &str) -> Result<String, BoxErr> {
     io::Write::flush(&mut io::stdout())?;
     let mut input = String::new();
     if io::BufRead::read_line(&mut io::stdin().lock(), &mut input)? == 0 {
-        return Err("stdin closed".into());
+        return Err("stdin closed: no terminal to answer prompts. \
+                    For non-interactive use see `sea-orm-cli entity sync --help` (--json)"
+            .into());
     }
     Ok(input.trim().to_string())
 }
