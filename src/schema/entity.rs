@@ -661,7 +661,10 @@ mod tests {
         #[cfg(feature = "schema-sync")]
         assert_eq!(
             super::enum_defs_from_entity(Entity, DbBackend::Postgres),
-            [("mood".to_owned(), vec!["happy".to_owned(), "sad".to_owned()])]
+            [(
+                "mood".to_owned(),
+                vec!["happy".to_owned(), "sad".to_owned()]
+            )]
         );
     }
 

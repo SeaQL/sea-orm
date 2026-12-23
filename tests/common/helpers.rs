@@ -25,10 +25,14 @@ pub async fn plan_with(
     let entities = sea_orm::scan_entities(builder, current.as_deref());
     let live = sea_orm::scan_database(db, &entities, &builder.scan_options()).await?;
     let plan = sea_orm::plan(&live, &entities, decisions, &Default::default())?;
-    let sql = sea_orm::render(&plan.operations, db.get_database_backend(), current.as_deref())?
-        .into_iter()
-        .map(|s| s.stmt.sql)
-        .collect();
+    let sql = sea_orm::render(
+        &plan.operations,
+        db.get_database_backend(),
+        current.as_deref(),
+    )?
+    .into_iter()
+    .map(|s| s.stmt.sql)
+    .collect();
     Ok(Planned { plan, sql })
 }
 

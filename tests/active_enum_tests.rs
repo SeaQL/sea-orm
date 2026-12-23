@@ -13,9 +13,9 @@ pub mod common {
 }
 
 use active_enum::Entity as ActiveEnumEntity;
-pub use common::{TestContext, features::*, setup::*};
 #[cfg(feature = "schema-sync")]
 use common::Migrate;
+pub use common::{TestContext, features::*, setup::*};
 use pretty_assertions::assert_eq;
 #[cfg(feature = "sqlx-postgres")]
 use sea_orm::QueryTrait;

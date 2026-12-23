@@ -11,9 +11,9 @@ pub mod common {
     pub use migrate::Migrate;
 }
 
-use crate::common::TestContext;
 #[cfg(feature = "schema-sync")]
 use crate::common::Migrate;
+use crate::common::TestContext;
 use sea_orm::{
     DatabaseBackend, DatabaseConnection, DbErr, Statement,
     entity::*,
@@ -499,7 +499,11 @@ async fn pg_index_exists_in_schema(
 
 /// Any unique index on exactly `column`, whatever its name.
 #[cfg(feature = "sqlx-postgres")]
-async fn pg_unique_index_on(db: &DatabaseConnection, table: &str, column: &str) -> Result<bool, DbErr> {
+async fn pg_unique_index_on(
+    db: &DatabaseConnection,
+    table: &str,
+    column: &str,
+) -> Result<bool, DbErr> {
     db.query_one(
         Query::select()
             .expr(Expr::cust("COUNT(*) > 0"))

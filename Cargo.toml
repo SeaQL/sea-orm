@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "sea-orm-macros", "sea-orm-codegen", "sea-orm-arrow" ]
+members = [".", "sea-orm-macros", "sea-orm-codegen", "sea-orm-arrow"]
 
 [workspace.lints.clippy]
 large_futures   = "warn"

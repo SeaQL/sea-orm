@@ -11,9 +11,9 @@ mod common {
     pub use migrate::Migrate;
 }
 
-use crate::common::TestContext;
 #[cfg(feature = "schema-sync")]
 use crate::common::Migrate;
+use crate::common::TestContext;
 use sea_orm::{
     Database, DbConn, DbErr,
     entity::*,
