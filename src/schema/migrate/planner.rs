@@ -65,11 +65,7 @@ impl Decisions {
         self.answers
             .iter()
             .map(|(q, c)| {
-                let what = match q {
-                    QuestionId::RenameTable { from } => format!("Table `{from}`"),
-                    QuestionId::RenameColumn { table, from } => format!("Column `{table}.{from}`"),
-                    QuestionId::RenameEnum { from } => format!("Enum `{from}`"),
-                };
+                let what = subject(q);
                 let to = match c {
                     ChoiceId::RenameTable(to) => to.to_string(),
                     ChoiceId::RenameColumn(to) => to.clone(),
@@ -98,12 +94,22 @@ impl Decisions {
                 }
                 _ => {
                     return Err(DbErr::Custom(format!(
-                        "Answer {c:?} does not fit question {q:?}"
+                        "Answer {c:?} does not fit question about {}",
+                        subject(q)
                     )));
                 }
             }
         }
         Ok(m)
+    }
+}
+
+/// E.g. ``Column `cake.name` ``.
+fn subject(q: &QuestionId) -> String {
+    match q {
+        QuestionId::RenameTable { from } => format!("Table `{from}`"),
+        QuestionId::RenameColumn { table, from } => format!("Column `{table}.{from}`"),
+        QuestionId::RenameEnum { from } => format!("Enum `{from}`"),
     }
 }
 

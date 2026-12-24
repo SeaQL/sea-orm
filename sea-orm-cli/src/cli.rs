@@ -221,7 +221,11 @@ pub struct EntitySyncArgs {
     pub database_schema: Option<String>,
 
     /// Name for the generated migration (e.g. add_users). Prompted interactively if omitted.
-    #[arg(long, help = "Name for the generated migration (e.g. add_users)")]
+    #[arg(
+        long,
+        value_parser = migration_name,
+        help = "Name for the generated migration (e.g. add_users)"
+    )]
     pub name: Option<String>,
 
     /// Answers from a previous run (printed after questions). Non-interactive: open questions are an error.
@@ -603,6 +607,16 @@ pub enum BannerVersion {
     #[default]
     Minor,
     Patch,
+}
+
+fn migration_name(s: &str) -> Result<String, String> {
+    if s.trim().is_empty() {
+        return Err("cannot be empty".into());
+    }
+    if s.contains('-') {
+        return Err("`-` cannot be used in migration name; use `_`".into());
+    }
+    Ok(s.to_owned())
 }
 
 fn is_deprecated_preserve_user_modifications_flag(arg: &OsStr) -> bool {

@@ -20,18 +20,18 @@ pub enum Request {
         protocol: u32,
     },
     Plan {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "named::decisions")]
         decisions: Decisions,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "named::excluded")]
         excluded: Vec<ChangeKey>,
     },
     /// Refused if questions remain, answers are stale, or the plan no longer
     /// hashes to `plan_hash` (database or entities changed).
     Generate {
         name: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "named::decisions")]
         decisions: Decisions,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "named::excluded")]
         excluded: Vec<ChangeKey>,
         plan_hash: String,
         #[serde(default)]
@@ -39,6 +39,20 @@ pub enum Request {
         migration_dir: String,
     },
     Shutdown,
+}
+
+/// Field name in errors, so a bad answer names its file.
+mod named {
+    use super::*;
+    use serde::{Deserializer, de::Error};
+
+    pub fn decisions<'de, D: Deserializer<'de>>(d: D) -> Result<Decisions, D::Error> {
+        Decisions::deserialize(d).map_err(|e| D::Error::custom(format!("decisions: {e}")))
+    }
+
+    pub fn excluded<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<ChangeKey>, D::Error> {
+        Vec::deserialize(d).map_err(|e| D::Error::custom(format!("excluded: {e}")))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -44,7 +44,7 @@ fn with_session<T>(
     let decisions = read_json(&args.decisions, "decisions")?;
     let excluded = read_json(&args.exclude, "exclude")?;
     let cmd = cargo_run(
-        &manifest_path(&args.dir),
+        &manifest_path(&args.dir)?,
         &["session"],
         args.database_url.as_deref(),
         args.database_schema.as_deref(),
@@ -108,7 +108,8 @@ fn check_stale(planned: &Planned) -> Result<(), BoxErr> {
         return Ok(());
     }
     Err(format!(
-        "decisions match no current question (entities or database changed):\n  {}",
+        "answers no longer apply (question gone or choice not offered; entities or database \
+         changed), remove them:\n  {}",
         join_json(&planned.stale_answers)
     )
     .into())
@@ -217,20 +218,19 @@ fn sync(
 }
 
 pub fn run_entity_schema(dir: &str, database_backend: &str) -> Result<(), BoxErr> {
-    let manifest = manifest_path(dir);
+    let manifest = manifest_path(dir)?;
     let backend_arg = format!("--database-backend={database_backend}");
     let args = ["schema", backend_arg.as_str()];
     let (_, data) = run_subprocess_json::<SchemaData>(&manifest, &args, None, None)
         .map_err(|e| format!("schema failed: {e}"))?;
     for stmt in &data.statements {
-        println!("{stmt}");
+        println!("{stmt};");
     }
     Ok(())
 }
 
 pub fn run_entity_init(_dir: &str) -> Result<(), BoxErr> {
-    println!("Entity crate scaffolding is not yet implemented.");
-    Ok(())
+    Err("entity crate scaffolding is not yet implemented".into())
 }
 
 fn print_plan(planned: &Planned) {

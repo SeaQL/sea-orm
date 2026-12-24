@@ -3,7 +3,8 @@
 
 use std::{
     error::Error,
-    process::{Command, Stdio},
+    path::Path,
+    process::{Command, ExitStatus, Stdio},
 };
 
 use serde::Deserialize;
@@ -66,13 +67,13 @@ pub struct LifecycleData {
     pub applied: Vec<String>,
 }
 
-/// Build the manifest path from a crate root directory.
-pub fn manifest_path(dir: &str) -> String {
-    if dir.ends_with('/') {
-        format!("{dir}Cargo.toml")
-    } else {
-        format!("{dir}/Cargo.toml")
+/// `<dir>/Cargo.toml`; error when missing.
+pub fn manifest_path(dir: &str) -> Result<String, String> {
+    let path = Path::new(dir).join("Cargo.toml");
+    if !path.is_file() {
+        return Err(format!("`{dir}` is not a crate root: no Cargo.toml"));
     }
+    Ok(path.display().to_string())
 }
 
 /// Error from calling a user crate subprocess.
@@ -81,7 +82,7 @@ pub enum SubprocessError {
     /// The cargo invocation itself failed (non-zero exit, or IO error).
     Spawn(String),
     /// The subprocess produced no output on stdout.
-    NoOutput,
+    NoOutput(ExitStatus),
     /// stdout was not valid JSON.
     InvalidJson(String),
     /// The JSON parsed but `ok = false`.
@@ -96,7 +97,12 @@ impl std::fmt::Display for SubprocessError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Spawn(e) => write!(f, "Failed to run subprocess: {e}"),
-            Self::NoOutput => write!(f, "Subprocess produced no output"),
+            Self::NoOutput(status) => {
+                write!(
+                    f,
+                    "Subprocess produced no output ({status}); see errors above"
+                )
+            }
             Self::InvalidJson(e) => write!(f, "Invalid JSON from subprocess: {e}"),
             Self::ApiError(_, msg) => write!(f, "API error: {msg}"),
             Self::MissingData => write!(f, "API returned ok=true but no data"),
@@ -165,7 +171,7 @@ pub fn run_subprocess_json<T: DeserializeOwned>(
     let line = stdout.lines().last().unwrap_or("").trim();
 
     if line.is_empty() {
-        return Err(SubprocessError::NoOutput);
+        return Err(SubprocessError::NoOutput(output.status));
     }
 
     // Parse the envelope first (without T) to get meta even on error

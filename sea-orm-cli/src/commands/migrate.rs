@@ -52,7 +52,7 @@ fn run_migrate_json(
     database_schema: Option<&str>,
     _verbose: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let manifest = manifest_path(migration_dir);
+    let manifest = manifest_path(migration_dir)?;
 
     //TODO: move matches into functions or make this more readable in other ways
     match command {
