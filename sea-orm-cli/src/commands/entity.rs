@@ -240,6 +240,10 @@ fn sync(
             print_plan(&planned);
         }
     }
+    if args.dry_run {
+        println!("\n{}", "Dry run: nothing written.".yellow());
+        return Ok(None);
+    }
 
     let name = match &args.name {
         Some(n) => n.clone(),

@@ -252,6 +252,10 @@ pub struct EntitySyncArgs {
     /// Interactively review every change, excluding rejected ones from the migration.
     #[arg(long, default_value_t = false)]
     pub review_all: bool,
+
+    /// Show proposed migration and stop; nothing is written.
+    #[arg(long, default_value_t = false, conflicts_with_all = ["json", "name", "no_confirm"])]
+    pub dry_run: bool,
 }
 
 #[derive(Subcommand, PartialEq, Eq, Debug)]
