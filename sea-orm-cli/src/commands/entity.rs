@@ -2,6 +2,8 @@
 
 use std::error::Error;
 use std::io;
+use std::path::PathBuf;
+use std::process::Command;
 
 use colored::Colorize;
 use serde::de::DeserializeOwned;
@@ -43,6 +45,7 @@ fn with_session<T>(
 ) -> Result<T, BoxErr> {
     let decisions = read_json(&args.decisions, "decisions")?;
     let excluded = read_json(&args.exclude, "exclude")?;
+    check_migration_dir(&args.dir, &args.migration_dir)?;
     let cmd = cargo_run(
         &manifest_path(&args.dir)?,
         &["session"],
@@ -53,6 +56,59 @@ fn with_session<T>(
     let out = f(&mut session, args, decisions, excluded)?;
     session.shutdown()?;
     Ok(out)
+}
+
+/// Refuses a migration dir the entity crate doesn't build
+fn check_migration_dir(entity_dir: &str, migration_dir: &str) -> Result<(), BoxErr> {
+    let canon = |p: &str| std::fs::canonicalize(p).map_err(|e| format!("cannot open `{p}`: {e}"));
+    let entity = canon(entity_dir)?;
+    let migration = canon(migration_dir)?;
+    if migration.starts_with(&entity) {
+        return Ok(());
+    }
+    let manifest = entity.join("Cargo.toml");
+    let out = Command::new("cargo")
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--manifest-path",
+        ])
+        .arg(&manifest)
+        .output()?;
+    if !out.status.success() {
+        return Err(format!(
+            "cargo metadata failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into());
+    }
+    let meta: Value = serde_json::from_slice(&out.stdout)?;
+    let same = |a: &str, b: &PathBuf| std::fs::canonicalize(a).is_ok_and(|a| a == *b);
+    let deps: Vec<(&str, &str)> = meta["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| {
+            p["manifest_path"]
+                .as_str()
+                .is_some_and(|m| same(m, &manifest))
+        })
+        .flat_map(|p| p["dependencies"].as_array().into_iter().flatten())
+        .filter_map(|d| Some((d["name"].as_str()?, d["path"].as_str()?)))
+        .collect();
+    if deps.iter().any(|(_, p)| same(p, &migration)) {
+        return Ok(());
+    }
+    let listed: Vec<String> = deps.iter().map(|(n, p)| format!("{n} ({p})")).collect();
+    Err(format!(
+        "migration dir `{migration_dir}` is not a dependency of entity crate `{entity_dir}`, \
+         so migrations generated there would go unseen. Pass --migration-dir as one of its \
+         path dependencies: {}",
+        listed.join(", ")
+    )
+    .into())
 }
 
 fn read_json<T: DeserializeOwned + Default>(
