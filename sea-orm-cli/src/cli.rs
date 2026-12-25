@@ -7,7 +7,9 @@ use std::ffi::OsStr;
 use std::path::Path;
 
 #[cfg(feature = "cli")]
-use crate::commands::entity::{run_entity_init, run_entity_schema, run_entity_sync};
+use crate::commands::entity::{run_entity_schema, run_entity_sync};
+#[cfg(feature = "cli")]
+use crate::commands::init::run_init;
 #[cfg(feature = "codegen")]
 use crate::run_generate_command;
 #[cfg(feature = "cli")]
@@ -19,11 +21,9 @@ use crate::{handle_error, run_migrate_command};
     author,
     help_template = r#"{before-help}{name} {version}
 {about-with-newline}
-
 {usage-heading} {usage}
 
 {all-args}{after-help}
-
 "#,
     about = r#"
    ____                 ___   ____   __  __        /\
@@ -47,8 +47,7 @@ use crate::{handle_error, run_migrate_command};
   SeaQL Community Survey 2025
     - Link: https://www.sea-ql.org/community-survey/
 
-  If you like what we do, consider starring, sharing and contributing!
-"#
+  If you like what we do, consider starring, sharing and contributing!"#
 )]
 pub struct Cli {
     #[arg(global = true, short, long, help = "Show debug messages")]
@@ -61,6 +60,12 @@ pub struct Cli {
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand, PartialEq, Eq, Debug)]
 pub enum Commands {
+    #[command(
+        about = "Set up a starter project: entity, migration and app crates",
+        after_help = "Options not given are asked for. Without a terminal, pass all of them or --defaults.",
+        display_order = 5
+    )]
+    Init(InitArgs),
     #[command(
         about = "Codegen related commands",
         arg_required_else_help = true,
@@ -290,21 +295,68 @@ pub enum EntitySubcommands {
         )]
         database_backend: String,
     },
+}
 
-    #[command(
-        about = "Scaffold a new entity crate (not yet implemented)",
-        display_order = 20
-    )]
-    Init {
-        #[arg(
-            short = 'd',
-            long,
-            env = "ENTITY_DIR",
-            help = "Path where the entity crate should be created",
-            default_value = "./entity"
-        )]
-        dir: String,
-    },
+/// Options left out are asked for; without a terminal that is an error unless `--defaults`.
+#[derive(Args, PartialEq, Eq, Debug)]
+pub struct InitArgs {
+    /// Directory to set up; created if missing
+    #[arg(default_value = ".")]
+    pub path: String,
+
+    #[arg(long, value_enum)]
+    pub workflow: Option<Workflow>,
+
+    #[arg(long, value_enum)]
+    pub database: Option<Database>,
+
+    #[arg(long, value_enum)]
+    pub runtime: Option<Runtime>,
+
+    /// Add an `app` crate that connects to the database
+    #[arg(long, value_name = "BOOL")]
+    pub app: Option<bool>,
+
+    /// Add a sample `post` entity (and its migration when migration-first)
+    #[arg(long, value_name = "BOOL")]
+    pub sample: Option<bool>,
+
+    /// Use defaults for options not given instead of asking
+    #[arg(long, default_value_t = false)]
+    pub defaults: bool,
+
+    /// Depend on a local sea-orm checkout instead of crates.io (development)
+    #[arg(long, hide = true)]
+    pub sea_orm_path: Option<String>,
+}
+
+/// First variant is the default.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum, Default)]
+pub enum Workflow {
+    /// Entities are the source of truth; `entity sync` writes migrations from them
+    #[default]
+    EntityFirst,
+    /// Migrations are written by hand; `generate entity` derives entities from the database
+    MigrationFirst,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum, Default)]
+pub enum Database {
+    #[default]
+    Postgres,
+    Mysql,
+    Sqlite,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum, Default)]
+pub enum Runtime {
+    /// tokio, TLS via rustls
+    #[default]
+    TokioRustls,
+    /// tokio, TLS via the system library (OpenSSL, Schannel, Security.framework)
+    TokioNativeTls,
+    /// tokio, no TLS
+    Tokio,
 }
 
 #[allow(clippy::large_enum_variant)] //TODO: later
@@ -660,6 +712,7 @@ pub async fn main() {
     let verbose = cli.verbose;
 
     match cli.command {
+        Commands::Init(args) => run_init(&args).unwrap_or_else(handle_error),
         Commands::Generate { command } => {
             #[cfg(feature = "codegen")]
             run_generate_command(command, verbose)
@@ -688,12 +741,6 @@ pub async fn main() {
                 database_backend,
             } => {
                 if let Err(e) = run_entity_schema(&dir, &database_backend) {
-                    eprintln!("{} {e}", "Error:".red().bold());
-                    std::process::exit(1);
-                }
-            }
-            EntitySubcommands::Init { dir } => {
-                if let Err(e) = run_entity_init(&dir) {
                     eprintln!("{} {e}", "Error:".red().bold());
                     std::process::exit(1);
                 }

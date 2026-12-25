@@ -3,20 +3,19 @@
 //! Mirrors `sea_orm_migration::protocol` with generic fields only: keys and ids
 //! are opaque JSON echoed back. The wire format is the contract.
 
-use std::error::Error;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::BoxErr;
+
 /// Protocol version this CLI speaks.
 pub const PROTOCOL: u32 = 1;
 
 /// Marks protocol lines on the child's stdout.
 const PREFIX: &str = "@@seaorm ";
-
-type BoxErr = Box<dyn Error>;
 
 /// Answers so far. JSON: `{"answers": [[question, choice], ...]}`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

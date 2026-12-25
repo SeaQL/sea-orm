@@ -1,6 +1,5 @@
 //! Entity-first commands for sea-orm-cli.
 
-use std::error::Error;
 use std::io;
 use std::path::PathBuf;
 use std::process::Command;
@@ -9,11 +8,10 @@ use colored::Colorize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::BoxErr;
 use crate::cli::EntitySyncArgs;
 use crate::commands::session::{Decisions, Generated, Planned, QuestionView, Session};
 use crate::commands::subprocess::{SchemaData, cargo_run, manifest_path, run_subprocess_json};
-
-type BoxErr = Box<dyn Error>;
 
 /// Exit code: 0, or 3 when `--json` leaves questions open.
 pub fn run_entity_sync(args: &EntitySyncArgs) -> Result<i32, BoxErr> {
@@ -285,10 +283,6 @@ pub fn run_entity_schema(dir: &str, database_backend: &str) -> Result<(), BoxErr
     Ok(())
 }
 
-pub fn run_entity_init(_dir: &str) -> Result<(), BoxErr> {
-    Err("entity crate scaffolding is not yet implemented".into())
-}
-
 fn print_plan(planned: &Planned) {
     println!();
     println!(
@@ -388,15 +382,20 @@ fn review(planned: &Planned) -> Result<Option<Vec<Value>>, BoxErr> {
     ))
 }
 
-/// Trimmed line from stdin; EOF is an error so loops can't spin.
 fn read_line(prompt: &str) -> Result<String, BoxErr> {
+    read_line_or(prompt, "`sea-orm-cli entity sync --help` (--json)")
+}
+
+/// Trimmed line from stdin; EOF is an error pointing at `hint`, so loops can't spin.
+pub(crate) fn read_line_or(prompt: &str, hint: &str) -> Result<String, BoxErr> {
     print!("{prompt}");
     io::Write::flush(&mut io::stdout())?;
     let mut input = String::new();
     if io::BufRead::read_line(&mut io::stdin().lock(), &mut input)? == 0 {
-        return Err("stdin closed: no terminal to answer prompts. \
-                    For non-interactive use see `sea-orm-cli entity sync --help` (--json)"
-            .into());
+        return Err(format!(
+            "stdin closed: no terminal to answer prompts. For non-interactive use see {hint}"
+        )
+        .into());
     }
     Ok(input.trim().to_string())
 }
