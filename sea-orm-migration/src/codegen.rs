@@ -9,6 +9,8 @@ pub struct MigrationMetadata<'a> {
     pub decisions: &'a [String],
     /// Changes left out by the user, readable.
     pub excluded: &'a [String],
+    /// Plan warnings, verbatim
+    pub warnings: &'a [String],
 }
 
 /// Render a complete migration `.rs` file from a list of SQL statements.
@@ -48,8 +50,13 @@ fn render_comment_header(meta: &MigrationMetadata<'_>) -> String {
         format!("// Backend: {}", meta.backend),
         "// Changes:".to_string(),
     ];
+    // These may seem a bit excessive but they can help occasionally
     lines.extend(meta.changes.iter().map(|c| format!("//   - {c}")));
-    for (title, items) in [("Decisions", meta.decisions), ("Excluded", meta.excluded)] {
+    for (title, items) in [
+        ("Decisions", meta.decisions),
+        ("Excluded", meta.excluded),
+        ("Warnings", meta.warnings),
+    ] {
         if !items.is_empty() {
             lines.push(format!("// {title}:"));
             lines.extend(items.iter().map(|i| format!("//   - {i}")));

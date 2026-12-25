@@ -307,6 +307,7 @@ impl Engine {
             .map(|o| sea_orm::summarize(&o.op))
             .collect();
         let excluded: Vec<String> = excluded.iter().map(ToString::to_string).collect();
+        let warnings: Vec<String> = plan.warnings.iter().map(|w| w.message.clone()).collect();
 
         let now = if local_time {
             chrono::Local::now().fixed_offset()
@@ -326,6 +327,7 @@ impl Engine {
             changes: &changes,
             decisions: &decisions.describe(),
             excluded: &excluded,
+            warnings: &warnings,
         };
         let filepath = write_migration(migration_dir, &migration_name, &stmts, &meta)?;
         Ok(Response::Generated {

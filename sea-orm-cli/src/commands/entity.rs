@@ -153,9 +153,9 @@ fn sync_json(
         &planned.plan_hash,
         &args.migration_dir,
     )?;
-    let mut v = serde_json::to_value(&g)?;
-    v["status"] = "generated".into();
-    v["warnings"] = serde_json::to_value(&planned.warnings)?;
+    let mut v = tagged("generated")?;
+    v["migration_name"] = g.migration_name.into();
+    v["filepath"] = g.filepath.into();
     Ok((v, 0))
 }
 
