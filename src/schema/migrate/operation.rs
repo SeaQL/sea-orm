@@ -33,6 +33,12 @@ pub enum Operation {
         table: TableId,
         column: Column,
     },
+    /// Null and/or default; and same type
+    AlterColumn {
+        table: TableId,
+        from: Box<Column>,
+        to: Box<Column>,
+    },
     AddForeignKey {
         table: TableId,
         fk: ForeignKey,

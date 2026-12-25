@@ -37,6 +37,26 @@ pub fn summarize(op: &Operation) -> String {
             format!("Rename column `{table}.{from}` to `{to}`")
         }
         Operation::DropColumn { table, column } => format!("Drop column `{table}.{}`", column.name),
+        Operation::AlterColumn { table, from, to } => {
+            let mut parts = Vec::new();
+            if from.nullable != to.nullable {
+                parts.push(
+                    if to.nullable {
+                        "drop not null"
+                    } else {
+                        "set not null"
+                    }
+                    .to_owned(),
+                );
+            }
+            if from.default != to.default {
+                parts.push(match &to.default {
+                    Some(d) => format!("set default {d}"),
+                    None => "drop default".to_owned(),
+                });
+            }
+            format!("Alter column `{table}.{}`: {}", to.name, parts.join(", "))
+        }
         Operation::AddForeignKey { table, fk: f } => format!("Add foreign key {}", fk(table, f)),
         Operation::DropForeignKey { table, fk: f } => format!("Drop foreign key {}", fk(table, f)),
         Operation::CreateIndex { table, index: i } => format!("Create {}", index(table, i)),

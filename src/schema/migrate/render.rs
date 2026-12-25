@@ -118,6 +118,7 @@ fn render_one(
         Operation::DropColumn { table, column } => {
             vec![b.build(alter(table).drop_column(Alias::new(&column.name)))]
         }
+        Operation::AlterColumn { table, from, to } => alter_column(table, from, to, b)?,
         Operation::AddForeignKey { table, fk } => vec![b.build(&fk_stmt(table, fk))],
         Operation::DropForeignKey { table, fk } => {
             let name = live_name(&fk.name, "foreign key", table)?;
@@ -187,6 +188,73 @@ fn set_schema(
         DbBackend::Postgres,
         format!("ALTER {kind} {object} SET SCHEMA {}", quote_pg(ns)),
     ))
+}
+
+fn alter_column(
+    table: &TableId,
+    from: &Column,
+    to: &Column,
+    b: DbBackend,
+) -> Result<Vec<Statement>, DbErr> {
+    let mut stmt = sea_query::Table::alter();
+    stmt.table(table.to_table_ref());
+    match b {
+        DbBackend::MySql => {
+            let mut def = column_def(to, false);
+            if to.nullable {
+                def.null()
+            } else {
+                def.not_null()
+            };
+            Ok(vec![b.build(stmt.modify_column(def))])
+        }
+        DbBackend::Postgres => {
+            let mut def = ColumnDef::new(Alias::new(&to.name));
+            let mut modify = from.nullable != to.nullable;
+            if modify {
+                if to.nullable {
+                    def.null()
+                } else {
+                    def.not_null()
+                };
+            }
+            let mut drop_default = false;
+            if from.default != to.default {
+                match (&to.default, &to.def.get_column_spec().default) {
+                    (None, _) => drop_default = true,
+                    (Some(_), Some(e)) => {
+                        def.default(e.clone());
+                        modify = true;
+                    }
+                    (Some(d), None) => {
+                        return Err(DbErr::Custom(format!(
+                            "No default expression for `{table}.{}` ({d})",
+                            to.name
+                        )));
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            if modify {
+                out.push(b.build(stmt.modify_column(def)));
+            }
+            if drop_default {
+                out.push(Statement::from_string(
+                    b,
+                    format!(
+                        "ALTER TABLE {} ALTER COLUMN {} DROP DEFAULT",
+                        qualified(&table.namespace, &table.name),
+                        quote_pg(&to.name)
+                    ),
+                ));
+            }
+            Ok(out)
+        }
+        _ => Err(DbErr::Custom(format!(
+            "{b:?} can't alter column `{table}.{}`",
+            to.name
+        ))),
+    }
 }
 
 /// Entity definition minus `unique`/`primary_key`; those come from table facts.
@@ -448,10 +516,35 @@ mod tests {
         ]
     }
 
+    /// Loosen + set default; tighten + drop default.
+    fn alter_ops() -> Vec<Operation> {
+        let mut n = int("n");
+        n.nullable = true;
+        n.default = Some("1".into());
+        n.def.null().default(1);
+        let mut live_note = note();
+        live_note.default = Some("'x'".into());
+        let mut entity_note = text("note");
+        entity_note.def.not_null();
+        vec![
+            Operation::AlterColumn {
+                table: t("slice"),
+                from: Box::new(int("n")),
+                to: Box::new(n),
+            },
+            Operation::AlterColumn {
+                table: t("cake"),
+                from: Box::new(live_note),
+                to: Box::new(entity_note),
+            },
+        ]
+    }
+
     fn all(b: DbBackend) -> Vec<String> {
         let mut ops = common();
         if b != DbBackend::Sqlite {
             ops.extend(fk_ops());
+            ops.extend(alter_ops());
         }
         if b == DbBackend::Postgres {
             ops.extend(postgres_ops());
@@ -474,6 +567,9 @@ mod tests {
             r#"DROP INDEX "idx-cake-name""#,
             r#"ALTER TABLE "slice" ADD CONSTRAINT "fk-slice-cake_id" FOREIGN KEY ("cake_id") REFERENCES "cake" ("id")"#,
             r#"ALTER TABLE "slice" DROP CONSTRAINT "fk-slice-cake""#,
+            r#"ALTER TABLE "slice" ALTER COLUMN "n" DROP NOT NULL, ALTER COLUMN "n" SET DEFAULT 1"#,
+            r#"ALTER TABLE "cake" ALTER COLUMN "note" SET NOT NULL"#,
+            r#"ALTER TABLE "cake" ALTER COLUMN "note" DROP DEFAULT"#,
             r#"CREATE SCHEMA IF NOT EXISTS "app""#,
             r#"CREATE TYPE "mood" AS ENUM ('a', 'b')"#,
             r#"ALTER TYPE "mood" RENAME TO "feeling""#,
@@ -503,6 +599,8 @@ mod tests {
             r#"DROP INDEX `idx-cake-name` ON `cake`"#,
             r#"ALTER TABLE `slice` ADD CONSTRAINT `fk-slice-cake_id` FOREIGN KEY (`cake_id`) REFERENCES `cake` (`id`)"#,
             r#"ALTER TABLE `slice` DROP FOREIGN KEY `fk-slice-cake`"#,
+            r#"ALTER TABLE `slice` MODIFY COLUMN `n` int NULL DEFAULT 1"#,
+            r#"ALTER TABLE `cake` MODIFY COLUMN `note` varchar(255) NOT NULL"#,
         ];
         assert_eq!(all(DbBackend::MySql), expected);
     }

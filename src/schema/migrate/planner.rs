@@ -539,7 +539,9 @@ fn convert(
         Change::ColumnAdded { table, column } => {
             if !column.nullable && column.default.is_none() && !column.auto_increment {
                 warn(format!(
-                    "Column `{table}.{}` is NOT NULL without default; existing rows need a value",
+                    "Column `{table}.{}` is NOT NULL without default: fails if table has rows. \
+                     Give it a default (`default_value`), make it `Option`, or edit the \
+                     migration to backfill",
                     column.name
                 ));
             }
@@ -547,6 +549,25 @@ fn convert(
         }
         Change::ColumnRemoved { table, column } => Operation::DropColumn { table, column },
         Change::ColumnRenamed { table, from, to } => Operation::RenameColumn { table, from, to },
+        Change::ColumnChanged {
+            table,
+            from,
+            to,
+            aspects,
+        } if !sqlite && !aspects.ty && !aspects.auto_increment => {
+            if aspects.nullable && !to.nullable {
+                warn(format!(
+                    "Column `{table}.{}` becomes NOT NULL: fails if it holds NULLs. \
+                     Edit the migration to backfill first",
+                    to.name
+                ));
+            }
+            Operation::AlterColumn {
+                table,
+                from: Box::new(from),
+                to: Box::new(to),
+            }
+        }
         Change::ColumnChanged {
             table,
             from,
@@ -685,6 +706,10 @@ fn requires(op: &Operation) -> Vec<Object> {
             out.push(table_obj(t));
             out.extend(column_objs(t, &index.columns));
         }
+        Operation::AlterColumn { table: t, to, .. } => {
+            out.push(table_obj(t));
+            out.push(Object::Column(t.clone(), to.name.clone()));
+        }
         Operation::RenameColumn { table: t, .. }
         | Operation::DropColumn { table: t, .. }
         | Operation::DropForeignKey { table: t, .. }
@@ -807,14 +832,15 @@ fn rank(op: &Operation) -> u8 {
         Operation::RenameTable { .. } => 3,
         Operation::RenameColumn { .. } => 4,
         Operation::AddColumn { .. } => 5,
-        Operation::CreateTable(_) => 6,
-        Operation::DropForeignKey { .. } => 7,
-        Operation::DropIndex { .. } => 8,
-        Operation::CreateIndex { .. } => 9,
-        Operation::AddForeignKey { .. } => 10,
-        Operation::DropColumn { .. } => 11,
-        Operation::DropTable(_) => 12,
-        Operation::DropEnum(_) => 13,
+        Operation::AlterColumn { .. } => 6,
+        Operation::CreateTable(_) => 7,
+        Operation::DropForeignKey { .. } => 8,
+        Operation::DropIndex { .. } => 9,
+        Operation::CreateIndex { .. } => 10,
+        Operation::AddForeignKey { .. } => 11,
+        Operation::DropColumn { .. } => 12,
+        Operation::DropTable(_) => 13,
+        Operation::DropEnum(_) => 14,
     }
 }
 
@@ -1299,6 +1325,37 @@ mod tests {
                 column: "name".into()
             }]
         );
+    }
+
+    #[test]
+    fn nullability_and_default_altered() {
+        let live = snap(vec![table(
+            t("cake"),
+            vec![int("id"), int("a"), nullable(int("b"))],
+        )]);
+        let mut a = nullable(int("a"));
+        a.default = Some("0".into());
+        let entities = snap(vec![table(t("cake"), vec![int("id"), a, int("b")])]);
+        let p = run(&live, &entities, &[]);
+        assert_eq!(
+            ops(&p),
+            [
+                "Alter column `cake.a`: drop not null, set default 0",
+                "Alter column `cake.b`: set not null"
+            ]
+        );
+        // Only tightening can fail
+        assert_eq!(p.warnings.len(), 1, "{:?}", p.warnings);
+        assert!(p.warnings[0].message.contains("`cake.b` becomes NOT NULL"));
+    }
+
+    #[test]
+    fn type_change_still_warns() {
+        let live = snap(vec![table(t("cake"), vec![int("id"), int("a")])]);
+        let entities = snap(vec![table(t("cake"), vec![int("id"), nullable(text("a"))])]);
+        let p = run(&live, &entities, &[]);
+        assert!(p.operations.is_empty(), "{:?}", ops(&p));
+        assert!(p.warnings[0].message.contains("alter it manually"));
     }
 
     /// Scenario 12: FK on existing table and type change ⇒ warnings only.
