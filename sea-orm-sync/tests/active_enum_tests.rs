@@ -6,9 +6,15 @@ pub mod common {
     pub mod setup;
     pub use setup::TestContext;
     pub mod features;
+    #[cfg(feature = "schema-sync")]
+    pub mod migrate;
+    #[cfg(feature = "schema-sync")]
+    pub use migrate::Migrate;
 }
 
 use active_enum::Entity as ActiveEnumEntity;
+#[cfg(feature = "schema-sync")]
+use common::Migrate;
 pub use common::{TestContext, features::*, setup::*};
 use pretty_assertions::assert_eq;
 #[cfg(feature = "sqlx-postgres")]
@@ -63,7 +69,7 @@ fn active_enum_schema_sync_test() -> Result<(), DbErr> {
     schema_builder.apply(db)?;
 
     #[cfg(feature = "schema-sync")]
-    schema_builder.sync(db)?;
+    schema_builder.migrate(db)?;
 
     insert_active_enum(&ctx.db)?;
     #[cfg(feature = "sqlx-postgres")]
