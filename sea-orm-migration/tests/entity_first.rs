@@ -1,3 +1,4 @@
+#![cfg(all(feature = "entity-first", feature = "sqlx-sqlite"))]
 mod common;
 
 use std::fs;
@@ -70,6 +71,7 @@ mod codegen_tests {
             changes,
             decisions: &[],
             excluded: &[],
+            warnings: &[],
         }
     }
 
@@ -169,6 +171,7 @@ mod fs_tests {
             changes,
             decisions: &[],
             excluded: &[],
+            warnings: &[],
         }
     }
 
@@ -430,6 +433,7 @@ async fn test_generate_pipeline_for_full_schema() -> Result<(), DbErr> {
         changes: &changes,
         decisions: &[],
         excluded: &[],
+        warnings: &[],
     };
     let filepath = sea_orm_migration::fs::write_migration(
         dir.path().to_str().unwrap(),

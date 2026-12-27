@@ -16,6 +16,7 @@
 //! potential drops) across the whole server.
 //!
 //! Requires a real MySQL connection via `DATABASE_URL`.
+#![cfg(all(feature = "entity-first", feature = "sqlx-mysql"))]
 
 use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbErr, Schema};
 use sea_orm_migration::{EntitySet, SchemaBuilder};

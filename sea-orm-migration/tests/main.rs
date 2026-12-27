@@ -1,3 +1,4 @@
+#![cfg(feature = "sqlx-dep")]
 mod common;
 
 use common::migrator::*;

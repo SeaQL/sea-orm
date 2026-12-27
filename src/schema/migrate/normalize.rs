@@ -23,7 +23,7 @@ pub(crate) fn normalize_type(backend: DbBackend, ty: &ColumnType) -> NormalizedT
         (DbBackend::MySql, "bool") => "tinyint".to_owned(),
         (DbBackend::MySql, "decimal") => "decimal(10, 0)".to_owned(),
         // Live types go through sea-schema's lossy parser; send entity types the same way
-        #[cfg(feature = "sqlx-sqlite")]
+        #[cfg(any(feature = "sqlx-sqlite", feature = "rusqlite"))]
         (DbBackend::Sqlite, _) => match sea_schema::sqlite::def::parse_type(sql.clone()) {
             Ok(parsed) => {
                 let mut sql = String::new();

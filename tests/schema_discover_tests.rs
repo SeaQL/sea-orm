@@ -284,7 +284,7 @@ async fn test_sync_dangerous_drops_column() -> Result<(), DbErr> {
 
 /// plan must include DROP TABLE for orphaned tables.
 #[sea_orm_macros::test]
-#[cfg(feature = "schema-sync")]
+#[cfg(all(feature = "schema-sync", feature = "sqlx-dep"))]
 async fn test_discover_drop_table() -> Result<(), DbErr> {
     let ctx = TestContext::new("test_discover_drop_table").await;
     let db = &ctx.db;
@@ -321,7 +321,7 @@ async fn test_discover_drop_table() -> Result<(), DbErr> {
 
 /// Applying dangerous changes actually drops the orphaned table.
 #[sea_orm_macros::test]
-#[cfg(feature = "schema-sync")]
+#[cfg(all(feature = "schema-sync", feature = "sqlx-dep"))]
 async fn test_sync_dangerous_drops_table() -> Result<(), DbErr> {
     let ctx = TestContext::new("test_sync_dangerous_drops_table").await;
     let db = &ctx.db;
@@ -459,7 +459,7 @@ async fn test_sync_dangerous_drops_foreign_key() -> Result<(), DbErr> {
 
 /// When the schema already matches, plan must return an empty change set.
 #[sea_orm_macros::test]
-#[cfg(feature = "schema-sync")]
+#[cfg(all(feature = "schema-sync", feature = "sqlx-dep"))]
 async fn test_discover_no_changes_when_synced() -> Result<(), DbErr> {
     let ctx = TestContext::new("test_discover_no_changes_when_synced").await;
     let db = &ctx.db;

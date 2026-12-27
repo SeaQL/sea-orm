@@ -3,6 +3,7 @@
 //!
 //! Requires a real PostgreSQL connection via `DATABASE_URL`, since SQLite has
 //! no concept of multiple schemas.
+#![cfg(all(feature = "entity-first", feature = "sqlx-postgres"))]
 
 use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbErr, Schema};
 use sea_orm_migration::{EntitySet, SchemaBuilder};
