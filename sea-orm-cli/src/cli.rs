@@ -254,7 +254,7 @@ pub struct EntitySyncArgs {
     pub review_all: bool,
 
     /// Show proposed migration and stop; nothing is written.
-    #[arg(long, default_value_t = false, conflicts_with_all = ["json", "name", "no_confirm"])]
+    #[arg(long, default_value_t = false, conflicts_with_all = ["name", "no_confirm"])]
     pub dry_run: bool,
 
     /// `plan_hash` of reviewed `--json` plan; generation refused if plan changed since.
@@ -268,7 +268,7 @@ pub enum EntitySubcommands {
         about = "Diff entity definitions against the live database and interactively generate a migration",
         display_order = 10,
         after_help = r#"Non-interactive use (scripts, agents):
-  1. sea-orm-cli entity sync --json [--decisions answers.json] [--exclude excluded.json]
+  1. sea-orm-cli entity sync --json --dry-run [--decisions answers.json] [--exclude excluded.json]
      Prints one JSON object; `status` is:
        questions   open questions (exit code 3)
        planned     complete plan; nothing written
