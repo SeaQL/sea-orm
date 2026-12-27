@@ -409,7 +409,9 @@ impl Asker<'_> {
         });
         self.questions.push(Question {
             id,
-            prompt: format!("{kind} `{what}` exists in database but not in entities. Was it renamed?"),
+            prompt: format!(
+                "{kind} `{what}` exists in database but not in entities. Was it renamed?"
+            ),
             choices,
         });
     }
