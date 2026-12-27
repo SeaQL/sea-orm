@@ -257,7 +257,7 @@ pub struct EntitySyncArgs {
     #[arg(long, default_value_t = false, conflicts_with_all = ["name", "no_confirm"])]
     pub dry_run: bool,
 
-    /// `plan_hash` of reviewed `--json` plan; generation refused if plan changed since.
+    /// `plan_hash` of reviewed `--json` plan; generation refused if plan changed since. Required with `--json --name`.
     #[arg(long, value_name = "HASH", requires = "name")]
     pub plan_hash: Option<String>,
 }

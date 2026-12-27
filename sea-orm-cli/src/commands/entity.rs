@@ -151,13 +151,12 @@ fn sync_json(
     let Some(name) = &args.name else {
         return Ok((tagged("planned")?, 0));
     };
-    let g = session.generate(
-        name,
-        &decisions,
-        &excluded,
-        args.plan_hash.as_deref().unwrap_or(&planned.plan_hash),
-        &args.migration_dir,
-    )?;
+    // Generate only from plan agent reviewed
+    let hash = args
+        .plan_hash
+        .as_deref()
+        .ok_or("`--json --name` needs `--plan-hash`: take `plan_hash` from `--json --dry-run`")?;
+    let g = session.generate(name, &decisions, &excluded, hash, &args.migration_dir)?;
     let mut v = tagged("generated")?;
     v["migration_name"] = g.migration_name.into();
     v["filepath"] = g.filepath.into();
