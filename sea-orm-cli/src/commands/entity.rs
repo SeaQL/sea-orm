@@ -9,8 +9,10 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::BoxErr;
-use crate::cli::EntitySyncArgs;
-use crate::commands::session::{Decisions, Generated, Planned, QuestionView, Session};
+use crate::cli::{EntitySyncArgs, migration_name};
+use crate::commands::session::{
+    Decisions, Generated, OperationView, Planned, QuestionView, Session,
+};
 use crate::commands::subprocess::{SchemaData, cargo_run, manifest_path, run_subprocess_json};
 
 /// Exit code: 0, or 3 when `--json` leaves questions open.
@@ -247,13 +249,13 @@ fn sync(
 
     let name = match &args.name {
         Some(n) => n.clone(),
-        None => {
+        None => loop {
             let input = read_line(&format!("{}", "Migration name (e.g. add_users): ".bold()))?;
-            if input.is_empty() {
-                return Err("migration name cannot be empty".into());
+            match migration_name(&input) {
+                Ok(n) => break n,
+                Err(e) => println!("  {}", format!("Migration name {e}.").yellow()),
             }
-            input
-        }
+        },
     };
     if !args.no_confirm {
         let input = read_line(&format!(
@@ -294,16 +296,20 @@ fn print_plan(planned: &Planned) {
         format!("Changes ({}):", planned.operations.len()).bold()
     );
     for op in &planned.operations {
-        if op.destructive {
-            println!("  {} {}", "-".red(), op.summary.red());
-        } else {
-            println!("  {} {}", "+".green(), op.summary);
-        }
+        print_op(op);
         for sql in &op.sql {
             println!("      {}", sql.dimmed());
         }
     }
     print_warnings(planned);
+}
+
+fn print_op(op: &OperationView) {
+    if op.destructive {
+        println!("  {} {}", "-".red(), op.summary.red());
+    } else {
+        println!("  {} {}", "+".green(), op.summary);
+    }
 }
 
 fn print_warnings(planned: &Planned) {
@@ -358,9 +364,12 @@ fn review(planned: &Planned) -> Result<Option<Vec<Value>>, BoxErr> {
     while accepted.len() < ops.len() {
         let op = &ops[accepted.len()];
         println!();
-        println!("  {}", op.summary);
+        print_op(op);
         for sql in &op.sql {
-            println!("    {}", sql.dimmed());
+            println!("      {}", sql.dimmed());
+        }
+        for w in planned.warnings.iter().filter(|w| w.key == op.key) {
+            println!("    {} {}", "!".yellow(), w.message.yellow());
         }
         match read_line(&format!("{}", "  [y]es/[n]o/[b]ack/[q]uit: ".bold()))?
             .to_lowercase()
@@ -396,8 +405,9 @@ pub(crate) fn read_line_or(prompt: &str, hint: &str) -> Result<String, BoxErr> {
     io::Write::flush(&mut io::stdout())?;
     let mut input = String::new();
     if io::BufRead::read_line(&mut io::stdin().lock(), &mut input)? == 0 {
+        println!();
         return Err(format!(
-            "stdin closed: no terminal to answer prompts. For non-interactive use see {hint}"
+            "input ended (Ctrl-D or no terminal). For non-interactive use see {hint}"
         )
         .into());
     }
@@ -431,7 +441,7 @@ fn print_generated(result: &Generated) {
             format!("Changes ({}):", result.changes.len()).bold()
         );
         for change in &result.changes {
-            println!("    - {change}");
+            println!("    {change}");
         }
     }
     println!();

@@ -665,12 +665,12 @@ pub enum BannerVersion {
     Patch,
 }
 
-fn migration_name(s: &str) -> Result<String, String> {
+pub(crate) fn migration_name(s: &str) -> Result<String, String> {
     if s.trim().is_empty() {
         return Err("cannot be empty".into());
     }
     if s.contains('-') {
-        return Err("`-` cannot be used in migration name; use `_`".into());
+        return Err("cannot contain `-`; use `_`".into());
     }
     Ok(s.to_owned())
 }

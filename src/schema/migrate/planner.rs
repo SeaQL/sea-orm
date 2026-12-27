@@ -378,6 +378,7 @@ impl Asker<'_> {
     fn ask(
         &mut self,
         id: QuestionId,
+        kind: &str,
         what: String,
         removed: ChangeKey,
         candidates: Vec<(ChangeKey, ChoiceId, String)>,
@@ -403,12 +404,12 @@ impl Asker<'_> {
             .collect();
         choices.push(Choice {
             id: ChoiceId::Unrelated,
-            label: format!("Not renamed: drop `{what}`"),
+            label: format!("Not renamed: drop {} `{what}`", kind.to_lowercase()),
             destructive: true,
         });
         self.questions.push(Question {
             id,
-            prompt: format!("`{what}` exists in database but not in entities. Was it renamed?"),
+            prompt: format!("{kind} `{what}` exists in database but not in entities. Was it renamed?"),
             choices,
         });
     }
@@ -447,7 +448,7 @@ impl Asker<'_> {
                     let id = QuestionId::RenameEnum {
                         from: from.id.clone(),
                     };
-                    self.ask(id, format!("enum {}", from.id), c.key(), candidates);
+                    self.ask(id, "Enum", from.id.to_string(), c.key(), candidates);
                 }
                 Change::TableRemoved(from) => {
                     let candidates = tables
@@ -464,7 +465,7 @@ impl Asker<'_> {
                     let id = QuestionId::RenameTable {
                         from: from.id.clone(),
                     };
-                    self.ask(id, format!("table {}", from.id), c.key(), candidates);
+                    self.ask(id, "Table", from.id.to_string(), c.key(), candidates);
                 }
                 Change::ColumnRemoved {
                     table,
@@ -497,7 +498,8 @@ impl Asker<'_> {
                     };
                     self.ask(
                         id,
-                        format!("column {table}.{}", from.name),
+                        "Column",
+                        format!("{table}.{}", from.name),
                         c.key(),
                         candidates,
                     );

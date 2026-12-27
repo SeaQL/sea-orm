@@ -181,7 +181,7 @@ impl Engine {
         if !pending.is_empty() {
             let names: Vec<&str> = pending.iter().map(|m| m.name()).collect();
             return Err(format!(
-                "{} pending migration(s) must be applied first:\n  {}\nRun `migrate up` first.",
+                "{} pending migration(s) must be applied first:\n  {}\nRun `sea-orm-cli migrate up` first.",
                 names.len(),
                 names.join("\n  ")
             )

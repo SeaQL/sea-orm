@@ -88,6 +88,7 @@ pub struct ChoiceView {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct WarningView {
+    pub key: Value,
     pub message: String,
 }
 
