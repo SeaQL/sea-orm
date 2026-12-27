@@ -177,7 +177,7 @@ impl Engine {
         E: EntitySet,
         M: MigratorTraitSelf,
     {
-        let pending = migrator.get_pending_migrations(&db).await?;
+        let pending = migrator.get_pending_migrations_read_only(&db).await?;
         if !pending.is_empty() {
             let names: Vec<&str> = pending.iter().map(|m| m.name()).collect();
             return Err(format!(
