@@ -141,7 +141,12 @@ fn sync_json(
         return Ok((tagged("questions")?, 3));
     }
     if planned.operations.is_empty() {
-        return Ok((tagged("no_changes")?, 0));
+        let status = if planned.warnings.is_empty() {
+            "no_changes"
+        } else {
+            "manual"
+        };
+        return Ok((tagged(status)?, 0));
     }
     let Some(name) = &args.name else {
         return Ok((tagged("planned")?, 0));

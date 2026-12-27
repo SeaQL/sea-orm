@@ -272,6 +272,7 @@ pub enum EntitySubcommands {
      Prints one JSON object; `status` is:
        questions   open questions (exit code 3)
        planned     complete plan; nothing written
+       manual      nothing to generate; `warnings` need manual migration
        no_changes  nothing to migrate
        generated   migration written (only with --name)
        error       `message` says why (exit code 1)
