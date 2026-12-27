@@ -435,6 +435,7 @@ fn print_generated(result: &Generated) {
         result.migration_name.bold()
     );
     println!("  File: {}", result.filepath.dimmed());
+    println!("  Apply with `sea-orm-cli migrate up`");
     if !result.changes.is_empty() {
         println!(
             "  {}",
