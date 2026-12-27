@@ -21,7 +21,7 @@ use futures_util::Stream;
 use crate::{
     AccessMode, ConnectOptions, DatabaseConnection, DatabaseConnectionType, DatabaseTransaction,
     IsolationLevel, Statement, TransactionConnection, TransactionError, debug_print, error::*,
-    executor::*,
+    executor::*, postgres_transaction_sql,
 };
 
 use super::sqlx_common::*;
@@ -410,26 +410,16 @@ pub(crate) async fn begin_transaction(
     isolation_level: Option<IsolationLevel>,
     access_mode: Option<AccessMode>,
 ) -> Result<(), DbErr> {
-    let modes = match (isolation_level, access_mode) {
-        (Some(level), Some(mode)) => Some(format!("ISOLATION LEVEL {level} {mode}")),
-        (Some(level), None) => Some(format!("ISOLATION LEVEL {level}")),
-        (None, Some(mode)) => Some(mode.to_string()),
-        (None, None) => None,
-    };
     let nested = PgTransactionManager::get_transaction_depth(conn) > 0;
+    let sql = postgres_transaction_sql(nested, isolation_level, access_mode)
+        .map(|sql| AssertSqlSafe(sql).into_sql_str());
+    let (begin, set) = if nested { (None, sql) } else { (sql, None) };
 
-    let begin = match &modes {
-        Some(modes) if !nested => Some(AssertSqlSafe(format!("BEGIN {modes}")).into_sql_str()),
-        _ => None,
-    };
     PgTransactionManager::begin(conn, begin)
         .await
         .map_err(sqlx_error_to_query_err)?;
-
-    // SAVEPOINT takes no transaction modes
-    if let (Some(modes), true) = (modes, nested) {
-        let set = sqlx::query(AssertSqlSafe(format!("SET TRANSACTION {modes}")));
-        Executor::execute(&mut **conn, set)
+    if let Some(set) = set {
+        Executor::execute(&mut **conn, sqlx::query(set))
             .await
             .map_err(sqlx_error_to_exec_err)?;
     }
