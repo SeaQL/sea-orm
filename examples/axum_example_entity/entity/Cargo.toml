@@ -11,16 +11,19 @@ path = "src/lib.rs"
 
 [dependencies]
 migration = { path = "../migration" }
-sea-orm   = { path = "../../../", version = "~2.0.0-rc.37" }
+serde     = { version = "1", features = ["derive"] }
 tokio     = { version = "1", features = ["macros", "rt-multi-thread"] }
-# entity = { path = "../entity" }
+
+[dependencies.sea-orm]
+path    = "../../../" # remove this line in your own project
+version = "~2.0.4"    # sea-orm version
 
 [dependencies.sea-orm-migration]
 features = [
+    # `entity sync` support: diff entities against database
     "entity-first",
     "runtime-tokio-native-tls",
-    # "sqlx-sqlite",
     "sqlx-postgres",
 ]
-path = "../../../sea-orm-migration"
-version = "~2.0.0-rc.37"
+path = "../../../sea-orm-migration" # remove this line in your own project
+version = "~2.0.4" # sea-orm-migration version

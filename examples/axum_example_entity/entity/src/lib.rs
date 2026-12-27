@@ -1,6 +1,6 @@
-pub mod person;
 pub mod post;
 
+/// Entities `sea-orm-cli entity sync` compares with the database. Register each one here.
 pub struct Entities;
 
 impl sea_orm_migration::EntitySet for Entities {
@@ -8,6 +8,6 @@ impl sea_orm_migration::EntitySet for Entities {
         self,
         builder: sea_orm_migration::SchemaBuilder,
     ) -> sea_orm_migration::SchemaBuilder {
-        builder.register(post::Entity).register(person::Entity)
+        builder.register(post::Entity)
     }
 }
