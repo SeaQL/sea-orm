@@ -452,6 +452,29 @@ where
 
     let arity = from_cols.len();
 
+    // One array parameter keeps the SQL the same for any number of keys, and
+    // isn't subject to the bind parameter limit.
+    #[cfg(feature = "postgres-array")]
+    if let ([from_col], [to_col]) = (from_cols.as_slice(), to_cols.as_slice()) {
+        use sea_query::{Value, extension::postgres::PgFunc};
+
+        let values = keys
+            .clone()
+            .map(|key| match key {
+                ValueTuple::One(value) => Ok(value.clone()),
+                _ => Err(arity_mismatch(arity, key)),
+            })
+            .collect::<Result<Vec<_>, DbErr>>()?;
+
+        if let Some(first) = values.first() {
+            // Columns that need a cast keep the `IN` list below
+            if matches!(from_col.save_as(Expr::val(first.clone())), Expr::Value(_)) {
+                let array = Value::Array(first.array_type(), Some(Box::new(values)));
+                return Ok(Expr::col(to_col.clone()).eq(PgFunc::any(array)).into());
+            }
+        }
+    }
+
     let value_tuples = keys
         .map(|key| {
             let key_arity = key.arity();
@@ -2457,10 +2480,12 @@ mod tests {
             assert_eq!(cake, &Some(cake_model(1)));
         }
         let logs = db.into_transaction_log();
-        let sql = format!("{:?}", logs[0]);
+        let sql = logs[0].statements()[0].to_string();
 
-        let values_count = sql.matches("$1").count();
-        assert_eq!(values_count, 1, "Duplicate values were not removed");
+        assert!(
+            sql.ends_with("= ANY(ARRAY [1])"),
+            "Duplicate values were not removed: {sql}"
+        );
     }
 
     #[test]
@@ -2492,10 +2517,12 @@ mod tests {
         );
 
         let logs = db.into_transaction_log();
-        let sql = format!("{:?}", logs[0]);
+        let sql = logs[0].statements()[0].to_string();
 
-        let values_count = sql.matches("$1").count() + sql.matches("$2").count();
-        assert_eq!(values_count, 2, "Duplicate values were not removed");
+        assert!(
+            sql.ends_with("= ANY(ARRAY [1,2])"),
+            "Duplicate values were not removed: {sql}"
+        );
     }
 
     #[test]

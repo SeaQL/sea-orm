@@ -269,6 +269,34 @@ fn loader_load_many_multi() -> Result<(), DbErr> {
 }
 
 #[sea_orm_macros::test]
+#[cfg(feature = "sqlx-postgres")]
+fn loader_load_many_above_bind_limit() -> Result<(), DbErr> {
+    let ctx = TestContext::new("loader_test_load_many_above_bind_limit");
+    let db = &ctx.db;
+    create_tables(db)?;
+
+    let bakery = insert_bakery(db, "SeaSide Bakery")?;
+    let baker = insert_baker(db, "Baker", bakery.id)?;
+
+    // Postgres allows 65535 bind parameters
+    let bakeries: Vec<_> = (0..70_000)
+        .map(|i| bakery::Model {
+            id: bakery.id + i,
+            ..bakery.clone()
+        })
+        .collect();
+    let bakers = bakeries.load_many(baker::Entity, db)?;
+
+    assert_eq!(bakers.len(), bakeries.len());
+    assert_eq!(bakers[0], [baker]);
+    assert!(bakers[1..].iter().all(Vec::is_empty));
+
+    ctx.delete();
+
+    Ok(())
+}
+
+#[sea_orm_macros::test]
 fn loader_load_many_enum_pk_postgres() -> Result<(), DbErr> {
     use crate::common::features::Tea;
     use sea_orm::{ActiveValue::Set, ConnectionTrait, DbBackend, Schema};
