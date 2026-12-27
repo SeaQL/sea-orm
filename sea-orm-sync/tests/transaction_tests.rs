@@ -11,8 +11,8 @@ pub mod common {
 pub use common::{TestContext, bakery_chain::*, setup::*};
 use pretty_assertions::assert_eq;
 use sea_orm::{
-    AccessMode, DatabaseTransaction, IsolationLevel, Set, SqliteTransactionMode,
-    TransactionOptions, TransactionTrait, prelude::*,
+    AccessMode, DatabaseTransaction, DbBackend, IsolationLevel, Set, SqliteTransactionMode,
+    Statement, TransactionOptions, TransactionTrait, prelude::*,
 };
 
 fn seaside_bakery() -> bakery::ActiveModel {
@@ -911,6 +911,44 @@ fn _transaction_with_config(
 
     assert_eq!(bakeries.len(), 2);
 
+    Ok(())
+}
+
+#[sea_orm_macros::test]
+#[cfg(feature = "sqlx-postgres")]
+pub fn transaction_begin_with_config_postgres() -> Result<(), DbErr> {
+    fn show(txn: &DatabaseTransaction, name: &str) -> Result<String, DbErr> {
+        let row = txn.query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            format!("SHOW {name}"),
+        ))?;
+        row.unwrap().try_get_by_index(0)
+    }
+
+    let ctx = TestContext::new("transaction_begin_with_config_postgres");
+
+    let txn = ctx
+        .db
+        .begin_with_config(Some(IsolationLevel::Serializable), None)?;
+    assert_eq!(show(&txn, "transaction_isolation")?, "serializable");
+    assert_eq!(show(&txn, "transaction_read_only")?, "off");
+
+    // The modes of a nested transaction end with its savepoint
+    let nested = txn.begin_with_config(None, Some(AccessMode::ReadOnly))?;
+    assert_eq!(show(&nested, "transaction_read_only")?, "on");
+    nested.rollback()?;
+    assert_eq!(show(&txn, "transaction_read_only")?, "off");
+    txn.rollback()?;
+
+    let txn = ctx.db.begin_with_config(
+        Some(IsolationLevel::RepeatableRead),
+        Some(AccessMode::ReadOnly),
+    )?;
+    assert_eq!(show(&txn, "transaction_isolation")?, "repeatable read");
+    assert_eq!(show(&txn, "transaction_read_only")?, "on");
+    txn.rollback()?;
+
+    ctx.delete();
     Ok(())
 }
 

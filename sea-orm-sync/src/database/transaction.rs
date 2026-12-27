@@ -154,12 +154,9 @@ impl DatabaseTransaction {
                                 }
                                 #[cfg(feature = "sqlx-postgres")]
                                 InnerConnection::Postgres(c) => {
-                                    use crate::driver::sqlx_postgres::set_transaction_config;
+                                    use crate::driver::sqlx_postgres::begin_transaction;
 
-                                    PgTransactionManager::begin(c, None)
-                                        .map_err(sqlx_error_to_query_err)?;
-                                    // in PostgreSQL SET TRANSACTION operations must be executed inside transaction
-                                    set_transaction_config(c, _isolation_level, _access_mode)
+                                    begin_transaction(c, _isolation_level, _access_mode)
                                 }
                                 #[cfg(feature = "sqlx-sqlite")]
                                 InnerConnection::Sqlite(c) => {

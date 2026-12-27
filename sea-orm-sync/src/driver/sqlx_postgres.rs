@@ -7,8 +7,9 @@ use std::{fmt::Write, sync::Arc};
 use sqlx::{
     AssertSqlSafe, Connection, Executor, PgPool, Postgres,
     pool::PoolConnection,
-    postgres::{PgConnectOptions, PgQueryResult, PgRow},
+    postgres::{PgConnectOptions, PgQueryResult, PgRow, PgTransactionManager},
 };
+use sqlx_core::{sql_str::SqlSafeStr, transaction::TransactionManager};
 
 use sea_query_sqlx::SqlxValues;
 use tracing::instrument;
@@ -356,33 +357,31 @@ pub(crate) fn sqlx_query(stmt: &Statement) -> sqlx::query::Query<'_, Postgres, S
     sqlx::query_with(AssertSqlSafe(stmt.sql.as_str()), SqlxValues(values))
 }
 
-pub(crate) fn set_transaction_config(
+pub(crate) fn begin_transaction(
     conn: &mut PoolConnection<Postgres>,
     isolation_level: Option<IsolationLevel>,
     access_mode: Option<AccessMode>,
 ) -> Result<(), DbErr> {
-    use futures_util::{FutureExt, future::OptionFuture};
+    let modes = match (isolation_level, access_mode) {
+        (Some(level), Some(mode)) => Some(format!("ISOLATION LEVEL {level} {mode}")),
+        (Some(level), None) => Some(format!("ISOLATION LEVEL {level}")),
+        (None, Some(mode)) => Some(mode.to_string()),
+        (None, None) => None,
+    };
+    let nested = PgTransactionManager::get_transaction_depth(conn) > 0;
 
-    {
-        let sql = match (isolation_level, access_mode) {
-            (Some(level), Some(mode)) => format!("SET TRANSACTION ISOLATION LEVEL {level} {mode}"),
-            (Some(level), None) => format!("SET TRANSACTION ISOLATION LEVEL {level}"),
-            (None, Some(mode)) => format!("SET TRANSACTION {mode}"),
-            (None, None) => return None,
-        };
+    let begin = match &modes {
+        Some(modes) if !nested => Some(AssertSqlSafe(format!("BEGIN {modes}")).into_sql_str()),
+        _ => None,
+    };
+    PgTransactionManager::begin(conn, begin).map_err(sqlx_error_to_query_err)?;
 
-        Some(collect_exec_results(Executor::fetch_many(
-            &mut **conn,
-            sqlx::query(AssertSqlSafe(sql)),
-        )))
+    // SAVEPOINT takes no transaction modes
+    if let (Some(modes), true) = (modes, nested) {
+        let set = sqlx::query(AssertSqlSafe(format!("SET TRANSACTION {modes}")));
+        Executor::execute(&mut **conn, set).map_err(sqlx_error_to_exec_err)?;
     }
-    .then(OptionFuture::from)
-    .map(|result| {
-        result
-            .transpose()
-            .map(|_| ())
-            .map_err(sqlx_error_to_exec_err)
-    })
+    Ok(())
 }
 
 #[cfg(feature = "stream")]
