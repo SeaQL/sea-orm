@@ -7,8 +7,9 @@ use std::{fmt::Write, future::Future, pin::Pin, sync::Arc};
 use sqlx::{
     AssertSqlSafe, Connection, Executor, PgPool, Postgres,
     pool::PoolConnection,
-    postgres::{PgConnectOptions, PgQueryResult, PgRow},
+    postgres::{PgConnectOptions, PgQueryResult, PgRow, PgTransactionManager},
 };
+use sqlx_core::{sql_str::SqlSafeStr, transaction::TransactionManager};
 
 use sea_query_sqlx::SqlxValues;
 use tracing::instrument;
@@ -20,7 +21,7 @@ use futures_util::Stream;
 use crate::{
     AccessMode, ConnectOptions, DatabaseConnection, DatabaseConnectionType, DatabaseTransaction,
     IsolationLevel, Statement, TransactionConnection, TransactionError, debug_print, error::*,
-    executor::*,
+    executor::*, postgres_transaction_sql,
 };
 
 use super::sqlx_common::*;
@@ -404,33 +405,25 @@ pub(crate) fn sqlx_query(stmt: &Statement) -> sqlx::query::Query<'_, Postgres, S
     sqlx::query_with(AssertSqlSafe(stmt.sql.as_str()), SqlxValues(values))
 }
 
-pub(crate) fn set_transaction_config(
+pub(crate) async fn begin_transaction(
     conn: &mut PoolConnection<Postgres>,
     isolation_level: Option<IsolationLevel>,
     access_mode: Option<AccessMode>,
-) -> impl Future<Output = Result<(), DbErr>> {
-    use futures_util::{FutureExt, future::OptionFuture};
+) -> Result<(), DbErr> {
+    let nested = PgTransactionManager::get_transaction_depth(conn) > 0;
+    let sql = postgres_transaction_sql(nested, isolation_level, access_mode)
+        .map(|sql| AssertSqlSafe(sql).into_sql_str());
+    let (begin, set) = if nested { (None, sql) } else { (sql, None) };
 
-    async move {
-        let sql = match (isolation_level, access_mode) {
-            (Some(level), Some(mode)) => format!("SET TRANSACTION ISOLATION LEVEL {level} {mode}"),
-            (Some(level), None) => format!("SET TRANSACTION ISOLATION LEVEL {level}"),
-            (None, Some(mode)) => format!("SET TRANSACTION {mode}"),
-            (None, None) => return None,
-        };
-
-        Some(collect_exec_results(Executor::fetch_many(
-            &mut **conn,
-            sqlx::query(AssertSqlSafe(sql)),
-        )))
+    PgTransactionManager::begin(conn, begin)
+        .await
+        .map_err(sqlx_error_to_query_err)?;
+    if let Some(set) = set {
+        Executor::execute(&mut **conn, sqlx::query(set))
+            .await
+            .map_err(sqlx_error_to_exec_err)?;
     }
-    .then(OptionFuture::from)
-    .map(|result| {
-        result
-            .transpose()
-            .map(|_| ())
-            .map_err(sqlx_error_to_exec_err)
-    })
+    Ok(())
 }
 
 #[cfg(feature = "stream")]
