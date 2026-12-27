@@ -435,7 +435,8 @@ where
         C: ConnectionTrait + 'a,
     {
         let db_backend = db.get_database_backend();
-        let task = if db.support_returning() {
+        let support_returning = db.support_returning();
+        let task = if support_returning {
             let returning = returning_all_columns::<A::Entity>(db_backend);
             self.query.returning(returning);
             returning_one::<<A::Entity as EntityTrait>::Model, _, _>(self.query, db).left_future()
@@ -450,8 +451,14 @@ where
             #[cfg(feature = "sync")]
             self.exec(db).and_then(find)
         };
-        let convert = |result: Result<Option<<A::Entity as EntityTrait>::Model>, DbErr>| {
-            result?.ok_or_else(|| DbErr::RecordNotFound("Failed to find inserted item".to_owned()))
+        let convert = move |result: Result<Option<<A::Entity as EntityTrait>::Model>, DbErr>| {
+            result?.ok_or_else(|| {
+                if support_returning {
+                    DbErr::RecordNotInserted
+                } else {
+                    DbErr::RecordNotFound("Failed to find inserted item".to_owned())
+                }
+            })
         };
         #[cfg(not(feature = "sync"))]
         {

@@ -84,5 +84,22 @@ pub async fn create_insert_default(db: &DatabaseConnection) -> Result<(), DbErr>
 
     assert!(matches!(res, Ok(TryInsertResult::Conflicted)));
 
+    let res = Entity::insert(ActiveModel { id: Set(4) })
+        .on_conflict_do_nothing()
+        .exec_with_returning(db)
+        .await;
+
+    assert!(matches!(res, Ok(TryInsertResult::Conflicted)));
+
+    let res = Entity::insert(ActiveModel { id: Set(5) })
+        .on_conflict_do_nothing()
+        .exec_with_returning(db)
+        .await;
+
+    assert!(matches!(
+        res,
+        Ok(TryInsertResult::Inserted(Model { id: 5 }))
+    ));
+
     Ok(())
 }
