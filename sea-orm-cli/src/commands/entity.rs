@@ -194,7 +194,9 @@ fn sync(
             )
             .into());
         }
-        let choice = ask(q)?;
+        let Some(choice) = ask(q)? else {
+            return Ok(aborted());
+        };
         decisions.answers.push((q.id.clone(), choice));
         planned = session.plan(&decisions, &excluded)?;
     }
@@ -206,10 +208,17 @@ fn sync(
 
     if planned.operations.is_empty() {
         print_warnings(&planned);
-        println!(
-            "{}",
-            "No schema changes detected. Nothing to migrate.".green()
-        );
+        if planned.warnings.is_empty() {
+            println!(
+                "{}",
+                "No schema changes detected. Nothing to migrate.".green()
+            );
+        } else {
+            println!(
+                "\n{}",
+                "Nothing to generate; changes above need manual migration.".yellow()
+            );
+        }
         return Ok(None);
     }
     print_plan(&planned);
@@ -328,8 +337,8 @@ fn print_warnings(planned: &Planned) {
     }
 }
 
-/// Chosen choice id.
-fn ask(q: &QuestionView) -> Result<Value, BoxErr> {
+/// Chosen choice id, `None` if user quits
+fn ask(q: &QuestionView) -> Result<Option<Value>, BoxErr> {
     println!();
     println!("{}", q.prompt.yellow().bold());
     for (i, c) in q.choices.iter().enumerate() {
@@ -342,12 +351,15 @@ fn ask(q: &QuestionView) -> Result<Value, BoxErr> {
     }
     let n = q.choices.len();
     loop {
-        let input = read_line(&format!("{}", format!("  Choice [1-{n}]: ").bold()))?;
+        let input = read_line(&format!("{}", format!("  Choice [1-{n}/q]: ").bold()))?;
+        if matches!(input.to_lowercase().as_str(), "q" | "quit") {
+            return Ok(None);
+        }
         match input.parse::<usize>() {
-            Ok(i) if (1..=n).contains(&i) => return Ok(q.choices[i - 1].id.clone()),
+            Ok(i) if (1..=n).contains(&i) => return Ok(Some(q.choices[i - 1].id.clone())),
             _ => println!(
                 "  {}",
-                format!("Please enter a number between 1 and {n}.").yellow()
+                format!("Please enter a number between 1 and {n}, or q.").yellow()
             ),
         }
     }
