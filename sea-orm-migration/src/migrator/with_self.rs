@@ -328,28 +328,28 @@ where
     where
         C: ConnectionTrait,
     {
-        M::status(db).await
+        super::status_data::<M, _>(db).await
     }
 
     async fn fresh<'c, C>(&self, db: C) -> Result<AppliedData, DbErr>
     where
         C: IntoSchemaManagerConnection<'c>,
     {
-        M::fresh(db).await
+        super::fresh_data::<M, _>(db).await
     }
 
     async fn refresh<'c, C>(&self, db: C) -> Result<LifecycleData, DbErr>
     where
         C: IntoSchemaManagerConnection<'c>,
     {
-        M::refresh(db).await
+        super::refresh_data::<M, _>(db).await
     }
 
     async fn reset<'c, C>(&self, db: C) -> Result<RolledBackData, DbErr>
     where
         C: IntoSchemaManagerConnection<'c>,
     {
-        M::reset(db).await
+        super::reset_data::<M, _>(db).await
     }
 
     async fn uninstall<'c, C>(&self, db: C) -> Result<(), DbErr>
@@ -363,14 +363,14 @@ where
     where
         C: IntoSchemaManagerConnection<'c>,
     {
-        M::up(db, steps).await
+        super::up_data::<M, _>(db, steps).await
     }
 
     async fn down<'c, C>(&self, db: C, steps: Option<u32>) -> Result<RolledBackData, DbErr>
     where
         C: IntoSchemaManagerConnection<'c>,
     {
-        M::down(db, steps).await
+        super::down_data::<M, _>(db, steps).await
     }
 }
 
