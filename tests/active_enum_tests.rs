@@ -15,7 +15,7 @@ use pretty_assertions::assert_eq;
 use sea_orm::QueryTrait;
 use sea_orm::{
     ActiveEnum as ActiveEnumTrait, DatabaseConnection, DbErr, FromQueryResult, QueryFilter,
-    QuerySelect,
+    QueryOrder, QuerySelect,
     entity::*,
     sea_query::{BinOper, Expr, ExprTrait},
 };
@@ -68,6 +68,55 @@ async fn active_enum_schema_sync_test() -> Result<(), DbErr> {
     insert_active_enum(&ctx.db).await?;
     #[cfg(feature = "sqlx-postgres")]
     insert_active_enum_vec(&ctx.db).await?;
+
+    ctx.delete().await;
+
+    Ok(())
+}
+
+mod attachment {
+    use super::MediaType;
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "attachment")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i32,
+        pub media_type: Option<MediaType>,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+#[sea_orm_macros::test]
+async fn insert_many_string_enum_not_set() -> Result<(), DbErr> {
+    use attachment::*;
+
+    let ctx = TestContext::new("insert_many_string_enum_not_set").await;
+    let db = &ctx.db;
+
+    db.get_schema_builder().register(Entity).apply(db).await?;
+
+    Entity::insert_many([
+        ActiveModel {
+            id: Set(1),
+            media_type: Set(Some(MediaType::Audio)),
+        },
+        ActiveModel {
+            id: Set(2),
+            media_type: NotSet,
+        },
+    ])
+    .exec(db)
+    .await?;
+
+    let rows = Entity::find().order_by_asc(Column::Id).all(db).await?;
+    assert_eq!(rows[0].media_type, Some(MediaType::Audio));
+    assert_eq!(rows[1].media_type, None);
 
     ctx.delete().await;
 

@@ -358,14 +358,16 @@ where
         for values in all_values {
             // since we've aligned the column set, this never panics
             query.values_panic(values.into_iter().enumerate().filter_map(|(i, v)| {
-                if columns[i].is_some() {
+                if let Some(col) = columns[i] {
                     // only if the column is used
                     if !matches!(v, SimpleExpr::Keyword(Keyword::Null)) {
                         // use the value expression
                         Some(v)
                     } else {
                         // use null as standin, which must be Some
-                        null_value[i].clone().map(SimpleExpr::Value)
+                        null_value[i]
+                            .clone()
+                            .map(|null| col.save_as(Expr::val(null)))
                     }
                 } else {
                     None
