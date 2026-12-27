@@ -256,6 +256,10 @@ pub struct EntitySyncArgs {
     /// Show proposed migration and stop; nothing is written.
     #[arg(long, default_value_t = false, conflicts_with_all = ["json", "name", "no_confirm"])]
     pub dry_run: bool,
+
+    /// `plan_hash` of reviewed `--json` plan; generation refused if plan changed since.
+    #[arg(long, value_name = "HASH", requires = "name")]
+    pub plan_hash: Option<String>,
 }
 
 #[derive(Subcommand, PartialEq, Eq, Debug)]
@@ -274,7 +278,8 @@ pub enum EntitySubcommands {
   2. For each question append [question.id, choice.id] to `answers` in answers.json
      (start from {"answers": []}) and rerun: answers can reveal new questions.
   3. To leave a change out, add its `operations[].key` to the array in excluded.json.
-  4. Review `operations` and `warnings`, then rerun with --name NAME to write the migration."#
+  4. Review `operations` and `warnings`, then rerun with --name NAME --plan-hash HASH
+     (`plan_hash` from step 1) to write the migration. Apply it with `sea-orm-cli migrate up`."#
     )]
     Sync(EntitySyncArgs),
 

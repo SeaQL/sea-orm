@@ -60,7 +60,6 @@ pub struct Planned {
     pub warnings: Vec<WarningView>,
     #[serde(skip_serializing)]
     pub stale_answers: Vec<Value>,
-    #[serde(skip_serializing)]
     pub plan_hash: String,
 }
 

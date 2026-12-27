@@ -150,7 +150,7 @@ fn sync_json(
         name,
         &decisions,
         &excluded,
-        &planned.plan_hash,
+        args.plan_hash.as_deref().unwrap_or(&planned.plan_hash),
         &args.migration_dir,
     )?;
     let mut v = tagged("generated")?;
@@ -271,7 +271,7 @@ fn sync(
             &name,
             &decisions,
             &excluded,
-            &planned.plan_hash,
+            args.plan_hash.as_deref().unwrap_or(&planned.plan_hash),
             &args.migration_dir,
         )
         .map(Some)
