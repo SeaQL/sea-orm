@@ -33,7 +33,6 @@ syn = { version = "2", default-features = false, features = [
     "parsing",
     "proc-macro",
     "derive",
-    "full",
     "printing",
     "extra-traits",
 ] }
@@ -49,7 +48,7 @@ serde = { version = "1.0", features = ["derive"] }
 [features]
 async           = []
 default         = ["derive"]
-derive          = ["bae"]
+derive          = ["bae", "syn/clone-impls", "syn/full"]
 entity-registry = []
 postgres-array  = []
 seaography      = ["proc-macro-crate"]
