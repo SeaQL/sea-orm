@@ -14,6 +14,9 @@ mod strum;
 
 mod raw_sql;
 
+#[cfg(feature = "derive")]
+mod test;
+
 #[proc_macro]
 pub fn raw_sql(input: TokenStream) -> TokenStream {
     match raw_sql::expand(input) {
@@ -1110,47 +1113,7 @@ pub fn derive_partial_model(input: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn test(_: TokenStream, input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as syn::ItemFn);
-
-    let ret = &input.sig.output;
-    let name = &input.sig.ident;
-    let body = &input.block;
-    let attrs = &input.attrs;
-
-    if cfg!(feature = "async") {
-        quote::quote! (
-            #[test]
-            #[cfg(any(
-                feature = "sqlx-mysql",
-                feature = "sqlx-sqlite",
-                feature = "sqlx-postgres",
-            ))]
-            #(#attrs)*
-            fn #name() #ret {
-                let _ = ::tracing_subscriber::fmt()
-                    .with_max_level(::tracing::Level::DEBUG)
-                    .with_test_writer()
-                    .try_init();
-                crate::block_on!(async { #body })
-            }
-        )
-        .into()
-    } else {
-        quote::quote! (
-            #[test]
-            #[cfg(any(
-                feature = "rusqlite",
-            ))]
-            #(#attrs)*
-            fn #name() #ret {
-                let _ = ::tracing_subscriber::fmt()
-                    .with_max_level(::tracing::Level::DEBUG)
-                    .with_test_writer()
-                    .try_init();
-                #body
-            }
-        )
-        .into()
-    }
+    test::TestFn(&input).to_token_stream().into()
 }
 
 /// Creates a new type that iterates of the variants of an enum.
