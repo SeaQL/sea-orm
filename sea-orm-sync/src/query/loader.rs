@@ -441,7 +441,6 @@ where
 {
     use itertools::Itertools;
 
-    let keys = keys.iter().unique();
     let (from_cols, to_cols) = resolve_column_pairs::<Model>(table, from, to)?;
 
     if from_cols.is_empty() || to_cols.is_empty() {
@@ -452,7 +451,39 @@ where
 
     let arity = from_cols.len();
 
+    // One array parameter keeps the SQL the same for any number of keys, and
+    // isn't subject to the bind parameter limit.
+    #[cfg(feature = "postgres-array")]
+    if let ([from_col], [to_col]) = (from_cols.as_slice(), to_cols.as_slice()) {
+        use crate::entity::column::{bind_array, bindable_array_type};
+        use sea_query::extension::postgres::PgFunc;
+
+        let array_type = keys
+            .iter()
+            .find_map(|key| match key {
+                ValueTuple::One(value) if value.is_some() => Some(value),
+                _ => None,
+            })
+            .and_then(|value| bindable_array_type(from_col, value));
+
+        if let Some(array_type) = array_type {
+            // NULL matches no row, and sea-query-sqlx 0.9.1 panics on it in an array
+            let values = keys
+                .iter()
+                .unique()
+                .filter_map(|key| match key {
+                    ValueTuple::One(value) => value.is_some().then(|| Ok(value.clone())),
+                    _ => Some(Err(arity_mismatch(arity, key))),
+                })
+                .collect::<Result<Vec<_>, DbErr>>()?;
+            let array = bind_array(from_col, array_type, values);
+            return Ok(Expr::col(to_col.clone()).eq(PgFunc::any(array)).into());
+        }
+    }
+
     let value_tuples = keys
+        .iter()
+        .unique()
         .map(|key| {
             let key_arity = key.arity();
             if arity != key_arity {
@@ -2457,10 +2488,14 @@ mod tests {
             assert_eq!(cake, &Some(cake_model(1)));
         }
         let logs = db.into_transaction_log();
-        let sql = format!("{:?}", logs[0]);
+        let stmt = &logs[0].statements()[0];
 
-        let values_count = sql.matches("$1").count();
-        assert_eq!(values_count, 1, "Duplicate values were not removed");
+        assert!(stmt.sql.ends_with("= ANY($1)"), "{}", stmt.sql);
+        assert_eq!(
+            stmt.values,
+            Some(sea_query::Values(vec![vec![1].into()])),
+            "Duplicate values were not removed"
+        );
     }
 
     #[test]
@@ -2492,10 +2527,95 @@ mod tests {
         );
 
         let logs = db.into_transaction_log();
-        let sql = format!("{:?}", logs[0]);
+        let stmt = &logs[0].statements()[0];
 
-        let values_count = sql.matches("$1").count() + sql.matches("$2").count();
-        assert_eq!(values_count, 2, "Duplicate values were not removed");
+        assert!(stmt.sql.ends_with("= ANY($1)"), "{}", stmt.sql);
+        assert_eq!(
+            stmt.values,
+            Some(sea_query::Values(vec![vec![1, 2].into()])),
+            "Duplicate values were not removed"
+        );
+    }
+
+    #[test]
+    fn test_prepare_condition_postgres() {
+        use super::prepare_condition;
+        use crate::{DbBackend, IntoIdentity, entity::prelude::*, tests_cfg::lunch_set};
+        use sea_query::{IntoIden, PostgresQueryBuilder, Query, Value, ValueTuple};
+
+        mod parent {
+            use crate as sea_orm;
+            use crate::entity::prelude::*;
+
+            #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+            #[sea_orm(table_name = "parent")]
+            pub struct Model {
+                #[sea_orm(primary_key)]
+                pub id: i32,
+                #[sea_orm(save_as = "citext")]
+                pub name: String,
+                #[sea_orm(column_type = "JsonBinary")]
+                pub tags: Vec<Json>,
+            }
+
+            #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+            pub enum Relation {}
+
+            impl ActiveModelBehavior for ActiveModel {}
+        }
+
+        fn sql<M: ModelTrait>(
+            from: <M::Entity as EntityTrait>::Column,
+            keys: impl IntoIterator<Item = Value>,
+        ) -> String {
+            let keys: Vec<_> = keys.into_iter().map(ValueTuple::One).collect();
+            let condition = prepare_condition::<M>(
+                &"child".into_iden(),
+                &from.into_identity(),
+                &"key".into_identity(),
+                &keys,
+                DbBackend::Postgres,
+            )
+            .unwrap();
+            let sql = Query::select()
+                .cond_where(condition)
+                .to_string(PostgresQueryBuilder);
+            sql.strip_prefix(r#"SELECT  WHERE "#).unwrap().to_owned()
+        }
+
+        use parent::{Column, Model};
+
+        assert_eq!(
+            sql::<Model>(Column::Id, [None, Some(1), None, Some(2)].map(Value::Int)),
+            r#""child"."key" = ANY(ARRAY [1,2])"#
+        );
+        assert_eq!(
+            sql::<Model>(Column::Name, ["a".into(), "b".into()]),
+            r#""child"."key" = ANY(CAST(ARRAY ['a','b'] AS citext[]))"#
+        );
+
+        // These keep the `IN` list
+        assert_eq!(
+            sql::<Model>(Column::Id, [Value::Int(None)]),
+            r#"("child"."key") IN ((NULL))"#
+        );
+        assert_eq!(
+            sql::<Model>(Column::Id, [vec![1, 2].into(), vec![3].into()]),
+            r#"("child"."key") IN ((ARRAY [1,2]), (ARRAY [3]))"#
+        );
+        assert_eq!(
+            sql::<Model>(Column::Tags, [vec![Json::from("a")].into()]),
+            r#"("child"."key") IN (('["a"]'))"#
+        );
+        assert_eq!(
+            sql::<lunch_set::Model>(lunch_set::Column::Tea, ["EverydayTea".into()]),
+            r#"("child"."key") IN ((CAST('EverydayTea' AS "tea")))"#
+        );
+        #[cfg(feature = "postgres-vector")]
+        assert_eq!(
+            sql::<Model>(Column::Id, [PgVector::from(vec![1.0]).into()]),
+            r#"("child"."key") IN (('[1]'))"#
+        );
     }
 
     #[test]
