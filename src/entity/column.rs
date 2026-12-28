@@ -440,8 +440,8 @@ pub trait ColumnTrait: IdenStatic + Iterable + FromStr {
         let values: Vec<Value> = v.into_iter().map(|v| v.into()).collect();
 
         if let Some(first) = values.first() {
-            let array = Value::Array(first.array_type(), Some(Box::new(values)));
-            Expr::col(self.as_column_ref()).eq(PgFunc::any(self.save_array_as(Expr::val(array))))
+            let array = bind_array(self, first.array_type(), values);
+            Expr::col(self.as_column_ref()).eq(PgFunc::any(array))
         } else {
             Expr::col(self.as_column_ref()).is_in(std::iter::empty::<V>())
         }
@@ -477,8 +477,8 @@ pub trait ColumnTrait: IdenStatic + Iterable + FromStr {
         let values: Vec<Value> = v.into_iter().map(|v| v.into()).collect();
 
         if let Some(first) = values.first() {
-            let array = Value::Array(first.array_type(), Some(Box::new(values)));
-            Expr::col(self.as_column_ref()).ne(PgFunc::all(self.save_array_as(Expr::val(array))))
+            let array = bind_array(self, first.array_type(), values);
+            Expr::col(self.as_column_ref()).ne(PgFunc::all(array))
         } else {
             Expr::col(self.as_column_ref()).is_not_in(std::iter::empty::<V>())
         }
@@ -647,6 +647,34 @@ pub(crate) fn save_enum_as(col: Expr, enum_name: DynIden, col_type: &ColumnType)
         _ => enum_name,
     };
     col.as_enum(type_name)
+}
+
+/// Bind `values` as one array parameter, cast by [`ColumnTrait::save_array_as`].
+#[cfg(feature = "postgres-array")]
+pub(crate) fn bind_array<C: ColumnTrait>(
+    col: &C,
+    array_type: sea_query::ArrayType,
+    values: Vec<Value>,
+) -> Expr {
+    let array = Value::Array(array_type, Some(Box::new(values)));
+    col.save_array_as(Expr::val(array))
+}
+
+/// Whether values of the same type as `value` can go through [`bind_array`].
+#[cfg(feature = "postgres-array")]
+pub(crate) fn can_bind_array<C: ColumnTrait>(col: &C, value: &Value) -> bool {
+    match value {
+        // `Value::array_type` returns the element type here, or panics for vectors
+        Value::Array(_, _) => false,
+        #[cfg(feature = "postgres-vector")]
+        Value::Vector(_) => false,
+        _ => {
+            // String-backed enums and custom `save_as` impls may have no array cast
+            let val = Expr::val(value.clone());
+            let array = Expr::val(Value::Array(value.array_type(), None));
+            col.save_as(val.clone()) == val || col.save_array_as(array.clone()) != array
+        }
+    }
 }
 
 pub(crate) fn cast_enum_as<F>(expr: Expr, col_def: &ColumnDef, f: F) -> Expr
