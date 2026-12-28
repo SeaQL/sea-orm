@@ -670,11 +670,11 @@ pub fn derive_active_model_behavior(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(DeriveActiveEnum, attributes(sea_orm))]
 pub fn derive_active_enum(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-
-    match derives::expand_derive_active_enum(input) {
-        Ok(ts) => ts.into(),
-        Err(e) => e.to_compile_error().into(),
+    match derives::DeriveActiveEnum::try_from(&input) {
+        Ok(active_enum) => active_enum.to_token_stream(),
+        Err(err) => err.to_compile_error(),
     }
+    .into()
 }
 
 /// Convert a query result into the corresponding Model.
