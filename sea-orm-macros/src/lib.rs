@@ -2,9 +2,11 @@ extern crate proc_macro;
 
 use proc_macro::TokenStream;
 
-#[cfg(feature = "derive")]
+#[cfg(any(feature = "derive", feature = "strum"))]
 use quote::ToTokens;
-use syn::{DeriveInput, Error, parse_macro_input};
+#[cfg(feature = "derive")]
+use syn::Error;
+use syn::{DeriveInput, parse_macro_input};
 
 #[cfg(feature = "derive")]
 mod derives;
@@ -1125,11 +1127,12 @@ pub fn test(_: TokenStream, input: TokenStream) -> TokenStream {
 #[cfg(feature = "strum")]
 #[proc_macro_derive(EnumIter, attributes(strum))]
 pub fn enum_iter(input: TokenStream) -> TokenStream {
-    let ast = parse_macro_input!(input as DeriveInput);
-
-    strum::enum_iter::enum_iter_inner(&ast)
-        .unwrap_or_else(Error::into_compile_error)
-        .into()
+    let input = parse_macro_input!(input as DeriveInput);
+    match strum::enum_iter::EnumIter::try_from(&input) {
+        Ok(iter) => iter.to_token_stream(),
+        Err(err) => err.to_compile_error(),
+    }
+    .into()
 }
 
 /// Implements traits for types that wrap a database value type.
