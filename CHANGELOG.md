@@ -128,6 +128,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
     | `DatabaseExecutor`                                                                       | `execute_raw`, `query_one_raw`, `query_all_raw`      |             16 |            16 |    N/A |          400 |         208 | -48.0% |
     | `DatabaseExecutor`                                                                       | `execute_unprepared`                                 |             16 |            16 |    N/A |          232 |         128 | -44.8% |
 
+- Improve the error message for unsupported backends in `raw_sql!` 
+
 ### Bug Fixes
 
 - Fix compilation failures with the `proxy` feature https://github.com/SeaQL/sea-orm/pull/3220
