@@ -1,4 +1,4 @@
-use super::case_style::{CaseStyle, CaseStyleHelpers};
+use super::case_style::CaseStyle;
 #[cfg(feature = "with-json")]
 use super::serde_attributes::SerdeMeta;
 use super::table_index::TableIndexAttr;
@@ -47,7 +47,7 @@ pub fn expand_derive_entity_model(
                 } else if meta.path.is_ident("model_ex") {
                     model_ex = true;
                 } else if meta.path.is_ident("rename_all") {
-                    rename_all = Some((&meta).try_into()?);
+                    rename_all = Some(meta.value()?.parse()?);
                 } else if meta.path.is_ident("index") {
                     let index = TableIndexAttr::parse(&meta)?;
                     index.check_unique_name(&table_indexes)?;
@@ -124,7 +124,7 @@ pub fn expand_derive_entity_model(
                     let mut extra = None;
                     let mut seaography_ignore = false;
                     let mut column_name = if let Some(case_style) = rename_all {
-                        Some(field_name.convert_case(Some(case_style)))
+                        Some(case_style.apply(&field_name.to_string()))
                     } else if original_field_name
                         != original_field_name.to_upper_camel_case().to_snake_case()
                     {

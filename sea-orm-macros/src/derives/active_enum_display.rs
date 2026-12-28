@@ -43,7 +43,7 @@ impl Display {
                     } else if meta.path.is_ident("display_value") {
                         display_value = meta.value()?.parse::<LitStr>()?.to_token_stream();
                     } else if meta.path.is_ident("rename") {
-                        CaseStyle::try_from(&meta)?;
+                        meta.value()?.parse::<CaseStyle>()?;
                     } else {
                         return Err(meta.error(format!(
                             "Unknown attribute parameter found: {:?}",
