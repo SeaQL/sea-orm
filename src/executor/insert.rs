@@ -379,7 +379,7 @@ where
         async move {
             if returning {
                 let mut rows = db.query_all(&self.query).await?;
-                let row = rows.pop().ok_or(DbErr::RecordNotInserted)?;
+                let row = returned_row(rows.pop())?;
                 let cols = PrimaryKey::<A>::iter()
                     .map(|col| col.to_string())
                     .collect::<Vec<_>>();
@@ -435,14 +435,31 @@ where
         C: ConnectionTrait + 'a,
     {
         let db_backend = db.get_database_backend();
-        let support_returning = db.support_returning();
-        let task = if support_returning {
+        if db.support_returning() {
             let returning = returning_all_columns::<A::Entity>(db_backend);
             self.query.returning(returning);
-            returning_one::<<A::Entity as EntityTrait>::Model, _, _>(self.query, db).left_future()
+            let task = returning_one::<<A::Entity as EntityTrait>::Model, _, _>(self.query, db);
+            #[cfg(not(feature = "sync"))]
+            {
+                FutureExt::map(task, |result| returned_row(result?)).left_future()
+            }
+            #[cfg(feature = "sync")]
+            returned_row(task?)
         } else {
             let find = move |insert_res: InsertResult<A>| {
-                <A::Entity as EntityTrait>::find_by_id(insert_res.last_insert_id).one(db)
+                let task =
+                    <A::Entity as EntityTrait>::find_by_id(insert_res.last_insert_id).one(db);
+                let convert = |result: Result<Option<<A::Entity as EntityTrait>::Model>, DbErr>| {
+                    result?.ok_or_else(|| {
+                        DbErr::RecordNotFound("Failed to find inserted item".to_owned())
+                    })
+                };
+                #[cfg(not(feature = "sync"))]
+                {
+                    FutureExt::map(task, convert)
+                }
+                #[cfg(feature = "sync")]
+                convert(task)
             };
             #[cfg(not(feature = "sync"))]
             {
@@ -450,22 +467,7 @@ where
             }
             #[cfg(feature = "sync")]
             self.exec(db).and_then(find)
-        };
-        let convert = move |result: Result<Option<<A::Entity as EntityTrait>::Model>, DbErr>| {
-            result?.ok_or_else(|| {
-                if support_returning {
-                    DbErr::RecordNotInserted
-                } else {
-                    DbErr::RecordNotFound("Failed to find inserted item".to_owned())
-                }
-            })
-        };
-        #[cfg(not(feature = "sync"))]
-        {
-            FutureExt::map(task, convert)
         }
-        #[cfg(feature = "sync")]
-        convert(task)
     }
 
     /// Execute an insert operation and return primary keys of inserted models
@@ -532,6 +534,10 @@ where
     }
 }
 
+fn returned_row<T>(row: Option<T>) -> Result<T, DbErr> {
+    row.ok_or(DbErr::RecordNotInserted)
+}
+
 fn returning_pk<A>(db_backend: DbBackend) -> ReturningClause
 where
     A: ActiveModelTrait,
@@ -540,4 +546,72 @@ where
         c.into_column()
             .select_as(c.into_column().into_returning_expr(db_backend))
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        DbBackend, DbErr, EntityTrait, MockDatabase, MockExecResult, Set, tests_cfg::cake,
+    };
+    use pretty_assertions::assert_eq;
+
+    fn cheese_cake() -> cake::ActiveModel {
+        cake::ActiveModel {
+            id: Set(1),
+            name: Set("Cheese Cake".to_owned()),
+        }
+    }
+
+    #[macro_rules_attribute::apply(smol_macros::test!)]
+    async fn insert_empty_returning() {
+        let db = MockDatabase::new(DbBackend::Postgres)
+            .append_query_results([Vec::<cake::Model>::new(), vec![]])
+            .into_connection();
+
+        assert_eq!(
+            cake::Entity::insert(cheese_cake())
+                .exec(&db)
+                .await
+                .map(|res| res.last_insert_id),
+            Err(DbErr::RecordNotInserted)
+        );
+        assert_eq!(
+            cake::Entity::insert(cheese_cake())
+                .exec_with_returning(&db)
+                .await,
+            Err(DbErr::RecordNotInserted)
+        );
+    }
+
+    #[macro_rules_attribute::apply(smol_macros::test!)]
+    async fn insert_without_returning_support() {
+        let db = MockDatabase::new(DbBackend::MySql)
+            .append_exec_results([
+                MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 0,
+                },
+                MockExecResult {
+                    last_insert_id: 1,
+                    rows_affected: 1,
+                },
+            ])
+            .append_query_results([Vec::<cake::Model>::new()])
+            .into_connection();
+
+        assert_eq!(
+            cake::Entity::insert(cheese_cake())
+                .exec_with_returning(&db)
+                .await,
+            Err(DbErr::RecordNotInserted)
+        );
+        assert_eq!(
+            cake::Entity::insert(cheese_cake())
+                .exec_with_returning(&db)
+                .await,
+            Err(DbErr::RecordNotFound(
+                "Failed to find inserted item".to_owned()
+            ))
+        );
+    }
 }
