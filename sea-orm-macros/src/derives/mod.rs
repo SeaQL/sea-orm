@@ -18,6 +18,7 @@ mod model;
 mod model_ex;
 mod partial_model;
 mod primary_key;
+#[cfg(feature = "seaography")]
 mod related_entity;
 mod relation;
 #[cfg(feature = "with-json")]
@@ -46,7 +47,8 @@ pub use model::*;
 pub use model_ex::*;
 pub(crate) use partial_model::DerivePartialModel;
 pub(crate) use primary_key::DerivePrimaryKey;
-pub use related_entity::*;
+#[cfg(feature = "seaography")]
+pub(crate) use related_entity::DeriveRelatedEntity;
 pub(crate) use relation::DeriveRelation;
 pub use try_getable_from_json::*;
 pub use typed_column::*;

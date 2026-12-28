@@ -824,10 +824,20 @@ pub fn derive_relation(input: TokenStream) -> TokenStream {
 #[cfg(feature = "derive")]
 #[proc_macro_derive(DeriveRelatedEntity, attributes(sea_orm))]
 pub fn derive_related_entity(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    derives::expand_derive_related_entity(input)
-        .unwrap_or_else(Error::into_compile_error)
+    #[cfg(feature = "seaography")]
+    {
+        let input = parse_macro_input!(input as DeriveInput);
+        match derives::DeriveRelatedEntity::try_from(&input) {
+            Ok(related_entity) => related_entity.to_token_stream(),
+            Err(err) => err.to_compile_error(),
+        }
         .into()
+    }
+    #[cfg(not(feature = "seaography"))]
+    {
+        let _ = input;
+        TokenStream::new()
+    }
 }
 
 /// The DeriveMigrationName derive macro will implement `sea_orm_migration::MigrationName` for a migration.
