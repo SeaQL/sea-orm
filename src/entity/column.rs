@@ -660,19 +660,25 @@ pub(crate) fn bind_array<C: ColumnTrait>(
     col.save_array_as(Expr::val(array))
 }
 
-/// Whether values of the same type as `value` can go through [`bind_array`].
+/// The element type to pass to [`bind_array`] for values of the same type as `value`,
+/// or `None` if they can't be bound as an array.
 #[cfg(feature = "postgres-array")]
-pub(crate) fn can_bind_array<C: ColumnTrait>(col: &C, value: &Value) -> bool {
+pub(crate) fn can_bind_array<C: ColumnTrait>(
+    col: &C,
+    value: &Value,
+) -> Option<sea_query::ArrayType> {
     match value {
         // `Value::array_type` returns the element type here, or panics for vectors
-        Value::Array(_, _) => false,
+        Value::Array(_, _) => None,
         #[cfg(feature = "postgres-vector")]
-        Value::Vector(_) => false,
+        Value::Vector(_) => None,
         _ => {
             // String-backed enums and custom `save_as` impls may have no array cast
+            let array_type = value.array_type();
             let val = Expr::val(value.clone());
-            let array = Expr::val(Value::Array(value.array_type(), None));
-            col.save_as(val.clone()) == val || col.save_array_as(array.clone()) != array
+            let array = Expr::val(Value::Array(array_type.clone(), None));
+            (col.save_as(val.clone()) == val || col.save_array_as(array.clone()) != array)
+                .then_some(array_type)
         }
     }
 }

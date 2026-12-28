@@ -473,7 +473,6 @@ where
 {
     use itertools::Itertools;
 
-    let keys = keys.iter().unique();
     let (from_cols, to_cols) = resolve_column_pairs::<Model>(table, from, to)?;
 
     if from_cols.is_empty() || to_cols.is_empty() {
@@ -491,27 +490,32 @@ where
         use crate::entity::column::{bind_array, can_bind_array};
         use sea_query::extension::postgres::PgFunc;
 
-        let first = keys.clone().find_map(|key| match key {
-            ValueTuple::One(value) if value.is_some() => Some(value),
-            _ => None,
-        });
+        let array_type = keys
+            .iter()
+            .find_map(|key| match key {
+                ValueTuple::One(value) if value.is_some() => Some(value),
+                _ => None,
+            })
+            .and_then(|value| can_bind_array(from_col, value));
 
-        if let Some(first) = first
-            && can_bind_array(from_col, first)
-        {
+        if let Some(array_type) = array_type {
             // NULL matches no row, and sea-query-sqlx 0.9.1 panics on it in an array
             let values = keys
+                .iter()
+                .unique()
                 .filter_map(|key| match key {
                     ValueTuple::One(value) => value.is_some().then(|| Ok(value.clone())),
                     _ => Some(Err(arity_mismatch(arity, key))),
                 })
                 .collect::<Result<Vec<_>, DbErr>>()?;
-            let array = bind_array(from_col, first.array_type(), values);
+            let array = bind_array(from_col, array_type, values);
             return Ok(Expr::col(to_col.clone()).eq(PgFunc::any(array)).into());
         }
     }
 
     let value_tuples = keys
+        .iter()
+        .unique()
         .map(|key| {
             let key_arity = key.arity();
             if arity != key_arity {
