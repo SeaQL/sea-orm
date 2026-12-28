@@ -34,7 +34,7 @@ mod value_type_match;
 pub(crate) use active_enum::DeriveActiveEnum;
 pub(crate) use active_enum_display::Display;
 pub(crate) use active_model::DeriveActiveModel;
-pub use active_model_behavior::*;
+pub(crate) use active_model_behavior::DeriveActiveModelBehavior;
 pub(crate) use active_model_ex::DeriveActiveModelEx;
 pub(crate) use arrow_schema::DeriveArrowSchema;
 pub(crate) use column::DeriveColumn;
