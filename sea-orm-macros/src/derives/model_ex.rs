@@ -5,8 +5,7 @@ use super::entity_loader::{
     EntityLoaderField, EntityLoaderFieldKind, EntityLoaderSchema, expand_entity_loader,
 };
 use super::util::{
-    CardinalityKind, CompoundKind, CompoundType, Junction, RelationColumns, combine_error,
-    is_self_entity,
+    CompoundKind, CompoundType, Junction, RelationColumns, combine_error, is_self_entity,
 };
 use super::{ModelSchema, expand_typed_column, model::ModelTraitImpl};
 use heck::ToUpperCamelCase;
@@ -14,157 +13,9 @@ use proc_macro2::{Ident, Span, TokenStream};
 use quote::{format_ident, quote};
 use std::collections::{BTreeMap, HashMap};
 use syn::{
-    Attribute, Data, Expr, Field, Fields, ItemStruct, Lit, LitStr, Meta, Type, TypePath,
-    parse_quote, punctuated::Punctuated, token::Comma,
+    Attribute, Data, Field, Fields, Lit, LitStr, Type, TypePath, punctuated::Punctuated,
+    token::Comma,
 };
-
-pub fn expand_sea_orm_model(input: ItemStruct, compact: bool) -> syn::Result<TokenStream> {
-    let model = input.ident;
-    let vis = input.vis;
-    let mut all_fields = input.fields;
-
-    let mut model_attrs: Vec<Attribute> = Vec::new();
-    let mut inherited_model_ex_attrs: Vec<Attribute> = Vec::new();
-    let mut model_ex_attrs: Vec<Attribute> = Vec::new();
-    let mut has_arrow_schema = false;
-
-    for attr in input.attrs {
-        if !attr.path().is_ident("sea_orm") {
-            model_attrs.push(attr.clone());
-            inherited_model_ex_attrs.push(attr);
-            continue;
-        }
-
-        let mut other_attrs = Punctuated::<Meta, Comma>::new();
-
-        attr.parse_nested_meta(|meta| {
-            let is_model = meta.path.is_ident("model_attrs");
-            let is_model_ex = meta.path.is_ident("model_ex_attrs");
-
-            if is_model || is_model_ex {
-                let content;
-                syn::parenthesized!(content in meta.input);
-                use syn::parse::Parse;
-                let nested_metas = content.parse_terminated(Meta::parse, Comma)?;
-                for m in nested_metas {
-                    let new_attr: Attribute = parse_quote!( #[#m] );
-                    if is_model {
-                        model_attrs.push(new_attr);
-                    } else {
-                        model_ex_attrs.push(new_attr);
-                    }
-                }
-            } else if meta.path.is_ident("arrow_schema") {
-                has_arrow_schema = true;
-            } else {
-                let path = &meta.path;
-                if meta.input.peek(syn::Token![=]) {
-                    let value: Expr = meta.value()?.parse()?;
-                    other_attrs.push(parse_quote!( #path = #value ));
-                } else if meta.input.is_empty() || meta.input.peek(Comma) {
-                    other_attrs.push(parse_quote!( #path ));
-                } else {
-                    let content;
-                    syn::parenthesized!(content in meta.input);
-                    let tokens: TokenStream = content.parse()?;
-                    other_attrs.push(parse_quote!( #path(#tokens) ));
-                }
-            }
-            Ok(())
-        })?;
-
-        if !other_attrs.is_empty() {
-            let attr: Attribute = parse_quote!( #[sea_orm(#other_attrs)] );
-            model_attrs.push(attr.clone());
-            inherited_model_ex_attrs.push(attr);
-        }
-    }
-
-    if has_arrow_schema {
-        model_attrs.push(parse_quote!(#[derive(DeriveArrowSchema)]));
-    }
-
-    let model_ex = format_ident!("{model}Ex");
-
-    for attr in &mut inherited_model_ex_attrs {
-        if !attr.path().is_ident("derive") {
-            continue;
-        }
-
-        let Meta::List(list) = &mut attr.meta else {
-            continue;
-        };
-
-        let mut new_list: Punctuated<_, Comma> = Punctuated::new();
-
-        list.parse_nested_meta(|meta| {
-            if meta.path.is_ident("Eq") {
-                // Nested relations may contain non-`Eq` fields, so `Eq` cannot be forwarded safely.
-            } else if meta.path.is_ident("DeriveEntityModel") {
-                // ModelEx uses its own derive macros.
-                new_list.push(parse_quote!(DeriveModelEx));
-                new_list.push(parse_quote!(DeriveActiveModelEx));
-            } else {
-                new_list.push(meta.path);
-            }
-
-            Ok(())
-        })?;
-
-        *attr = parse_quote!(#[derive( #new_list )]);
-    }
-
-    let compact_model = if compact {
-        quote!(#[sea_orm(compact_model)])
-    } else {
-        quote!()
-    };
-
-    let mut model_fields = Vec::new();
-
-    for field in &mut all_fields {
-        if let Type::Path(type_path) = &field.ty
-            && let Some(compound) = CompoundType::from_type(type_path)?
-        {
-            match compound.kind {
-                CompoundKind::BelongsTo(cardinality) => {
-                    let entity_type = &compound.entity;
-                    field.ty = match cardinality {
-                        CardinalityKind::Required => parse_quote!(BelongsTo<#entity_type>),
-                        CardinalityKind::Optional => parse_quote!(BelongsTo<Option<#entity_type>>),
-                    };
-                }
-                CompoundKind::HasOne => {
-                    let entity_type = &compound.entity;
-                    field.ty = parse_quote!(HasOne<#entity_type>);
-                }
-                CompoundKind::HasMany => {
-                    let entity_type = &compound.entity;
-                    field.ty = parse_quote!(HasMany<#entity_type>);
-                }
-            }
-        } else {
-            model_fields.push(field);
-        }
-    }
-
-    Ok(quote! {
-        #(#model_attrs)*
-        #[sea_orm(model_ex)]
-        #vis struct #model {
-            #(#model_fields),*
-        }
-
-        #(#inherited_model_ex_attrs)*
-        #(#model_ex_attrs)*
-        #compact_model
-        #[allow(
-            clippy::derive_partial_eq_without_eq,
-            reason = "Nested relations may contain non-`Eq` fields, so `ModelEx` does not inherit `Eq`"
-        )]
-        #vis struct #model_ex #all_fields
-    })
-}
 
 struct ScalarField<'a> {
     ty: &'a Type,

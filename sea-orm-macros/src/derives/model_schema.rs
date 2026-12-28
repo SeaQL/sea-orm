@@ -1,13 +1,14 @@
 use super::{
     attributes::define_attrs,
     case_style::CaseStyle,
+    relation_field::RelationField,
     table_index::TableIndexAttr,
-    util::{CompoundType, escape_rust_keyword, parse_ident},
+    util::{escape_rust_keyword, parse_ident},
 };
 use heck::ToUpperCamelCase;
 use proc_macro2::Ident;
 use syn::{
-    Data, DataStruct, DeriveInput, Field, Fields, Lit, LitBool, LitInt, LitStr, Type, Visibility,
+    Data, DataStruct, DeriveInput, Field, Fields, Lit, LitBool, LitInt, LitStr, Visibility,
     ext::IdentExt,
 };
 
@@ -53,9 +54,7 @@ impl<'a> TryFrom<&'a Field> for ModelField<'a> {
     type Error = syn::Error;
 
     fn try_from(field: &'a Field) -> syn::Result<Self> {
-        if let Type::Path(path) = &field.ty
-            && CompoundType::matches_type(path)
-        {
+        if RelationField::is_relation_type(&field.ty) {
             return Ok(Self {
                 original: field,
                 ident: field
