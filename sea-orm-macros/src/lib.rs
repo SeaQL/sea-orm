@@ -787,9 +787,11 @@ pub fn derive_from_query_result(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(DeriveRelation, attributes(sea_orm))]
 pub fn derive_relation(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    derives::expand_derive_relation(input)
-        .unwrap_or_else(Error::into_compile_error)
-        .into()
+    match derives::DeriveRelation::try_from(&input) {
+        Ok(relation) => relation.to_token_stream(),
+        Err(err) => err.to_compile_error(),
+    }
+    .into()
 }
 
 /// The DeriveRelatedEntity derive macro will implement seaography::RelationBuilder for RelatedEntity enumeration.

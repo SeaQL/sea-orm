@@ -352,27 +352,6 @@ pub mod derive_attr {
     }
 }
 
-pub mod relation_attr {
-    use bae::FromAttributes;
-
-    /// Attributes for Relation enum
-    #[derive(Default, FromAttributes)]
-    pub struct SeaOrm {
-        pub belongs_to: Option<syn::Lit>,
-        pub has_one: Option<syn::Lit>,
-        pub has_many: Option<syn::Lit>,
-        pub via_rel: Option<syn::Lit>,
-        pub on_update: Option<syn::Lit>,
-        pub on_delete: Option<syn::Lit>,
-        pub on_condition: Option<syn::Lit>,
-        pub from: Option<syn::Lit>,
-        pub to: Option<syn::Lit>,
-        pub fk_name: Option<syn::Lit>,
-        pub skip_fk: Option<()>,
-        pub condition_type: Option<syn::Lit>,
-    }
-}
-
 pub mod compound_attr {
     use bae::FromAttributes;
 

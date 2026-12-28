@@ -47,7 +47,7 @@ pub use model_ex::*;
 pub(crate) use partial_model::DerivePartialModel;
 pub(crate) use primary_key::DerivePrimaryKey;
 pub use related_entity::*;
-pub use relation::*;
+pub(crate) use relation::DeriveRelation;
 pub use try_getable_from_json::*;
 pub use typed_column::*;
 pub(crate) use value_type::DeriveValueType;

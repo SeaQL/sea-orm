@@ -1,248 +1,329 @@
-use proc_macro2::TokenStream;
-use quote::{format_ident, quote, quote_spanned};
+use super::attributes::{AttrError, define_attrs, parse_attr_value, parse_optional_attr};
+use proc_macro2::{Ident, Span, TokenStream};
+use quote::{ToTokens, quote};
+use syn::{Data, DeriveInput, Expr, ExprPath, LitStr, Variant, parse::ParseStream};
 
-use super::attributes::{derive_attr, relation_attr};
-
-enum Error {
-    InputNotEnum,
-    Syn(syn::Error),
+define_attrs! { sea_orm =>
+    struct RelationAttrs {
+        entity: Ident = Entity,
+    }
 }
 
-struct DeriveRelation {
-    entity_ident: syn::Ident,
-    ident: syn::Ident,
-    variants: syn::punctuated::Punctuated<syn::Variant, syn::token::Comma>,
+enum ViaRelation {
+    Module(Expr),
+    Entity(Expr),
 }
 
-impl DeriveRelation {
-    fn new(input: syn::DeriveInput) -> Result<Self, Error> {
-        let variants = match input.data {
-            syn::Data::Enum(syn::DataEnum { variants, .. }) => variants,
-            _ => return Err(Error::InputNotEnum),
+define_attrs! {
+    #[error(relation_attr_error)]
+    enum RelationKind {
+        #[attr(belongs_to, parse = parse_belongs_to)]
+        BelongsTo { target: Expr, span: Span },
+        #[attr(has_one, parse = parse_has_one)]
+        HasOne(Expr),
+        #[attr(has_many, parse = parse_has_many)]
+        HasMany(Expr),
+        HasManyVia { target: ExprPath, via_rel: ViaRelation },
+    }
+}
+
+impl RelationKind {
+    fn with_via_rel(self, via_rel: &LitStr) -> syn::Result<Self> {
+        let Self::HasMany(target) = self else {
+            return Ok(self);
+        };
+        let Expr::Path(target) = target else {
+            return Err(syn::Error::new_spanned(
+                target,
+                "with `via_rel`, set `has_many` to an entity path such as \"super::post::Entity\"",
+            ));
+        };
+        let via_rel = parse_attr_value("via_rel", via_rel)?;
+        let via_rel = if target
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "Entity")
+        {
+            ViaRelation::Module(via_rel)
+        } else {
+            ViaRelation::Entity(via_rel)
+        };
+        Ok(Self::HasManyVia { target, via_rel })
+    }
+}
+
+impl ToTokens for RelationKind {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        tokens.extend(match self {
+            Self::BelongsTo { target, .. } => quote!(belongs_to(#target)),
+            Self::HasOne(target) => quote!(has_one(#target)),
+            Self::HasMany(target) => quote!(has_many(#target)),
+            Self::HasManyVia { target, via_rel } => {
+                let via = match via_rel {
+                    ViaRelation::Entity(expr) => quote!(#target::#expr),
+                    ViaRelation::Module(expr) if target.qself.is_some() => {
+                        let mut module = target.clone();
+                        module.path.segments.pop();
+                        quote!(#module #expr)
+                    }
+                    ViaRelation::Module(expr) => {
+                        let leading_colon = &target.path.leading_colon;
+                        let segments = &target.path.segments;
+                        let module = segments.iter().take(segments.len() - 1);
+                        quote!(#leading_colon #(#module::)* #expr)
+                    }
+                };
+                quote!(has_many_via(#target, #via))
+            }
+        });
+    }
+}
+
+fn relation_attr_error(key: &Ident, error: AttrError) -> syn::Error {
+    let message = match error {
+        AttrError::Unknown => format!(
+            "unknown relation attribute `{key}`. Use `belongs_to`, `has_one`, or `has_many` to specify the relation"
+        ),
+        AttrError::Duplicate => format!("duplicate `{key}` attribute. Specify it only once"),
+        AttrError::Conflict { previous } => {
+            format!("`{key}` conflicts with `{previous}`. Specify only one relation per variant")
+        }
+    };
+    syn::Error::new(key.span(), message)
+}
+
+fn parse_target(key: &Ident, input: ParseStream<'_>) -> syn::Result<Expr> {
+    let target = input
+        .parse::<LitStr>()
+        .map_err(|err| syn::Error::new(err.span(), format!("invalid `{key}` target: {err}")))?;
+    parse_attr_value(key, &target)
+}
+
+fn parse_belongs_to(key: &Ident, input: ParseStream<'_>) -> syn::Result<RelationKind> {
+    Ok(RelationKind::BelongsTo {
+        target: parse_target(key, input)?,
+        span: key.span(),
+    })
+}
+
+fn parse_has_one(key: &Ident, input: ParseStream<'_>) -> syn::Result<RelationKind> {
+    parse_target(key, input).map(RelationKind::HasOne)
+}
+
+fn parse_has_many(key: &Ident, input: ParseStream<'_>) -> syn::Result<RelationKind> {
+    parse_target(key, input).map(RelationKind::HasMany)
+}
+
+define_attrs! { sea_orm =>
+    struct RelationVariantAttrs {
+        #[flatten]
+        kind: Option<RelationKind>,
+        via_rel: Option<LitStr>,
+        from: Option<LitStr>,
+        to: Option<LitStr>,
+        on_update: Option<LitStr>,
+        on_delete: Option<LitStr>,
+        on_condition: Option<LitStr>,
+        fk_name: Option<LitStr>,
+        skip_fk: bool,
+        condition_type: Option<LitStr>,
+    }
+}
+
+struct RelationVariant<'a> {
+    ident: &'a Ident,
+    kind: RelationKind,
+    from: Option<Expr>,
+    to: Option<Expr>,
+    on_update: Option<Ident>,
+    on_delete: Option<Ident>,
+    on_condition: Option<Expr>,
+    fk_name: Option<LitStr>,
+    skip_fk: bool,
+    condition_type: Option<Ident>,
+}
+
+impl<'a> TryFrom<&'a Variant> for RelationVariant<'a> {
+    type Error = syn::Error;
+
+    fn try_from(variant: &'a Variant) -> syn::Result<Self> {
+        let ident = &variant.ident;
+        let attrs = RelationVariantAttrs::try_from(variant.attrs.as_slice())?;
+        let Some(kind) = attrs.kind else {
+            return Err(syn::Error::new(
+                ident.span(),
+                "specify `belongs_to`, `has_one`, or `has_many` in `#[sea_orm(...)]` on this variant",
+            ));
         };
 
-        let sea_attr = derive_attr::SeaOrm::try_from_attributes(&input.attrs)
-            .map_err(Error::Syn)?
-            .unwrap_or_default();
-
-        let ident = input.ident;
-        let entity_ident = sea_attr.entity.unwrap_or_else(|| format_ident!("Entity"));
-
-        Ok(DeriveRelation {
-            entity_ident,
-            ident,
-            variants,
-        })
-    }
-
-    fn expand(&self) -> syn::Result<TokenStream> {
-        let expanded_impl_relation_trait = self.impl_relation_trait()?;
-
-        Ok(expanded_impl_relation_trait)
-    }
-
-    fn impl_relation_trait(&self) -> syn::Result<TokenStream> {
-        let ident = &self.ident;
-        let entity_ident = &self.entity_ident;
-        let no_relation_def_msg = format!("No RelationDef for {ident}");
-
-        fn lit_str(lit: &syn::Lit) -> syn::Result<String> {
-            match lit {
-                syn::Lit::Str(lit_str) => Ok(lit_str.value()),
-                _ => Err(syn::Error::new_spanned(lit, "attribute must be a string")),
+        if let RelationKind::BelongsTo { span, .. } = &kind {
+            let missing = |columns: &str| {
+                syn::Error::new(
+                    *span,
+                    format!(
+                        "`belongs_to` requires {columns}. Specify the source column in `from` and the target column in `to`"
+                    ),
+                )
+            };
+            match (&attrs.from, &attrs.to) {
+                (None, None) => return Err(missing("`from` and `to`")),
+                (None, _) => return Err(missing("`from`")),
+                (_, None) => return Err(missing("`to`")),
+                _ => {}
             }
         }
 
-        fn parse_lit_str(lit: &syn::Lit) -> syn::Result<TokenStream> {
-            lit_str(lit)?
-                .parse()
-                .map_err(|_| syn::Error::new_spanned(lit, "attribute not valid"))
-        }
+        let kind = if let Some(via_rel) = &attrs.via_rel {
+            kind.with_via_rel(via_rel)?
+        } else {
+            kind
+        };
 
-        let variant_relation_defs: Vec<TokenStream> = self
+        let condition_type = if let Some(lit) = attrs.condition_type {
+            let value = lit.value();
+            let name = if value.eq_ignore_ascii_case("all") {
+                "All"
+            } else if value.eq_ignore_ascii_case("any") {
+                "Any"
+            } else {
+                return Err(syn::Error::new_spanned(
+                    lit,
+                    "`condition_type` must be \"all\" or \"any\"",
+                ));
+            };
+            Some(Ident::new(name, lit.span()))
+        } else {
+            None
+        };
+
+        Ok(Self {
+            ident,
+            kind,
+            from: parse_optional_attr("from", attrs.from.as_ref())?,
+            to: parse_optional_attr("to", attrs.to.as_ref())?,
+            on_update: parse_optional_attr("on_update", attrs.on_update.as_ref())?,
+            on_delete: parse_optional_attr("on_delete", attrs.on_delete.as_ref())?,
+            on_condition: parse_optional_attr("on_condition", attrs.on_condition.as_ref())?,
+            fk_name: attrs.fk_name,
+            skip_fk: attrs.skip_fk,
+            condition_type,
+        })
+    }
+}
+
+impl ToTokens for RelationVariant<'_> {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        let relation = &self.kind;
+        let from = self.from.iter();
+        let to = self.to.iter();
+        let on_update = self.on_update.iter();
+        let on_delete = self.on_delete.iter();
+        let on_condition = self.on_condition.iter();
+        let fk_name = self.fk_name.iter();
+        let skip_fk = self.skip_fk.then(|| quote!(.skip_fk()));
+        let condition_type = self.condition_type.iter();
+
+        tokens.extend(quote! {
+            #relation
+                #(.from(#from))*
+                #(.to(#to))*
+                #(.on_update(sea_orm::prelude::ForeignKeyAction::#on_update))*
+                #(.on_delete(sea_orm::prelude::ForeignKeyAction::#on_delete))*
+                #(.on_condition(|_, _| sea_orm::sea_query::IntoCondition::into_condition(#on_condition)))*
+                #(.fk_name(#fk_name))*
+                #skip_fk
+                #(.condition_type(sea_orm::sea_query::ConditionType::#condition_type))*
+                .into()
+        });
+    }
+}
+
+pub(crate) struct DeriveRelation<'a> {
+    ident: &'a Ident,
+    entity: Ident,
+    variants: Vec<RelationVariant<'a>>,
+}
+
+impl<'a> TryFrom<&'a DeriveInput> for DeriveRelation<'a> {
+    type Error = syn::Error;
+
+    fn try_from(input: &'a DeriveInput) -> syn::Result<Self> {
+        let Data::Enum(data) = &input.data else {
+            return Err(syn::Error::new(
+                input.ident.span(),
+                "`DeriveRelation` requires an enum with one variant per relation",
+            ));
+        };
+        let attrs = RelationAttrs::try_from(input.attrs.as_slice())?;
+        let variants = data
             .variants
             .iter()
-            .map(|variant| {
-                let variant_ident = &variant.ident;
-                let attr = relation_attr::SeaOrm::from_attributes(&variant.attrs)?;
-                let mut relation_type = quote! { error };
-                let related_to = if attr.belongs_to.is_some() {
-                    relation_type = quote! { belongs_to };
-                    attr.belongs_to
-                        .as_ref()
-                        .map(parse_lit_str)
-                        .ok_or_else(|| {
-                            syn::Error::new_spanned(variant, "Missing value for 'belongs_to'")
-                        })
-                } else if attr.has_one.is_some() {
-                    relation_type = quote! { has_one };
-                    attr.has_one
-                        .as_ref()
-                        .map(parse_lit_str)
-                        .ok_or_else(|| {
-                            syn::Error::new_spanned(variant, "Missing value for 'has_one'")
-                        })
-                } else if attr.has_many.is_some() {
-                    relation_type = quote! { has_many };
-                    attr.has_many
-                        .as_ref()
-                        .map(parse_lit_str)
-                        .ok_or_else(|| {
-                            syn::Error::new_spanned(variant, "Missing value for 'has_many'")
-                        })
-                } else {
-                    Err(syn::Error::new_spanned(
-                        variant,
-                        "Missing one of 'has_one', 'has_many' or 'belongs_to'",
-                    ))
-                }??;
+            .map(RelationVariant::try_from)
+            .collect::<syn::Result<_>>()?;
+        Ok(Self {
+            ident: &input.ident,
+            entity: attrs.entity,
+            variants,
+        })
+    }
+}
 
-                let mut result = if let (Some(has_many), Some(via)) = (&attr.has_many, &attr.via_rel) {
-                    let has_many = lit_str(has_many)?;
-                    let via: TokenStream = if has_many == "Entity" {
-                        lit_str(via)?
-                    } else {
-                        format!("{}::{}", has_many.trim_end_matches("::Entity"), lit_str(via)?)
-                    }.parse().unwrap();
-                    quote!(
-                        Self::#variant_ident => #entity_ident::has_many_via(#related_to, #via)
-                    )
-                } else {
-                    quote!(
-                        Self::#variant_ident => #entity_ident::#relation_type(#related_to)
-                    )
-                };
+impl ToTokens for DeriveRelation<'_> {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        let Self {
+            ident,
+            entity,
+            variants,
+        } = self;
+        let no_relation_def_msg = format!("No RelationDef for {ident}");
+        let arms = variants.iter().map(|variant| {
+            let name = variant.ident;
+            quote!(Self::#name => #entity::#variant,)
+        });
 
-                if attr.from.is_some() {
-                    let from =
-                        attr.from
-                            .as_ref()
-                            .map(parse_lit_str)
-                            .ok_or_else(|| {
-                                syn::Error::new_spanned(variant, "Missing value for 'from'")
-                            })??;
-                    result = quote! { #result.from(#from) };
-                } else if attr.belongs_to.is_some() {
-                    return Err(syn::Error::new_spanned(variant, "Missing attribute 'from'"));
-                }
-
-                if attr.to.is_some() {
-                    let to = attr
-                        .to
-                        .as_ref()
-                        .map(parse_lit_str)
-                        .ok_or_else(|| {
-                            syn::Error::new_spanned(variant, "Missing value for 'to'")
-                        })??;
-                    result = quote! { #result.to(#to) };
-                } else if attr.belongs_to.is_some() {
-                    return Err(syn::Error::new_spanned(variant, "Missing attribute 'to'"));
-                }
-
-                if attr.on_update.is_some() {
-                    let on_update = attr
-                        .on_update
-                        .as_ref()
-                        .map(parse_lit_str)
-                        .ok_or_else(|| {
-                            syn::Error::new_spanned(variant, "Missing value for 'on_update'")
-                        })??;
-                    result = quote! { #result.on_update(sea_orm::prelude::ForeignKeyAction::#on_update) };
-                }
-
-                if attr.on_delete.is_some() {
-                    let on_delete = attr
-                        .on_delete
-                        .as_ref()
-                        .map(parse_lit_str)
-                        .ok_or_else(|| {
-                            syn::Error::new_spanned(variant, "Missing value for 'on_delete'")
-                        })??;
-                    result = quote! { #result.on_delete(sea_orm::prelude::ForeignKeyAction::#on_delete) };
-                }
-
-                if attr.on_condition.is_some() {
-                    let on_condition = attr
-                        .on_condition
-                        .as_ref()
-                        .map(parse_lit_str)
-                        .ok_or_else(|| {
-                            syn::Error::new_spanned(variant, "Missing value for 'on_condition'")
-                        })??;
-                    result = quote! { #result.on_condition(|_, _| sea_orm::sea_query::IntoCondition::into_condition(#on_condition)) };
-                }
-
-                if attr.fk_name.is_some() {
-                    let fk_name = attr
-                        .fk_name
-                        .as_ref()
-                        .map(|lit| {
-                            match lit {
-                                syn::Lit::Str(lit_str) => Ok(lit_str.value()),
-                                _ => Err(syn::Error::new_spanned(lit, "attribute must be a string")),
-                            }
-                        })
-                        .ok_or_else(|| {
-                            syn::Error::new_spanned(variant, "Missing value for 'fk_name'")
-                        })??;
-                    result = quote! { #result.fk_name(#fk_name) };
-                }
-
-                if attr.skip_fk.is_some() {
-                    result = quote! { #result.skip_fk() };
-                }
-
-                if attr.condition_type.is_some() {
-                    let condition_type = attr
-                        .condition_type
-                        .as_ref()
-                        .map(|lit| {
-                            match lit {
-                                syn::Lit::Str(lit_str) => {
-                                    match lit_str.value().to_ascii_lowercase().as_str() {
-                                        "all" => Ok(quote!( sea_orm::sea_query::ConditionType::All )),
-                                        "any" => Ok(quote!( sea_orm::sea_query::ConditionType::Any )),
-                                        _ => Err(syn::Error::new_spanned(lit, "Condition type must be one of `all` or `any`")),
-                                    }
-                                },
-                                _ => Err(syn::Error::new_spanned(lit, "attribute must be a string")),
-                            }
-                        })
-                        .ok_or_else(|| {
-                            syn::Error::new_spanned(variant, "Missing value for 'condition_type'")
-                        })??;
-                    result = quote! { #result.condition_type(#condition_type) };
-                }
-
-                result = quote! { #result.into() };
-
-                Result::<_, syn::Error>::Ok(result)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
-        Ok(quote!(
+        tokens.extend(quote! {
             #[automatically_derived]
             impl sea_orm::entity::RelationTrait for #ident {
                 fn def(&self) -> sea_orm::entity::RelationDef {
                     match self {
-                        #( #variant_relation_defs, )*
+                        #(#arms)*
                         _ => panic!(#no_relation_def_msg)
                     }
                 }
             }
-        ))
+        });
     }
 }
 
-/// Method to derive a Relation
-pub fn expand_derive_relation(input: syn::DeriveInput) -> syn::Result<TokenStream> {
-    let ident_span = input.ident.span();
-
-    match DeriveRelation::new(input) {
-        Ok(model) => model.expand(),
-        Err(Error::InputNotEnum) => Ok(quote_spanned! {
-            ident_span => compile_error!("you can only derive DeriveRelation on enums");
-        }),
-        Err(Error::Syn(err)) => Err(err),
+#[test]
+fn via_rel_replaces_only_a_trailing_entity_ident() {
+    for (target, expected) in [
+        (
+            "::store::post::Entity",
+            quote!(has_many_via(
+                ::store::post::Entity,
+                ::store::post::Relation::Author
+            )),
+        ),
+        (
+            "<T as Trait>::Entity",
+            quote!(has_many_via(
+                <T as Trait>::Entity,
+                <T as Trait>::Relation::Author
+            )),
+        ),
+        (
+            "::store::Post",
+            quote!(has_many_via(::store::Post, ::store::Post::Relation::Author)),
+        ),
+    ] {
+        let variant: Variant = syn::parse_quote! {
+            #[sea_orm(has_many = #target, via_rel = "Relation::Author")]
+            Post
+        };
+        let relation = RelationVariant::try_from(&variant).unwrap();
+        let actual: Expr = syn::parse2(relation.kind.to_token_stream()).unwrap();
+        assert_eq!(actual, syn::parse2::<Expr>(expected).unwrap());
     }
 }
