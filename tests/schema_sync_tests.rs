@@ -282,6 +282,112 @@ mod coupon_v3 {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
+// Scenario 9a: columns without indexes.
+mod seat_v1 {
+    use sea_orm::entity::prelude::*;
+
+    #[sea_orm::model]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "sync_seat")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i32,
+        pub room: i32,
+        pub code: i32,
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+// Scenario 9b: one column is indexed, the other unique.
+mod seat_v2 {
+    use sea_orm::entity::prelude::*;
+
+    #[sea_orm::model]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "sync_seat")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i32,
+        #[sea_orm(indexed)]
+        pub room: i32,
+        #[sea_orm(unique)]
+        pub code: i32,
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+// Scenario 9c: the indexed column gets a unique key, and the unique one is only indexed.
+mod seat_v3 {
+    use sea_orm::entity::prelude::*;
+
+    #[sea_orm::model]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "sync_seat")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i32,
+        #[sea_orm(unique_key = "seat_room")]
+        pub room: i32,
+        #[sea_orm(indexed)]
+        pub code: i32,
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+/// A non-unique index does not stand in for a unique one on the same column, or the
+/// other way round.
+#[sea_orm_macros::test]
+async fn test_sync_change_index_uniqueness() -> Result<(), DbErr> {
+    let ctx = TestContext::new("test_sync_change_index_uniqueness").await;
+    let db = &ctx.db;
+
+    #[cfg(feature = "schema-sync")]
+    {
+        async fn insert(db: &DatabaseConnection, room: i32, code: i32) -> bool {
+            db.execute(
+                Query::insert()
+                    .into_table("sync_seat")
+                    .columns(["room", "code"])
+                    .values_panic([room.into(), code.into()]),
+            )
+            .await
+            .is_ok()
+        }
+
+        db.get_schema_builder()
+            .register(seat_v1::Entity)
+            .sync(db)
+            .await?;
+        for _ in 0..2 {
+            db.get_schema_builder()
+                .register(seat_v2::Entity)
+                .sync(db)
+                .await?;
+        }
+        assert!(insert(db, 1, 1).await);
+        assert!(!insert(db, 2, 1).await, "code is unique");
+
+        for _ in 0..2 {
+            db.get_schema_builder()
+                .register(seat_v3::Entity)
+                .sync(db)
+                .await?;
+            let names = index_names(db, "sync_seat").await?;
+            assert!(
+                names.iter().any(|name| name == "idx-sync_seat-code"),
+                "code should still be indexed, found {names:?}"
+            );
+        }
+        assert!(insert(db, 2, 1).await, "code is no longer unique");
+        assert!(!insert(db, 2, 2).await, "room is unique");
+    }
+
+    Ok(())
+}
+
 /// A partial unique index does not make its column unique, and a table-level unique
 /// index that is renamed or removed is dropped. MySQL has no partial indexes.
 #[sea_orm_macros::test]
@@ -374,7 +480,10 @@ async fn index_names(db: &DatabaseConnection, table: &str) -> Result<Vec<String>
         DatabaseBackend::Postgres => {
             "SELECT indexname FROM pg_indexes WHERE schemaname = CURRENT_SCHEMA() AND tablename = $1"
         }
-        _ => unimplemented!("index_names is only used on SQLite and Postgres"),
+        DatabaseBackend::MySql => {
+            "SELECT DISTINCT CAST(INDEX_NAME AS CHAR) FROM information_schema.statistics WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?"
+        }
+        _ => unimplemented!(),
     };
     db.query_all_raw(Statement::from_sql_and_values(backend, sql, [table.into()]))
         .await?
