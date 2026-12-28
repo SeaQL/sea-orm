@@ -1,8 +1,7 @@
-use std::future::Future;
+use std::{error::Error, fmt::Display, future::Future, pin::Pin, process::exit};
 
 use clap::Parser;
 use dotenvy::dotenv;
-use std::{error::Error, fmt::Display, process::exit};
 use tracing_subscriber::{EnvFilter, prelude::*};
 
 use sea_orm::{ConnectOptions, Database, DbConn, DbErr};
@@ -12,11 +11,52 @@ use super::MigratorTraitSelf;
 
 const MIGRATION_DIR: &str = "./";
 
-pub async fn run_cli<M>(migrator: M)
+fn run_db_command<'a, M>(
+    migrator: &'a M,
+    db: &'a DbConn,
+    command: Option<MigrateSubcommands>,
+) -> Pin<Box<dyn Future<Output = Result<(), DbErr>> + Send + 'a>>
 where
     M: MigratorTraitSelf,
 {
-    run_cli_with_connection(migrator, Database::connect).await;
+    match command {
+        Some(MigrateSubcommands::Fresh) => migrator.fresh(db),
+        Some(MigrateSubcommands::Refresh) => migrator.refresh(db),
+        Some(MigrateSubcommands::Reset) => migrator.reset(db),
+        Some(MigrateSubcommands::Status) => migrator.status(db),
+        Some(MigrateSubcommands::Up { num }) => migrator.up(db, num),
+        Some(MigrateSubcommands::Down { num }) => migrator.down(db, Some(num)),
+        _ => migrator.up(db, None),
+    }
+}
+
+async fn run_cli_with_connection_inner<Fut>(
+    migrator: impl MigratorTraitSelf,
+    make_connection: impl FnOnce(Option<String>, Option<String>) -> Fut,
+) -> Result<(), Box<dyn Error>>
+where
+    Fut: Future<Output = Result<DbConn, DbErr>>,
+{
+    dotenv().ok();
+    let Cli {
+        verbose,
+        database_schema,
+        database_url,
+        command,
+    } = Cli::parse();
+
+    setup_tracing(verbose);
+    if run_non_db_command(command.as_ref())? {
+        return Ok(());
+    }
+
+    let db = make_connection(database_url, database_schema)
+        .await
+        .expect("Fail to acquire database connection");
+    // Drop the migrator before the connection.
+    let migrator = migrator;
+    run_db_command(&migrator, &db, command).await?;
+    Ok(())
 }
 
 /// Same as [`run_cli`] where you provide the function to create the [`DbConn`].
@@ -30,27 +70,22 @@ where
     F: FnOnce(ConnectOptions) -> Fut,
     Fut: Future<Output = Result<DbConn, DbErr>>,
 {
-    dotenv().ok();
-    let cli = Cli::parse();
-
-    run_cli_with_connection_inner(migrator, cli, async move |cli| {
-        let url = cli
-            .database_url
-            .clone()
-            .expect("Environment variable 'DATABASE_URL' not set");
-        let schema = cli
-            .database_schema
-            .clone()
-            .unwrap_or_else(|| "public".to_owned());
-
-        let connect_options = ConnectOptions::new(url)
-            .set_schema_search_path(schema)
-            .to_owned();
-
-        make_connection(connect_options).await
+    run_cli_with_connection_inner(migrator, move |database_url, database_schema| {
+        let url = database_url.expect("Environment variable 'DATABASE_URL' not set");
+        let schema = database_schema.unwrap_or_else(|| "public".to_owned());
+        let mut options = ConnectOptions::new(url);
+        options.set_schema_search_path(schema);
+        make_connection(options)
     })
     .await
     .unwrap_or_else(handle_error);
+}
+
+pub async fn run_cli<M>(migrator: M)
+where
+    M: MigratorTraitSelf,
+{
+    run_cli_with_connection(migrator, Database::connect).await;
 }
 
 /// Same as [`run_cli`] where you provide a fully customized way to create the
@@ -62,10 +97,7 @@ pub async fn run_cli_with_custom_connection(
     migrator: impl MigratorTraitSelf,
     make_connection: impl AsyncFnOnce() -> Result<DbConn, DbErr>,
 ) {
-    dotenv().ok();
-    let cli = Cli::parse();
-
-    run_cli_with_connection_inner(migrator, cli, async |_| make_connection().await)
+    run_cli_with_connection_inner(migrator, move |_, _| make_connection())
         .await
         .unwrap_or_else(handle_error);
 }
@@ -80,51 +112,10 @@ where
     M: MigratorTraitSelf,
 {
     setup_tracing(verbose);
-    run_migrate_inner(migrator, db, command).await
-}
-
-async fn run_cli_with_connection_inner(
-    migrator: impl MigratorTraitSelf,
-    cli: Cli,
-    make_connection: impl AsyncFnOnce(&Cli) -> Result<DbConn, DbErr>,
-) -> Result<(), Box<dyn Error>> {
-    setup_tracing(cli.verbose);
-
-    if run_non_db_command(cli.command.as_ref())? {
-        return Ok(());
-    }
-
-    let db = make_connection(&cli)
-        .await
-        .expect("Fail to acquire database connection");
-    let command = cli.command;
-    run_migrate_inner(migrator, &db, command).await?;
-
-    Ok(())
-}
-
-async fn run_migrate_inner<M>(
-    migrator: M,
-    db: &DbConn,
-    command: Option<MigrateSubcommands>,
-) -> Result<(), Box<dyn Error>>
-where
-    M: MigratorTraitSelf,
-{
     if run_non_db_command(command.as_ref())? {
         return Ok(());
     }
-
-    match command {
-        Some(MigrateSubcommands::Fresh) => migrator.fresh(db).await?,
-        Some(MigrateSubcommands::Refresh) => migrator.refresh(db).await?,
-        Some(MigrateSubcommands::Reset) => migrator.reset(db).await?,
-        Some(MigrateSubcommands::Status) => migrator.status(db).await?,
-        Some(MigrateSubcommands::Up { num }) => migrator.up(db, num).await?,
-        Some(MigrateSubcommands::Down { num }) => migrator.down(db, Some(num)).await?,
-        _ => migrator.up(db, None).await?,
-    };
-
+    run_db_command(&migrator, db, command).await?;
     Ok(())
 }
 

@@ -1,76 +1,12 @@
 use crate::{
-    ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr, QueryResult, QueryResultRow,
-    RuntimeErr, Statement,
+    ConnectionTrait, DatabaseConnection, DatabaseExecutor, DatabaseTransaction, DbErr, QueryResult,
+    QueryResultRow, RuntimeErr, Statement,
 };
+use futures_util::{FutureExt, future::lazy};
 use sea_query::SelectStatement;
 use sea_schema::sqlx_types::SqlxRow;
 use sqlx::Error as SqlxError;
 use std::sync::Arc;
-
-#[async_trait::async_trait]
-impl sea_schema::Connection for DatabaseConnection {
-    async fn query_all(&self, select: SelectStatement) -> Result<Vec<SqlxRow>, SqlxError> {
-        map_result(ConnectionTrait::query_all(self, &select).await)
-    }
-
-    async fn query_all_raw(&self, sql: String) -> Result<Vec<SqlxRow>, SqlxError> {
-        map_result(
-            ConnectionTrait::query_all_raw(
-                self,
-                Statement::from_string(self.get_database_backend(), sql),
-            )
-            .await,
-        )
-    }
-}
-
-#[async_trait::async_trait]
-impl sea_schema::Connection for DatabaseTransaction {
-    async fn query_all(&self, select: SelectStatement) -> Result<Vec<SqlxRow>, SqlxError> {
-        map_result(ConnectionTrait::query_all(self, &select).await)
-    }
-
-    async fn query_all_raw(&self, sql: String) -> Result<Vec<SqlxRow>, SqlxError> {
-        map_result(
-            ConnectionTrait::query_all_raw(
-                self,
-                Statement::from_string(self.get_database_backend(), sql),
-            )
-            .await,
-        )
-    }
-}
-
-#[async_trait::async_trait]
-impl sea_schema::Connection for crate::DatabaseExecutor<'_> {
-    async fn query_all(&self, select: SelectStatement) -> Result<Vec<SqlxRow>, SqlxError> {
-        match self {
-            crate::DatabaseExecutor::Connection(conn) => {
-                <DatabaseConnection as sea_schema::Connection>::query_all(conn, select).await
-            }
-            crate::DatabaseExecutor::Transaction(txn) => {
-                <DatabaseTransaction as sea_schema::Connection>::query_all(txn, select).await
-            }
-            crate::DatabaseExecutor::OwnedTransaction(txn) => {
-                <DatabaseTransaction as sea_schema::Connection>::query_all(txn, select).await
-            }
-        }
-    }
-
-    async fn query_all_raw(&self, sql: String) -> Result<Vec<SqlxRow>, SqlxError> {
-        match self {
-            crate::DatabaseExecutor::Connection(conn) => {
-                <DatabaseConnection as sea_schema::Connection>::query_all_raw(conn, sql).await
-            }
-            crate::DatabaseExecutor::Transaction(txn) => {
-                <DatabaseTransaction as sea_schema::Connection>::query_all_raw(txn, sql).await
-            }
-            crate::DatabaseExecutor::OwnedTransaction(txn) => {
-                <DatabaseTransaction as sea_schema::Connection>::query_all_raw(txn, sql).await
-            }
-        }
-    }
-}
 
 fn map_result(result: Result<Vec<QueryResult>, DbErr>) -> Result<Vec<SqlxRow>, SqlxError> {
     match result {
@@ -101,3 +37,50 @@ fn map_result(result: Result<Vec<QueryResult>, DbErr>) -> Result<Vec<SqlxRow>, S
         }),
     }
 }
+
+macro_rules! impl_sea_schema_connection {
+    ($connection:ty) => {
+        impl sea_schema::Connection for $connection {
+            fn query_all<'life0, 'async_trait>(
+                &'life0 self,
+                select: SelectStatement,
+            ) -> crate::database::BoxFuture<'async_trait, Result<Vec<SqlxRow>, SqlxError>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                // Build on the first poll so the query future can reuse the select's storage.
+                Box::pin(
+                    lazy(move |_| {
+                        let stmt = self.build(&select);
+                        ConnectionTrait::query_all_raw(self, stmt)
+                    })
+                    .flatten()
+                    .map(map_result),
+                )
+            }
+
+            fn query_all_raw<'life0, 'async_trait>(
+                &'life0 self,
+                sql: String,
+            ) -> crate::database::BoxFuture<'async_trait, Result<Vec<SqlxRow>, SqlxError>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(
+                    lazy(move |_| {
+                        let stmt = Statement::from_string(self.get_database_backend(), sql);
+                        ConnectionTrait::query_all_raw(self, stmt)
+                    })
+                    .flatten()
+                    .map(map_result),
+                )
+            }
+        }
+    };
+}
+
+impl_sea_schema_connection!(DatabaseConnection);
+impl_sea_schema_connection!(DatabaseTransaction);
+impl_sea_schema_connection!(DatabaseExecutor<'_>);

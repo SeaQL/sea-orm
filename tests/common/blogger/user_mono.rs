@@ -9,7 +9,13 @@ pub struct Model {
     pub name: String,
     #[sea_orm(unique)]
     pub email: String,
-    #[sea_orm(self_ref, via = "user_follower", from = "User", to = "Follower")]
+    #[sea_orm(
+        self_ref,
+        via = "user_follower",
+        from = "User",
+        to = "Follower",
+        relation_enum = "Followers"
+    )]
     pub followers: HasMany<Entity>,
 }
 

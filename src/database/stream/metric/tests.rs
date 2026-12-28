@@ -2,7 +2,7 @@ use super::*;
 use futures_util::StreamExt;
 use std::sync::{Arc, Mutex};
 
-#[smol_potat::test]
+#[macro_rules_attribute::apply(smol_macros::test!)]
 async fn reports_stream_errors() {
     let observed = Arc::new(Mutex::new(None));
     let metric_callback = Some({
@@ -17,14 +17,19 @@ async fn reports_stream_errors() {
         let inner = futures_util::stream::once(async {
             Err(DbErr::Custom("expected query error".to_owned()))
         });
-        let mut stream = MetricStream::new(&metric_callback, &stmt, Some(Duration::ZERO), inner);
+        let mut stream = MetricStream::new(
+            &metric_callback,
+            &stmt,
+            Some(Duration::ZERO),
+            Box::pin(inner),
+        );
         assert!(stream.next().await.expect("one item").is_err());
     }
 
     assert_eq!(*observed.lock().expect("metric lock"), Some(true));
 }
 
-#[smol_potat::test]
+#[macro_rules_attribute::apply(smol_macros::test!)]
 async fn includes_time_waiting_for_stream() {
     let observed = Arc::new(Mutex::new(None));
     let metric_callback = Some({
@@ -41,7 +46,12 @@ async fn includes_time_waiting_for_stream() {
             smol::Timer::after(delay).await;
             Err(DbErr::Custom("expected query error".to_owned()))
         });
-        let mut stream = MetricStream::new(&metric_callback, &stmt, Some(Duration::ZERO), inner);
+        let mut stream = MetricStream::new(
+            &metric_callback,
+            &stmt,
+            Some(Duration::ZERO),
+            Box::pin(inner),
+        );
         assert!(stream.next().await.expect("one item").is_err());
     }
 

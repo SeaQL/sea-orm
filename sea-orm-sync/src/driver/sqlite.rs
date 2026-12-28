@@ -1,7 +1,7 @@
-use crate::error::{DbErr, RuntimeErr};
-
 #[cfg(feature = "sqlite-use-returning-for-3_35")]
-pub fn ensure_returning_version(version: &str) -> Result<(), DbErr> {
+pub fn ensure_returning_version(version: &str) -> Result<(), crate::DbErr> {
+    use crate::error::{DbErr, RuntimeErr};
+
     let mut parts = version.trim().split('.').map(|part| {
         part.parse::<u32>().map_err(|_| {
             DbErr::Conn(RuntimeErr::Internal(
@@ -31,11 +31,10 @@ pub fn ensure_returning_version(version: &str) -> Result<(), DbErr> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite-use-returning-for-3_35"))]
 mod tests {
     use super::*;
 
-    #[cfg(feature = "sqlite-use-returning-for-3_35")]
     #[test]
     fn test_ensure_returning_version() {
         assert!(ensure_returning_version("").is_err());

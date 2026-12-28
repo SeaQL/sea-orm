@@ -1,9 +1,9 @@
-use super::ReturningSelector;
+use super::{decode_returning_rows, returning_all_columns, returning_one};
 use crate::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, Iterable,
-    PrimaryKeyTrait, SelectModel, UpdateMany, UpdateOne, ValidatedUpdateOne, error::*,
+    ActiveModelTrait, ConnectionTrait, EntityTrait, IntoActiveModel, PrimaryKeyTrait, UpdateMany,
+    UpdateOne, ValidatedUpdateOne, error::*,
 };
-use sea_query::{FromValueTuple, Query, UpdateStatement};
+use sea_query::{FromValueTuple, UpdateStatement};
 
 /// Lower-level executor that runs a raw `sea_query` [`UpdateStatement`].
 /// Most code shouldn't need it directly — prefer
@@ -63,7 +63,10 @@ where
     where
         C: ConnectionTrait,
     {
-        self.0?.exec_without_returning(db)
+        match self.0 {
+            Ok(update) => update.exec_without_returning(db),
+            Err(err) => Err(err),
+        }
     }
 
     /// Execute an UPDATE operation on an ActiveModel
@@ -72,7 +75,10 @@ where
         <A::Entity as EntityTrait>::Model: IntoActiveModel<A>,
         C: ConnectionTrait,
     {
-        self.0?.exec(db)
+        match self.0 {
+            Ok(update) => update.exec(db),
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -93,7 +99,24 @@ where
     where
         C: ConnectionTrait,
     {
-        Updater::new(self.query).exec_update_with_returning::<E, _>(db)
+        let mut query = self.query;
+        {
+            if query.get_values().is_empty() {
+                return Ok(Vec::new());
+            }
+
+            let db_backend = db.get_database_backend();
+            if !db.support_returning() {
+                return Err(DbErr::BackendNotSupported {
+                    db: db_backend.as_str(),
+                    ctx: "UPDATE RETURNING",
+                });
+            }
+
+            query.returning(returning_all_columns::<E>(db_backend));
+            let rows = db.query_all(&query)?;
+            decode_returning_rows(rows)
+        }
     }
 }
 
@@ -117,15 +140,18 @@ impl Updater {
         C: ConnectionTrait,
     {
         if self.is_noop() {
-            return Ok(UpdateResult::default());
+            Ok(UpdateResult::default())
+        } else {
+            {
+                let result = db.execute(&self.query)?;
+                if self.check_record_exists && result.rows_affected() == 0 {
+                    return Err(DbErr::RecordNotUpdated);
+                }
+                Ok(UpdateResult {
+                    rows_affected: result.rows_affected(),
+                })
+            }
         }
-        let result = db.execute(&self.query)?;
-        if self.check_record_exists && result.rows_affected() == 0 {
-            return Err(DbErr::RecordNotUpdated);
-        }
-        Ok(UpdateResult {
-            rows_affected: result.rows_affected(),
-        })
     }
 
     fn exec_update_and_return_updated<A, C>(
@@ -139,62 +165,35 @@ impl Updater {
     {
         type Entity<A> = <A as ActiveModelTrait>::Entity;
         type Model<A> = <Entity<A> as EntityTrait>::Model;
-        type Column<A> = <Entity<A> as EntityTrait>::Column;
 
-        if self.is_noop() {
-            return find_updated_model_by_id(model, db);
-        }
-
-        match db.support_returning() {
-            true => {
-                let db_backend = db.get_database_backend();
-                let returning = Query::returning().exprs(
-                    Column::<A>::iter().map(|c| c.select_as(c.into_returning_expr(db_backend))),
-                );
-                self.query.returning(returning);
-                let found: Option<Model<A>> =
-                    ReturningSelector::<SelectModel<Model<A>>, _>::from_query(self.query)
-                        .one(db)?;
+        if !self.is_noop() && db.support_returning() {
+            let db_backend = db.get_database_backend();
+            let returning = returning_all_columns::<Entity<A>>(db_backend);
+            self.query.returning(returning);
+            let task = returning_one::<Model<A>, _, _>(self.query, db);
+            let convert = move |result: Result<Option<Model<A>>, DbErr>| {
+                let _model = model;
                 // If we got `None` then we are updating a row that does not exist.
-                match found {
-                    Some(model) => Ok(model),
-                    None => Err(DbErr::RecordNotUpdated),
-                }
+                result?.ok_or(DbErr::RecordNotUpdated)
+            };
+            #[cfg(not(feature = "sync"))]
+            {
+                FutureExt::map(task, convert)
             }
-            false => {
-                // If we updating a row that does not exist then an error will be thrown here.
-                self.check_record_exists = true;
-                self.exec(db)?;
+            #[cfg(feature = "sync")]
+            convert(task)
+        } else {
+            let task = self.check_record_exists().exec(db);
+            // If we updating a row that does not exist then an error will be thrown here.
+            #[cfg(not(feature = "sync"))]
+            {
+                task.and_then(move |_| find_updated_model_by_id(model, db))
+            }
+            #[cfg(feature = "sync")]
+            {
+                task?;
                 find_updated_model_by_id(model, db)
             }
-        }
-    }
-
-    fn exec_update_with_returning<E, C>(mut self, db: &C) -> Result<Vec<E::Model>, DbErr>
-    where
-        E: EntityTrait,
-        C: ConnectionTrait,
-    {
-        if self.is_noop() {
-            return Ok(vec![]);
-        }
-
-        let db_backend = db.get_database_backend();
-        match db.support_returning() {
-            true => {
-                let returning = Query::returning().exprs(
-                    E::Column::iter().map(|c| c.select_as(c.into_returning_expr(db_backend))),
-                );
-                self.query.returning(returning);
-                let models: Vec<E::Model> =
-                    ReturningSelector::<SelectModel<E::Model>, _>::from_query(self.query)
-                        .all(db)?;
-                Ok(models)
-            }
-            false => Err(DbErr::BackendNotSupported {
-                db: db_backend.as_str(),
-                ctx: "UPDATE RETURNING",
-            }),
         }
     }
 
@@ -203,6 +202,7 @@ impl Updater {
     }
 }
 
+#[cfg_attr(not(feature = "sync"), expect(clippy::large_futures))]
 fn find_updated_model_by_id<A, C>(
     model: A,
     db: &C,
@@ -214,17 +214,19 @@ where
     type Entity<A> = <A as ActiveModelTrait>::Entity;
     type ValueType<A> = <<Entity<A> as EntityTrait>::PrimaryKey as PrimaryKeyTrait>::ValueType;
 
-    let primary_key_value = match model.get_primary_key_value() {
-        Some(val) => ValueType::<A>::from_value_tuple(val),
-        None => return Err(DbErr::UpdateGetPrimaryKey),
-    };
-    let found = Entity::<A>::find_by_id(primary_key_value).one(db)?;
-    // If we cannot select the updated row from db by the cached primary key
-    match found {
-        Some(model) => Ok(model),
-        None => Err(DbErr::RecordNotFound(
-            "Failed to find updated item".to_owned(),
-        )),
+    {
+        let primary_key_value = match model.get_primary_key_value() {
+            Some(val) => ValueType::<A>::from_value_tuple(val),
+            None => return Err(DbErr::UpdateGetPrimaryKey),
+        };
+        let found = Entity::<A>::find_by_id(primary_key_value).one(db)?;
+        // If we cannot select the updated row from db by the cached primary key
+        match found {
+            Some(model) => Ok(model),
+            None => Err(DbErr::RecordNotFound(
+                "Failed to find updated item".to_owned(),
+            )),
+        }
     }
 }
 

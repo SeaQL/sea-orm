@@ -286,11 +286,16 @@ where
         self.apply_limit();
         self.apply_order_by();
         self.apply_filters()?;
+        let is_result_reversed = self.is_result_reversed;
 
         #[cfg(not(feature = "sync"))]
-        let mut buffer = db
-            .query_rows(&self.query)?
-            .collect(S::from_raw_query_result)?;
+        let mut buffer = {
+            use futures_util::{StreamExt, TryStreamExt};
+
+            db.query_stream(&self.query)
+                .map(|row| row.and_then(S::from_raw_query_result))
+                .try_collect::<Vec<_>>()?
+        };
         #[cfg(feature = "sync")]
         let mut buffer = {
             let rows = db.query_all(&self.query)?;
@@ -300,7 +305,7 @@ where
             }
             buffer
         };
-        if self.is_result_reversed {
+        if is_result_reversed {
             buffer.reverse()
         }
         Ok(buffer)
