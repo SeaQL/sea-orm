@@ -97,7 +97,7 @@ impl Junction {
     pub(crate) fn from_lit(lit: &LitStr) -> syn::Result<Self> {
         let path = lit.parse::<syn::Path>()?;
         if path.leading_colon.is_some()
-            || !(1..=2).contains(&path.segments.len())
+            || path.segments.len() > 2
             || path
                 .segments
                 .iter()
@@ -110,7 +110,10 @@ impl Junction {
         }
 
         let mut segments = path.segments.into_iter();
-        let module = segments.next().expect("validated junction path").ident;
+        let module = segments
+            .next()
+            .ok_or_else(|| syn::Error::new(lit.span(), "expected a junction module"))?
+            .ident;
         let source_relation = segments.next().map(|segment| segment.ident);
 
         Ok(Self {
@@ -118,6 +121,18 @@ impl Junction {
             source_relation,
             target_relation: None,
         })
+    }
+
+    pub(super) fn from_self_ref(via: &LitStr) -> syn::Result<Self> {
+        let junction = Self::from_lit(via)?;
+        if junction.source_relation.is_some() {
+            return Err(syn::Error::new(
+                via.span(),
+                "`self_ref` via must name a junction entity",
+            ));
+        }
+
+        Ok(junction)
     }
 
     pub(crate) fn from_many_to_many(

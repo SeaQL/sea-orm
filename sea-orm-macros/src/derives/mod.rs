@@ -22,6 +22,8 @@ mod primary_key;
 #[cfg(feature = "seaography")]
 mod related_entity;
 mod relation;
+mod relation_field;
+mod sea_orm_model;
 #[cfg(feature = "with-json")]
 mod serde_attributes;
 mod table_index;
@@ -52,6 +54,7 @@ pub(crate) use primary_key::DerivePrimaryKey;
 #[cfg(feature = "seaography")]
 pub(crate) use related_entity::DeriveRelatedEntity;
 pub(crate) use relation::DeriveRelation;
+pub(crate) use sea_orm_model::expand_sea_orm_model;
 #[cfg(feature = "with-json")]
 pub(crate) use serde_attributes::SerdeMeta;
 pub use try_getable_from_json::*;

@@ -1368,20 +1368,20 @@ pub fn derive_arrow_schema(input: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn sea_orm_model(_attr: TokenStream, input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as syn::ItemStruct);
-
-    match derives::expand_sea_orm_model(input, false) {
-        Ok(token_stream) => token_stream.into(),
-        Err(e) => e.to_compile_error().into(),
+    match derives::expand_sea_orm_model(&input, false) {
+        Ok(tokens) => tokens,
+        Err(err) => err.into_compile_error(),
     }
+    .into()
 }
 
 #[cfg(feature = "derive")]
 #[proc_macro_attribute]
 pub fn sea_orm_compact_model(_attr: TokenStream, input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as syn::ItemStruct);
-
-    match derives::expand_sea_orm_model(input, true) {
-        Ok(token_stream) => token_stream.into(),
-        Err(e) => e.to_compile_error().into(),
+    match derives::expand_sea_orm_model(&input, true) {
+        Ok(tokens) => tokens,
+        Err(err) => err.into_compile_error(),
     }
+    .into()
 }
