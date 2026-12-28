@@ -606,13 +606,8 @@ pub fn derive_into_active_model(input: TokenStream) -> TokenStream {
 /// ```
 #[cfg(feature = "derive")]
 #[proc_macro_derive(DeriveActiveModelBehavior)]
-pub fn derive_active_model_behavior(input: TokenStream) -> TokenStream {
-    let DeriveInput { ident, data, .. } = parse_macro_input!(input);
-
-    match derives::expand_derive_active_model_behavior(ident, data) {
-        Ok(ts) => ts.into(),
-        Err(e) => e.to_compile_error().into(),
-    }
+pub fn derive_active_model_behavior(_: TokenStream) -> TokenStream {
+    derives::DeriveActiveModelBehavior.to_token_stream().into()
 }
 
 /// A derive macro to implement `sea_orm::ActiveEnum` trait for enums.
