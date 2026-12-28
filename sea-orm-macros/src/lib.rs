@@ -2,11 +2,12 @@ extern crate proc_macro;
 
 use proc_macro::TokenStream;
 
-#[cfg(any(feature = "derive", feature = "strum"))]
 use quote::ToTokens;
+#[cfg(any(feature = "derive", feature = "strum"))]
+use syn::DeriveInput;
 #[cfg(feature = "derive")]
 use syn::Error;
-use syn::{DeriveInput, parse_macro_input};
+use syn::parse_macro_input;
 
 #[cfg(feature = "derive")]
 mod derives;
@@ -21,10 +22,8 @@ mod test;
 
 #[proc_macro]
 pub fn raw_sql(input: TokenStream) -> TokenStream {
-    match raw_sql::expand(input) {
-        Ok(token_stream) => token_stream.into(),
-        Err(e) => e.to_compile_error().into(),
-    }
+    let sql = parse_macro_input!(input as raw_sql::RawSql);
+    sql.to_token_stream().into()
 }
 
 /// Create an Entity
