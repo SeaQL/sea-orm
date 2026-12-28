@@ -55,5 +55,5 @@ pub(crate) use relation::DeriveRelation;
 pub(crate) use sea_orm_model::expand_sea_orm_model;
 #[cfg(feature = "with-json")]
 pub(crate) use serde_attributes::SerdeMeta;
-pub use try_getable_from_json::*;
+pub(crate) use try_getable_from_json::DeriveFromJsonQueryResult;
 pub(crate) use value_type::DeriveValueType;
