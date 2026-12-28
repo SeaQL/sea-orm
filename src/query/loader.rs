@@ -487,7 +487,7 @@ where
     // isn't subject to the bind parameter limit.
     #[cfg(feature = "postgres-array")]
     if let ([from_col], [to_col]) = (from_cols.as_slice(), to_cols.as_slice()) {
-        use crate::entity::column::{bind_array, can_bind_array};
+        use crate::entity::column::{bind_array, bindable_array_type};
         use sea_query::extension::postgres::PgFunc;
 
         let array_type = keys
@@ -496,7 +496,7 @@ where
                 ValueTuple::One(value) if value.is_some() => Some(value),
                 _ => None,
             })
-            .and_then(|value| can_bind_array(from_col, value));
+            .and_then(|value| bindable_array_type(from_col, value));
 
         if let Some(array_type) = array_type {
             // NULL matches no row, and sea-query-sqlx 0.9.1 panics on it in an array
