@@ -848,8 +848,8 @@ pub fn derive_related_entity(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(DeriveMigrationName)]
 pub fn derive_migration_name(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    derives::expand_derive_migration_name(input)
-        .unwrap_or_else(Error::into_compile_error)
+    derives::DeriveMigrationName(&input.ident)
+        .to_token_stream()
         .into()
 }
 
