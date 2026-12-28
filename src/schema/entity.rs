@@ -49,9 +49,7 @@ impl Schema {
     }
 
     /// Creates the indexes from an Entity, returning an empty Vec if there are none
-    /// to create. This includes indexes derived from column attributes (`indexed`,
-    /// `unique_key`) followed by table-level indexes (`#[sea_orm(index(..))]`, see
-    /// [`EntityName::table_indexes`](crate::EntityName::table_indexes)).
+    /// to create. Includes [`EntityName::table_indexes`](crate::EntityName::table_indexes).
     /// See [IndexCreateStatement] for more details
     pub fn create_index_from_entity<E>(&self, entity: E) -> Vec<IndexCreateStatement>
     where
@@ -187,7 +185,6 @@ where
     indexes
 }
 
-/// Table-level indexes (`#[sea_orm(index(..))]`), with the table set.
 pub(crate) fn create_table_index_from_entity<E>(
     entity: E,
     backend: DbBackend,

@@ -171,7 +171,7 @@ mod custom_schema_indexed_entity {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-// Scenario 7a: initial version — only a column-level index.
+// Scenario 7a: only a column-level index.
 mod ledger_v1 {
     use sea_orm::entity::prelude::*;
 
@@ -183,6 +183,7 @@ mod ledger_v1 {
         pub id: i32,
         pub account_id: i32,
         pub seq: i32,
+        pub code: String,
         pub created_at: i64,
         #[sea_orm(indexed)]
         pub archived_at: Option<i64>,
@@ -191,9 +192,7 @@ mod ledger_v1 {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-// Scenario 7b: table-level indexes are added (#3157): a non-unique composite index with
-// a descending column, a composite unique index, and a partial index on a column that
-// already has a column-level index.
+// Scenario 7b: table-level indexes are added (#3157).
 mod ledger_v2 {
     use sea_orm::entity::prelude::*;
     use sea_orm::{Condition, ExprTrait};
@@ -202,17 +201,19 @@ mod ledger_v2 {
     #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
     #[sea_orm(table_name = "sync_ledger")]
     #[sea_orm(index("idx_ledger_feed", on(account_id, created_at(desc))))]
-    #[sea_orm(index("idx_ledger_seq", on(account_id, seq), unique))]
     #[sea_orm(index(
         "idx_ledger_archived",
         on(archived_at),
         where = Condition::all().add(Expr::col(Column::ArchivedAt).is_not_null())
     ))]
+    #[sea_orm(index("uq_ledger_code", on(code), unique, where = "archived_at IS NULL"))]
+    #[sea_orm(index("uq_ledger_seq", on(account_id, seq), unique))]
     pub struct Model {
         #[sea_orm(primary_key)]
         pub id: i32,
         pub account_id: i32,
         pub seq: i32,
+        pub code: String,
         pub created_at: i64,
         #[sea_orm(indexed)]
         pub archived_at: Option<i64>,
@@ -221,68 +222,38 @@ mod ledger_v2 {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-// Scenario 8a: a partial unique index on a column, and a unique index.
-mod coupon_v1 {
+// Scenario 7c: a unique index is renamed, and the column with a partial one becomes unique.
+mod ledger_v3 {
     use sea_orm::entity::prelude::*;
+    use sea_orm::{Condition, ExprTrait};
 
     #[sea_orm::model]
     #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-    #[sea_orm(table_name = "sync_coupon")]
-    #[sea_orm(index("uq_coupon_code", on(code), unique, where = "used_at IS NULL"))]
-    #[sea_orm(index("uq_coupon_batch", on(batch, code), unique))]
+    #[sea_orm(table_name = "sync_ledger")]
+    #[sea_orm(index("idx_ledger_feed", on(account_id, created_at(desc))))]
+    #[sea_orm(index(
+        "idx_ledger_archived",
+        on(archived_at),
+        where = Condition::all().add(Expr::col(Column::ArchivedAt).is_not_null())
+    ))]
+    #[sea_orm(index("uq_ledger_code", on(code), unique, where = "archived_at IS NULL"))]
+    #[sea_orm(index("uq_ledger_account_seq", on(account_id, seq), unique))]
     pub struct Model {
         #[sea_orm(primary_key)]
         pub id: i32,
-        pub batch: i32,
-        pub code: String,
-        pub used_at: Option<i64>,
-    }
-
-    impl ActiveModelBehavior for ActiveModel {}
-}
-
-// Scenario 8b: the column becomes unique next to the partial index, and the other
-// index is renamed.
-mod coupon_v2 {
-    use sea_orm::entity::prelude::*;
-
-    #[sea_orm::model]
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-    #[sea_orm(table_name = "sync_coupon")]
-    #[sea_orm(index("uq_coupon_code", on(code), unique, where = "used_at IS NULL"))]
-    #[sea_orm(index("uq_coupon_batch_code", on(batch, code), unique))]
-    pub struct Model {
-        #[sea_orm(primary_key)]
-        pub id: i32,
-        pub batch: i32,
+        pub account_id: i32,
+        pub seq: i32,
         #[sea_orm(unique)]
         pub code: String,
-        pub used_at: Option<i64>,
+        pub created_at: i64,
+        #[sea_orm(indexed)]
+        pub archived_at: Option<i64>,
     }
 
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-// Scenario 8c: the table-level indexes are removed.
-mod coupon_v3 {
-    use sea_orm::entity::prelude::*;
-
-    #[sea_orm::model]
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-    #[sea_orm(table_name = "sync_coupon")]
-    pub struct Model {
-        #[sea_orm(primary_key)]
-        pub id: i32,
-        pub batch: i32,
-        #[sea_orm(unique)]
-        pub code: String,
-        pub used_at: Option<i64>,
-    }
-
-    impl ActiveModelBehavior for ActiveModel {}
-}
-
-// Scenario 9a: columns without indexes.
+// Scenario 8a: columns without indexes.
 mod seat_v1 {
     use sea_orm::entity::prelude::*;
 
@@ -299,7 +270,7 @@ mod seat_v1 {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-// Scenario 9b: one column is indexed, the other unique.
+// Scenario 8b: one column is indexed, the other unique.
 mod seat_v2 {
     use sea_orm::entity::prelude::*;
 
@@ -318,7 +289,7 @@ mod seat_v2 {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-// Scenario 9c: the indexed column gets a unique key, and the unique one is only indexed.
+// Scenario 8c: the indexed column gets a unique key, and the unique one is only indexed.
 mod seat_v3 {
     use sea_orm::entity::prelude::*;
 
@@ -357,30 +328,23 @@ async fn test_sync_change_index_uniqueness() -> Result<(), DbErr> {
             .is_ok()
         }
 
-        db.get_schema_builder()
-            .register(seat_v1::Entity)
-            .sync(db)
-            .await?;
-        for _ in 0..2 {
-            db.get_schema_builder()
-                .register(seat_v2::Entity)
-                .sync(db)
-                .await?;
-        }
+        assert!(sync_indexes(db, seat_v1::Entity).await?.is_empty());
+
+        assert_eq!(
+            sync_indexes(db, seat_v2::Entity).await?,
+            ["idx-sync_seat-code", "idx-sync_seat-room"]
+        );
         assert!(insert(db, 1, 1).await);
         assert!(!insert(db, 2, 1).await, "code is unique");
 
-        for _ in 0..2 {
-            db.get_schema_builder()
-                .register(seat_v3::Entity)
-                .sync(db)
-                .await?;
-            let names = index_names(db, "sync_seat").await?;
-            assert!(
-                names.iter().any(|name| name == "idx-sync_seat-code"),
-                "code should still be indexed, found {names:?}"
-            );
-        }
+        assert_eq!(
+            sync_indexes(db, seat_v3::Entity).await?,
+            [
+                "idx-sync_seat-code",
+                "idx-sync_seat-room",
+                "idx-sync_seat-seat_room"
+            ]
+        );
         assert!(insert(db, 2, 1).await, "code is no longer unique");
         assert!(!insert(db, 2, 2).await, "room is unique");
     }
@@ -388,52 +352,9 @@ async fn test_sync_change_index_uniqueness() -> Result<(), DbErr> {
     Ok(())
 }
 
-/// A partial unique index does not make its column unique, and a table-level unique
-/// index that is renamed or removed is dropped. MySQL has no partial indexes.
-#[sea_orm_macros::test]
-#[cfg(any(feature = "sqlx-sqlite", feature = "sqlx-postgres"))]
-async fn test_sync_table_level_unique_indexes() -> Result<(), DbErr> {
-    let ctx = TestContext::new("test_sync_table_level_unique_indexes").await;
-    let db = &ctx.db;
-
-    #[cfg(feature = "schema-sync")]
-    {
-        async fn sync<E: EntityTrait>(
-            db: &DatabaseConnection,
-            entity: E,
-        ) -> Result<Vec<String>, DbErr> {
-            db.get_schema_builder().register(entity).sync(db).await?;
-            let mut names = index_names(db, "sync_coupon").await?;
-            names.retain(|name| name != "sync_coupon_pkey");
-            names.sort();
-            Ok(names)
-        }
-
-        assert_eq!(
-            sync(db, coupon_v1::Entity).await?,
-            ["uq_coupon_batch", "uq_coupon_code"]
-        );
-        for _ in 0..2 {
-            assert_eq!(
-                sync(db, coupon_v2::Entity).await?,
-                [
-                    "idx-sync_coupon-code",
-                    "uq_coupon_batch_code",
-                    "uq_coupon_code"
-                ]
-            );
-        }
-        for _ in 0..2 {
-            assert_eq!(sync(db, coupon_v3::Entity).await?, ["idx-sync_coupon-code"]);
-        }
-    }
-
-    Ok(())
-}
-
-/// Table-level indexes are created on an existing table, matched by name on later
-/// syncs (no duplicate, no error), and a declared unique one is not dropped as stale.
-/// MySQL is excluded because it has no partial indexes.
+/// Table-level indexes are created on an existing table and matched by name. A partial
+/// unique index does not make its column unique, and a unique index that is renamed or
+/// removed is dropped. MySQL is excluded because it has no partial indexes.
 #[sea_orm_macros::test]
 #[cfg(any(feature = "sqlx-sqlite", feature = "sqlx-postgres"))]
 async fn test_sync_table_level_indexes() -> Result<(), DbErr> {
@@ -442,46 +363,70 @@ async fn test_sync_table_level_indexes() -> Result<(), DbErr> {
 
     #[cfg(feature = "schema-sync")]
     {
-        db.get_schema_builder()
-            .register(ledger_v1::Entity)
-            .sync(db)
-            .await?;
-
-        for _ in 0..2 {
-            db.get_schema_builder()
-                .register(ledger_v2::Entity)
-                .sync(db)
-                .await?;
-
-            let indexes = index_names(db, "sync_ledger").await?;
-            for name in [
+        assert_eq!(
+            sync_indexes(db, ledger_v1::Entity).await?,
+            ["idx-sync_ledger-archived_at"]
+        );
+        assert_eq!(
+            sync_indexes(db, ledger_v2::Entity).await?,
+            [
                 "idx-sync_ledger-archived_at",
-                "idx_ledger_feed",
-                "idx_ledger_seq",
                 "idx_ledger_archived",
-            ] {
-                assert!(
-                    indexes.iter().any(|index| index == name),
-                    "index `{name}` should exist, found {indexes:?}"
-                );
-            }
-        }
+                "idx_ledger_feed",
+                "uq_ledger_code",
+                "uq_ledger_seq",
+            ]
+        );
+        assert_eq!(
+            sync_indexes(db, ledger_v3::Entity).await?,
+            [
+                "idx-sync_ledger-archived_at",
+                "idx-sync_ledger-code",
+                "idx_ledger_archived",
+                "idx_ledger_feed",
+                "uq_ledger_account_seq",
+                "uq_ledger_code",
+            ]
+        );
+        // Only unique indexes are dropped when they are no longer declared.
+        assert_eq!(
+            sync_indexes(db, ledger_v1::Entity).await?,
+            [
+                "idx-sync_ledger-archived_at",
+                "idx_ledger_archived",
+                "idx_ledger_feed",
+            ]
+        );
     }
 
     Ok(())
+}
+
+/// Syncs the entity twice, the second time without effect, and returns the names of the
+/// table's indexes other than the primary key.
+#[cfg(feature = "schema-sync")]
+async fn sync_indexes<E: EntityTrait>(
+    db: &DatabaseConnection,
+    entity: E,
+) -> Result<Vec<String>, DbErr> {
+    db.get_schema_builder().register(entity).sync(db).await?;
+    let names = index_names(db, entity.table_name()).await?;
+    db.get_schema_builder().register(entity).sync(db).await?;
+    assert_eq!(index_names(db, entity.table_name()).await?, names);
+    Ok(names)
 }
 
 async fn index_names(db: &DatabaseConnection, table: &str) -> Result<Vec<String>, DbErr> {
     let backend = db.get_database_backend();
     let sql = match backend {
         DatabaseBackend::Sqlite => {
-            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ?"
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ? ORDER BY name"
         }
         DatabaseBackend::Postgres => {
-            "SELECT indexname FROM pg_indexes WHERE schemaname = CURRENT_SCHEMA() AND tablename = $1"
+            "SELECT indexname FROM pg_indexes WHERE schemaname = CURRENT_SCHEMA() AND tablename = $1 ORDER BY indexname COLLATE \"C\""
         }
         DatabaseBackend::MySql => {
-            "SELECT DISTINCT CAST(INDEX_NAME AS CHAR) FROM information_schema.statistics WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?"
+            "SELECT DISTINCT CAST(INDEX_NAME AS CHAR) FROM information_schema.statistics WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? ORDER BY 1"
         }
         _ => unimplemented!(),
     };
@@ -489,6 +434,7 @@ async fn index_names(db: &DatabaseConnection, table: &str) -> Result<Vec<String>
         .await?
         .iter()
         .map(|row| row.try_get_by_index::<String>(0).map_err(DbErr::from))
+        .filter(|name| !matches!(name, Ok(name) if name == "PRIMARY" || name.ends_with("_pkey")))
         .collect()
 }
 

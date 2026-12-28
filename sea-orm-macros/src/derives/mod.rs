@@ -22,6 +22,7 @@ mod related_entity;
 mod relation;
 #[cfg(feature = "with-json")]
 mod serde_attributes;
+mod table_index;
 mod try_getable_from_json;
 mod typed_column;
 mod util;
