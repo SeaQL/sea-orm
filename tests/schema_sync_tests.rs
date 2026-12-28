@@ -262,6 +262,12 @@ async fn test_sync_make_existing_column_unique() -> Result<(), DbErr> {
             .sync(db)
             .await?;
 
+        #[cfg(feature = "sqlx-postgres")]
+        db.execute_unprepared(
+            "CREATE UNIQUE INDEX sync_user_email_partial ON sync_user (email) WHERE email <> ''",
+        )
+        .await?;
+
         // Second sync: email is now marked unique — should create the unique index
         db.get_schema_builder()
             .register(user_v2::Entity)
@@ -275,10 +281,19 @@ async fn test_sync_make_existing_column_unique() -> Result<(), DbErr> {
             .await?;
 
         #[cfg(feature = "sqlx-postgres")]
-        assert!(
-            pg_index_exists(db, "sync_user", "idx-sync_user-email").await?,
-            "unique index on `sync_user.email` should be created when column is made unique"
-        );
+        {
+            assert!(
+                pg_index_exists(db, "sync_user", "idx-sync_user-email").await?,
+                "unique index on `sync_user.email` should be created when column is made unique"
+            );
+
+            db.get_schema_builder()
+                .register(user_v1::Entity)
+                .sync(db)
+                .await?;
+            assert!(!pg_index_exists(db, "sync_user", "idx-sync_user-email").await?);
+            assert!(pg_index_exists(db, "sync_user", "sync_user_email_partial").await?);
+        }
     }
 
     Ok(())
@@ -343,6 +358,7 @@ async fn test_sync_non_default_schema() -> Result<(), DbErr> {
         // First sync: creates the table in the non-default schema
         db.get_schema_builder()
             .register(custom_schema_entity::Entity)
+            .register(item_v1::Entity)
             .sync(db)
             .await?;
 
@@ -356,11 +372,28 @@ async fn test_sync_non_default_schema() -> Result<(), DbErr> {
             "table should NOT exist in schema `public`"
         );
 
-        // Second sync: must not fail with "relation already exists"
+        // The standalone index shares its name with a UNIQUE constraint in public.
+        db.execute_unprepared(
+            "CREATE UNIQUE INDEX sync_item_name_key ON test_schema_2952.sync_custom_schema (name)",
+        )
+        .await?;
+
         db.get_schema_builder()
             .register(custom_schema_entity::Entity)
+            .register(item_v1::Entity)
             .sync(db)
             .await?;
+
+        assert!(
+            !pg_index_exists_in_schema(
+                db,
+                "test_schema_2952",
+                "sync_custom_schema",
+                "sync_item_name_key"
+            )
+            .await?
+        );
+        assert!(pg_index_exists(db, "sync_item", "sync_item_name_key").await?);
     }
 
     Ok(())
