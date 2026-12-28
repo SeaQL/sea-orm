@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 - Support joins in `Entity::load()` queries via a new trait `QueryJoin` https://github.com/SeaQL/sea-orm/pull/3213
 
+- Declare table-level indexes on an entity with `#[sea_orm(index("name", on(..)))]`, including composite, ordered and partial indexes. See `EntityName::table_indexes` https://github.com/SeaQL/sea-orm/pull/3231
+
 - Support invoking `sea-orm-cli` as a Cargo subcommand (`cargo sea generate entity`, `cargo sea migrate`) https://github.com/SeaQL/sea-orm/pull/3187
 
 - Add `from` and `to` to `#[sea_orm(has_many, via = "...")]` to choose which junction relations to use
