@@ -4,8 +4,7 @@ use proc_macro2::{Ident, TokenStream};
 use quote::{ToTokens, quote};
 use syn::{Data, DataEnum, DeriveInput, LitStr, Variant};
 
-define_attrs! {
-    #[attrs(sea_orm)]
+define_attrs! { sea_orm =>
     struct ColumnAttrs {
         column_name: Option<LitStr>,
         table_name: Option<LitStr>,

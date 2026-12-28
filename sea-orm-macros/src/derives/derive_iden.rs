@@ -12,8 +12,7 @@ pub(super) fn is_static_iden(name: &str) -> bool {
         && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
 }
 
-define_attrs! {
-    #[attrs(sea_orm)]
+define_attrs! { sea_orm =>
     struct IdenAttrs {
         iden: Option<LitStr>,
     }
