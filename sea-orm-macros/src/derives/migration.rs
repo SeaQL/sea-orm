@@ -1,32 +1,18 @@
-use proc_macro2::TokenStream;
-use quote::quote;
+use proc_macro2::{Ident, TokenStream};
+use quote::{ToTokens, quote};
 
-struct DeriveMigrationName {
-    ident: syn::Ident,
-}
+pub(crate) struct DeriveMigrationName<'a>(pub(crate) &'a Ident);
 
-impl DeriveMigrationName {
-    fn new(input: syn::DeriveInput) -> Self {
-        let ident = input.ident;
-
-        DeriveMigrationName { ident }
-    }
-
-    fn expand(&self) -> TokenStream {
-        let ident = &self.ident;
-
-        quote!(
+impl ToTokens for DeriveMigrationName<'_> {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        let ident = self.0;
+        tokens.extend(quote! {
             #[automatically_derived]
             impl sea_orm_migration::MigrationName for #ident {
                 fn name(&self) -> &str {
                     sea_orm_migration::util::get_file_stem(file!())
                 }
             }
-        )
+        });
     }
-}
-
-/// Method to derive a MigrationName
-pub fn expand_derive_migration_name(input: syn::DeriveInput) -> syn::Result<TokenStream> {
-    Ok(DeriveMigrationName::new(input).expand())
 }
