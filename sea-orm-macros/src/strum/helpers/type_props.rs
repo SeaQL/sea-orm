@@ -108,9 +108,8 @@ impl HasTypeProperties for DeriveInput {
 }
 
 impl StrumTypeProperties {
-    pub fn crate_module_path(&self) -> Path {
+    pub fn crate_module_path(self) -> Path {
         self.crate_module_path
-            .as_ref()
-            .map_or_else(|| parse_quote!(sea_orm::strum), |path| parse_quote!(#path))
+            .unwrap_or_else(|| parse_quote!(sea_orm::strum))
     }
 }
