@@ -510,7 +510,6 @@ mod tests {
 
     mod table_level_indexes {
         use crate as sea_orm;
-        use crate::ExprTrait;
         use crate::entity::prelude::*;
 
         #[sea_orm::model]
@@ -519,13 +518,8 @@ mod tests {
         #[sea_orm(index("idx_post_feed", on(author_id, created_at(desc), id(desc))))]
         #[sea_orm(
             index("uq_post_author_title", on(author_id, title), unique),
-            index("idx_post_active", on(title(asc)), where = Expr::col(Column::ArchivedAt).is_null())
+            index("idx_post_title", on(title(asc)))
         )]
-        #[sea_orm(index(
-            "idx_post_archived",
-            on(archived_at),
-            where = "archived_at IS NOT NULL"
-        ))]
         pub struct Model {
             #[sea_orm(primary_key)]
             pub id: i32,
@@ -533,47 +527,77 @@ mod tests {
             #[sea_orm(column_name = "headline")]
             pub title: String,
             pub created_at: i64,
+        }
+
+        impl ActiveModelBehavior for ActiveModel {}
+    }
+
+    mod partial_indexes {
+        use crate as sea_orm;
+        use crate::ExprTrait;
+        use crate::entity::prelude::*;
+
+        #[sea_orm::model]
+        #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+        #[sea_orm(table_name = "post")]
+        #[sea_orm(
+            index("idx_post_active", on(title), where = Expr::col(Column::ArchivedAt).is_null()),
+            index("uq_post_archived", on(title), unique, where = "archived_at IS NOT NULL")
+        )]
+        pub struct Model {
+            #[sea_orm(primary_key)]
+            pub id: i32,
+            #[sea_orm(column_name = "headline")]
+            pub title: String,
             pub archived_at: Option<i64>,
         }
 
         impl ActiveModelBehavior for ActiveModel {}
     }
 
+    fn index_sql<E: crate::EntityTrait>(entity: E, backend: DbBackend) -> Vec<String> {
+        Schema::new(backend)
+            .create_index_from_entity(entity)
+            .iter()
+            .map(|stmt| backend.build(stmt).sql)
+            .collect()
+    }
+
     #[test]
     fn test_create_index_from_entity_table_level() {
-        let expected: [(DbBackend, &[&str]); 3] = [
-            (
-                DbBackend::Sqlite,
-                &[
+        for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
+            assert_eq!(
+                index_sql(table_level_indexes::Entity, backend),
+                [
                     r#"CREATE INDEX "idx_post_feed" ON "post" ("author_id", "created_at" DESC, "id" DESC)"#,
                     r#"CREATE UNIQUE INDEX "uq_post_author_title" ON "post" ("author_id", "headline")"#,
-                    r#"CREATE INDEX "idx_post_active" ON "post" ("headline" ASC) WHERE "archived_at" IS NULL"#,
-                    r#"CREATE INDEX "idx_post_archived" ON "post" ("archived_at") WHERE archived_at IS NOT NULL"#,
+                    r#"CREATE INDEX "idx_post_title" ON "post" ("headline" ASC)"#,
                 ],
-            ),
-            (
-                DbBackend::Postgres,
-                &[
-                    r#"CREATE INDEX "idx_post_feed" ON "post" ("author_id", "created_at" DESC, "id" DESC)"#,
-                    r#"CREATE UNIQUE INDEX "uq_post_author_title" ON "post" ("author_id", "headline")"#,
-                    r#"CREATE INDEX "idx_post_active" ON "post" ("headline" ASC) WHERE "archived_at" IS NULL"#,
-                    r#"CREATE INDEX "idx_post_archived" ON "post" ("archived_at") WHERE archived_at IS NOT NULL"#,
+                "{backend:?}"
+            );
+        }
+        assert_eq!(
+            index_sql(table_level_indexes::Entity, DbBackend::MySql),
+            [
+                "CREATE INDEX `idx_post_feed` ON `post` (`author_id`, `created_at` DESC, `id` DESC)",
+                "CREATE UNIQUE INDEX `uq_post_author_title` ON `post` (`author_id`, `headline`)",
+                "CREATE INDEX `idx_post_title` ON `post` (`headline` ASC)",
+            ]
+        );
+    }
+
+    /// MySQL has no partial indexes.
+    #[test]
+    fn test_create_index_from_entity_partial() {
+        for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
+            assert_eq!(
+                index_sql(partial_indexes::Entity, backend),
+                [
+                    r#"CREATE INDEX "idx_post_active" ON "post" ("headline") WHERE "archived_at" IS NULL"#,
+                    r#"CREATE UNIQUE INDEX "uq_post_archived" ON "post" ("headline") WHERE archived_at IS NOT NULL"#,
                 ],
-            ),
-            // MySQL has no partial indexes, so only the indexes without `where` are checked.
-            (
-                DbBackend::MySql,
-                &[
-                    "CREATE INDEX `idx_post_feed` ON `post` (`author_id`, `created_at` DESC, `id` DESC)",
-                    "CREATE UNIQUE INDEX `uq_post_author_title` ON `post` (`author_id`, `headline`)",
-                ],
-            ),
-        ];
-        for (backend, expected) in expected {
-            let stmts = Schema::new(backend).create_index_from_entity(table_level_indexes::Entity);
-            let sql: Vec<_> = stmts.iter().map(|stmt| backend.build(stmt).sql).collect();
-            assert_eq!(sql.len(), 4, "{backend:?}");
-            assert_eq!(&sql[..expected.len()], expected, "{backend:?}");
+                "{backend:?}"
+            );
         }
     }
 

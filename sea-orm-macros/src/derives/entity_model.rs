@@ -48,7 +48,9 @@ pub fn expand_derive_entity_model(
                 } else if meta.path.is_ident("rename_all") {
                     rename_all = Some((&meta).try_into()?);
                 } else if meta.path.is_ident("index") {
-                    table_indexes.push(TableIndexAttr::parse(&meta)?);
+                    let index = TableIndexAttr::parse(&meta)?;
+                    index.check_unique_name(&table_indexes)?;
+                    table_indexes.push(index);
                 } else {
                     consume_meta(meta);
                 }
@@ -621,6 +623,9 @@ impl TableIndexAttr {
         syn::parse::Parser::parse2(
             syn::meta::parser(|meta| {
                 if meta.path.is_ident("on") {
+                    if columns.is_some() {
+                        return Err(meta.error("duplicate `on`"));
+                    }
                     let fields;
                     syn::parenthesized!(fields in meta.input);
                     let parsed = fields
@@ -630,8 +635,14 @@ impl TableIndexAttr {
                     }
                     columns = Some(parsed);
                 } else if meta.path.is_ident("unique") {
+                    if unique {
+                        return Err(meta.error("duplicate `unique`"));
+                    }
                     unique = true;
                 } else if meta.path.is_ident("where") {
+                    if condition.is_some() {
+                        return Err(meta.error("duplicate `where`"));
+                    }
                     condition = Some(meta.value()?.parse()?);
                 } else {
                     return Err(meta.error("expected `on(..)`, `unique` or `where = ..`"));
@@ -647,6 +658,16 @@ impl TableIndexAttr {
             unique,
             condition,
         })
+    }
+
+    fn check_unique_name(&self, others: &[Self]) -> syn::Result<()> {
+        if others.iter().any(|other| other.name == self.name) {
+            return Err(syn::Error::new(
+                self.name.span(),
+                format!("duplicate index name `{}`", self.name.value()),
+            ));
+        }
+        Ok(())
     }
 
     /// Expands into a named `IndexCreateStatement`; `Schema` sets the table.
@@ -726,10 +747,30 @@ mod table_index_tests {
                 quote!(#[sea_orm(index("idx", on(id(desc, nulls_last))))]),
                 "unexpected token",
             ),
+            (
+                quote!(#[sea_orm(index("idx", on(id), on(id)))]),
+                "duplicate `on`",
+            ),
+            (
+                quote!(#[sea_orm(index("idx", on(id), unique, unique))]),
+                "duplicate `unique`",
+            ),
+            (
+                quote!(#[sea_orm(index("idx", on(id), where = "a", where = "b"))]),
+                "duplicate `where`",
+            ),
+            (
+                quote!(#[sea_orm(index("idx", on(id)), index("idx", on(id), unique))]),
+                "duplicate index name `idx`",
+            ),
         ] {
             let attribute: Attribute = syn::parse_quote!(#attribute);
+            let mut indexes = Vec::new();
             let result = attribute.parse_nested_meta(|meta| {
-                TableIndexAttr::parse(&meta)?.expand(&[("id".into(), syn::parse_quote!(Id))])?;
+                let index = TableIndexAttr::parse(&meta)?;
+                index.check_unique_name(&indexes)?;
+                index.expand(&[("id".into(), syn::parse_quote!(Id))])?;
+                indexes.push(index);
                 Ok(())
             });
             let error = result.unwrap_err().to_string();

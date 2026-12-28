@@ -221,6 +221,110 @@ mod ledger_v2 {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
+// Scenario 8a: a partial unique index on a column, and a unique index.
+mod coupon_v1 {
+    use sea_orm::entity::prelude::*;
+
+    #[sea_orm::model]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "sync_coupon")]
+    #[sea_orm(index("uq_coupon_code", on(code), unique, where = "used_at IS NULL"))]
+    #[sea_orm(index("uq_coupon_batch", on(batch, code), unique))]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i32,
+        pub batch: i32,
+        pub code: String,
+        pub used_at: Option<i64>,
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+// Scenario 8b: the column becomes unique next to the partial index, and the other
+// index is renamed.
+mod coupon_v2 {
+    use sea_orm::entity::prelude::*;
+
+    #[sea_orm::model]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "sync_coupon")]
+    #[sea_orm(index("uq_coupon_code", on(code), unique, where = "used_at IS NULL"))]
+    #[sea_orm(index("uq_coupon_batch_code", on(batch, code), unique))]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i32,
+        pub batch: i32,
+        #[sea_orm(unique)]
+        pub code: String,
+        pub used_at: Option<i64>,
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+// Scenario 8c: the table-level indexes are removed.
+mod coupon_v3 {
+    use sea_orm::entity::prelude::*;
+
+    #[sea_orm::model]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "sync_coupon")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i32,
+        pub batch: i32,
+        #[sea_orm(unique)]
+        pub code: String,
+        pub used_at: Option<i64>,
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+/// A partial unique index does not make its column unique, and a table-level unique
+/// index that is renamed or removed is dropped. MySQL has no partial indexes.
+#[sea_orm_macros::test]
+#[cfg(any(feature = "sqlx-sqlite", feature = "sqlx-postgres"))]
+async fn test_sync_table_level_unique_indexes() -> Result<(), DbErr> {
+    let ctx = TestContext::new("test_sync_table_level_unique_indexes").await;
+    let db = &ctx.db;
+
+    #[cfg(feature = "schema-sync")]
+    {
+        async fn sync<E: EntityTrait>(
+            db: &DatabaseConnection,
+            entity: E,
+        ) -> Result<Vec<String>, DbErr> {
+            db.get_schema_builder().register(entity).sync(db).await?;
+            let mut names = index_names(db, "sync_coupon").await?;
+            names.retain(|name| name != "sync_coupon_pkey");
+            names.sort();
+            Ok(names)
+        }
+
+        assert_eq!(
+            sync(db, coupon_v1::Entity).await?,
+            ["uq_coupon_batch", "uq_coupon_code"]
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                sync(db, coupon_v2::Entity).await?,
+                [
+                    "idx-sync_coupon-code",
+                    "uq_coupon_batch_code",
+                    "uq_coupon_code"
+                ]
+            );
+        }
+        for _ in 0..2 {
+            assert_eq!(sync(db, coupon_v3::Entity).await?, ["idx-sync_coupon-code"]);
+        }
+    }
+
+    Ok(())
+}
+
 /// Table-level indexes are created on an existing table, matched by name on later
 /// syncs (no duplicate, no error), and a declared unique one is not dropped as stale.
 /// MySQL is excluded because it has no partial indexes.
