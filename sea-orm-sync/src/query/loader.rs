@@ -514,8 +514,54 @@ where
     if matches!(db_backend, DbBackend::Postgres) {
         prepare_condition_with_save_as::<Model>(table, from, to, keys)
     } else {
+        #[cfg(feature = "with-json")]
+        if let (DbBackend::Sqlite, Identity::Unary(to_col)) = (db_backend, to) {
+            use sea_query::{Func, Query};
+
+            if let Some(array) = json_array(keys) {
+                let values = Query::select()
+                    .column("value")
+                    .from_function(Func::cust("json_each").arg(array), "json_each")
+                    .take();
+                return Ok(Expr::col(table_column(table, to_col))
+                    .in_subquery(values)
+                    .into());
+            }
+        }
         column_tuple_in_condition_by_qualifier(table, to, keys, db_backend)
     }
+}
+
+// AI-generated:
+/// Encode single-column keys as a JSON array for SQLite's `json_each`.
+/// NULL keys are left out, since they match no row.
+///
+/// Returns `None` if a key wouldn't come back as the same SQLite value. Integers above
+/// `i64::MAX` become REAL, and strings can be cut at NUL.
+#[cfg(feature = "with-json")]
+fn json_array(keys: &[ValueTuple]) -> Option<String> {
+    use itertools::Itertools;
+    use sea_query::Value;
+
+    let values = keys
+        .iter()
+        .unique()
+        .filter(|key| !matches!(key, ValueTuple::One(value) if !value.is_some()))
+        .map(|key| match key {
+            ValueTuple::One(Value::TinyInt(Some(v))) => Some((*v).into()),
+            ValueTuple::One(Value::SmallInt(Some(v))) => Some((*v).into()),
+            ValueTuple::One(Value::Int(Some(v))) => Some((*v).into()),
+            ValueTuple::One(Value::BigInt(Some(v))) => Some((*v).into()),
+            ValueTuple::One(Value::TinyUnsigned(Some(v))) => Some((*v).into()),
+            ValueTuple::One(Value::SmallUnsigned(Some(v))) => Some((*v).into()),
+            ValueTuple::One(Value::Unsigned(Some(v))) => Some((*v).into()),
+            ValueTuple::One(Value::BigUnsigned(Some(v))) => i64::try_from(*v).ok().map(Into::into),
+            ValueTuple::One(Value::String(Some(v))) if !v.contains('\0') => Some(v.as_str().into()),
+            _ => None,
+        })
+        .collect::<Option<Vec<serde_json::Value>>>()?;
+
+    Some(serde_json::Value::Array(values).to_string())
 }
 
 struct DirectRelation {
@@ -2616,6 +2662,46 @@ mod tests {
             sql::<Model>(Column::Id, [PgVector::from(vec![1.0]).into()]),
             r#"("child"."key") IN (('[1]'))"#
         );
+    }
+
+    #[cfg(feature = "with-json")]
+    #[test]
+    fn test_prepare_condition_sqlite() {
+        use super::prepare_condition;
+        use crate::{DbBackend, IntoIdentity, tests_cfg::cake};
+        use sea_query::{IntoIden, Query, SqliteQueryBuilder, Value, ValueTuple};
+
+        fn sql(keys: impl IntoIterator<Item = Value>) -> String {
+            let keys: Vec<_> = keys.into_iter().map(ValueTuple::One).collect();
+            let condition = prepare_condition::<cake::Model>(
+                &"child".into_iden(),
+                &cake::Column::Id.into_identity(),
+                &"key".into_identity(),
+                &keys,
+                DbBackend::Sqlite,
+            )
+            .unwrap();
+            let sql = Query::select()
+                .cond_where(condition)
+                .to_string(SqliteQueryBuilder);
+            sql.strip_prefix(r#"SELECT  WHERE "#).unwrap().to_owned()
+        }
+
+        assert_eq!(
+            sql([Some(1), None, Some(2), Some(1)].map(Value::Int)),
+            r#""child"."key" IN (SELECT "value" FROM json_each('[1,2]') AS "json_each")"#
+        );
+        assert_eq!(
+            sql(["a".into(), "b\"".into()]),
+            r#""child"."key" IN (SELECT "value" FROM json_each('["a","b\""]') AS "json_each")"#
+        );
+
+        assert_eq!(sql([1.5.into()]), r#""child"."key" IN (1.5)"#);
+        assert_eq!(
+            sql([u64::MAX.into()]),
+            r#""child"."key" IN (18446744073709551615)"#
+        );
+        assert!(!sql(["a\0b".into()]).contains("json_each"));
     }
 
     #[test]
