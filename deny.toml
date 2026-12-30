@@ -19,6 +19,7 @@ allow-build-scripts = [
     { crate = "async-io" },
     { crate = "bigdecimal" },
     { crate = "borsh" },
+    { crate = "cpufeatures" },
     { crate = "crossbeam-utils" },
     { crate = "crunchy" },
     { crate = "generic-array" },
