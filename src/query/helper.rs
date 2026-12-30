@@ -336,7 +336,7 @@ pub trait QuerySelect: Sized {
     ///         .distinct()
     ///         .build(DbBackend::MySql)
     ///         .to_string(),
-    ///     "SELECT DISTINCT `cake`.`id`, `cake`.`name` FROM `cake` WHERE `cake`.`name` LIKE '%cheese%'"
+    ///     "SELECT DISTINCT `cake`.`id`, `cake`.`name` FROM `cake` WHERE `cake`.`name` LIKE '%cheese%' ESCAPE '\\\\'"
     /// );
     /// ```
     fn distinct(mut self) -> Self {
@@ -362,7 +362,7 @@ pub trait QuerySelect: Sized {
     ///         .distinct_on([(cake::Entity, cake::Column::Name)])
     ///         .build(DbBackend::Postgres)
     ///         .to_string(),
-    ///     r#"SELECT DISTINCT ON ("cake"."name") "cake"."id", "cake"."name" FROM "cake" WHERE "cake"."name" LIKE '%cheese%'"#
+    ///     r#"SELECT DISTINCT ON ("cake"."name") "cake"."id", "cake"."name" FROM "cake" WHERE "cake"."name" LIKE '%cheese%' ESCAPE E'\\'"#
     /// );
     /// ```
     fn distinct_on<T, I>(mut self, cols: I) -> Self
@@ -742,7 +742,7 @@ pub trait QueryFilter: Sized {
     ///         .filter(conditions)
     ///         .build(DbBackend::MySql)
     ///         .to_string(),
-    ///     "SELECT `cake`.`id`, `cake`.`name` FROM `cake` WHERE `cake`.`name` LIKE '%cheese%'"
+    ///     "SELECT `cake`.`id`, `cake`.`name` FROM `cake` WHERE `cake`.`name` LIKE '%cheese%' ESCAPE '\\\\'"
     /// );
     /// assert_eq!(
     ///     cake::Entity::find()
@@ -770,7 +770,7 @@ pub trait QueryFilter: Sized {
     ///         )
     ///         .build(DbBackend::MySql)
     ///         .to_string(),
-    ///     "SELECT `cake`.`id`, `cake`.`name` FROM `cake` WHERE `cake`.`name` LIKE '%cheese%'"
+    ///     "SELECT `cake`.`id`, `cake`.`name` FROM `cake` WHERE `cake`.`name` LIKE '%cheese%' ESCAPE '\\\\'"
     /// );
     /// ```
     ///

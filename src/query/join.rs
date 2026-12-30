@@ -323,7 +323,7 @@ mod tests {
             [
                 "SELECT `cake`.`id`, `cake`.`name` FROM `cake`",
                 "INNER JOIN `fruit` ON `cake`.`id` = `fruit`.`cake_id`",
-                "WHERE `fruit`.`name` LIKE \'%cherry%\'"
+                "WHERE `fruit`.`name` LIKE '%cherry%' ESCAPE '\\\\'"
             ]
             .join(" ")
         );

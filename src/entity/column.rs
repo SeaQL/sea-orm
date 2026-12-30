@@ -2,7 +2,8 @@ use crate::{
     ColumnDef, ColumnType, DbBackend, EntityName, Iden, IdenStatic, IntoSimpleExpr, Iterable,
 };
 use sea_query::{
-    BinOper, DynIden, Expr, ExprTrait, IntoIden, IntoLikeExpr, SeaRc, SelectStatement, Value,
+    BinOper, DynIden, Expr, ExprTrait, IntoIden, IntoLikeExpr, LikeExpr, SeaRc, SelectStatement,
+    Value,
 };
 use std::{borrow::Cow, str::FromStr};
 
@@ -309,15 +310,15 @@ pub trait ColumnTrait: IdenStatic + Iterable + FromStr {
     ///         .filter(cake::Column::Name.starts_with("cheese"))
     ///         .build(DbBackend::MySql)
     ///         .to_string(),
-    ///     "SELECT `cake`.`id`, `cake`.`name` FROM `cake` WHERE `cake`.`name` LIKE 'cheese%'"
+    ///     "SELECT `cake`.`id`, `cake`.`name` FROM `cake` WHERE `cake`.`name` LIKE 'cheese%' ESCAPE '\\\\'"
     /// );
     /// ```
     fn starts_with<T>(&self, s: T) -> Expr
     where
         T: Into<String>,
     {
-        let pattern = format!("{}%", s.into());
-        Expr::col(self.as_column_ref()).like(pattern)
+        let pattern = format!("{}%", escape_like_wildcards(&s.into()));
+        Expr::col(self.as_column_ref()).like(LikeExpr::new(pattern).escape('\\'))
     }
 
     /// This is a simplified shorthand for a more general `like` method.
@@ -333,15 +334,15 @@ pub trait ColumnTrait: IdenStatic + Iterable + FromStr {
     ///         .filter(cake::Column::Name.ends_with("cheese"))
     ///         .build(DbBackend::MySql)
     ///         .to_string(),
-    ///     "SELECT `cake`.`id`, `cake`.`name` FROM `cake` WHERE `cake`.`name` LIKE '%cheese'"
+    ///     "SELECT `cake`.`id`, `cake`.`name` FROM `cake` WHERE `cake`.`name` LIKE '%cheese' ESCAPE '\\\\'"
     /// );
     /// ```
     fn ends_with<T>(&self, s: T) -> Expr
     where
         T: Into<String>,
     {
-        let pattern = format!("%{}", s.into());
-        Expr::col(self.as_column_ref()).like(pattern)
+        let pattern = format!("%{}", escape_like_wildcards(&s.into()));
+        Expr::col(self.as_column_ref()).like(LikeExpr::new(pattern).escape('\\'))
     }
 
     /// This is a simplified shorthand for a more general `like` method.
@@ -357,15 +358,15 @@ pub trait ColumnTrait: IdenStatic + Iterable + FromStr {
     ///         .filter(cake::Column::Name.contains("cheese"))
     ///         .build(DbBackend::MySql)
     ///         .to_string(),
-    ///     "SELECT `cake`.`id`, `cake`.`name` FROM `cake` WHERE `cake`.`name` LIKE '%cheese%'"
+    ///     "SELECT `cake`.`id`, `cake`.`name` FROM `cake` WHERE `cake`.`name` LIKE '%cheese%' ESCAPE '\\\\'"
     /// );
     /// ```
     fn contains<T>(&self, s: T) -> Expr
     where
         T: Into<String>,
     {
-        let pattern = format!("%{}%", s.into());
-        Expr::col(self.as_column_ref()).like(pattern)
+        let pattern = format!("%{}%", escape_like_wildcards(&s.into()));
+        Expr::col(self.as_column_ref()).like(LikeExpr::new(pattern).escape('\\'))
     }
 
     bind_func_no_params!(max);
@@ -582,6 +583,19 @@ impl ColumnTypeTrait for ColumnDef {
     fn get_enum_name(&self) -> Option<&DynIden> {
         enum_name(&self.col_type)
     }
+}
+
+/// Escape LIKE wildcard characters (`%`, `_`, `\`) in user input so that
+/// `starts_with`, `ends_with`, and `contains` match the literal string.
+fn escape_like_wildcards(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn enum_name(col_type: &ColumnType) -> Option<&DynIden> {

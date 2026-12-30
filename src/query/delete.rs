@@ -148,7 +148,7 @@ impl Delete {
     ///         .filter(fruit::Column::Name.contains("Apple"))
     ///         .build(DbBackend::Postgres)
     ///         .to_string(),
-    ///     r#"DELETE FROM "fruit" WHERE "fruit"."name" LIKE '%Apple%'"#,
+    ///     r#"DELETE FROM "fruit" WHERE "fruit"."name" LIKE '%Apple%' ESCAPE E'\\'"#,
     /// );
     /// ```
     pub fn many<E>(entity: E) -> DeleteMany<E>
@@ -308,7 +308,7 @@ mod tests {
                 .filter(fruit::Column::Name.contains("Cheese"))
                 .build(DbBackend::Postgres)
                 .to_string(),
-            r#"DELETE FROM "fruit" WHERE "fruit"."name" LIKE '%Cheese%'"#,
+            r#"DELETE FROM "fruit" WHERE "fruit"."name" LIKE '%Cheese%' ESCAPE E'\\'"#,
         );
     }
 }

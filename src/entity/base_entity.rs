@@ -790,7 +790,7 @@ pub trait EntityTrait: EntityName {
     ///     db.into_transaction_log(),
     ///     [Transaction::from_sql_and_values(
     ///         DbBackend::Postgres,
-    ///         r#"UPDATE "fruit" SET "name" = $1 WHERE "fruit"."id" = $2 AND "fruit"."name" LIKE $3 RETURNING "id", "name", "cake_id""#,
+    ///         r#"UPDATE "fruit" SET "name" = $1 WHERE "fruit"."id" = $2 AND "fruit"."name" LIKE $3 ESCAPE E'\\' RETURNING "id", "name", "cake_id""#,
     ///         ["Orange".into(), 1i32.into(), "%orange%".into()]
     ///     )]);
     /// #
@@ -849,7 +849,7 @@ pub trait EntityTrait: EntityName {
     ///     [
     ///         Transaction::from_sql_and_values(
     ///             DbBackend::MySql,
-    ///             r#"UPDATE `fruit` SET `name` = ? WHERE `fruit`.`id` = ? AND `fruit`.`name` LIKE ?"#,
+    ///             r#"UPDATE `fruit` SET `name` = ? WHERE `fruit`.`id` = ? AND `fruit`.`name` LIKE ? ESCAPE '\\'"#,
     ///             ["Orange".into(), 1i32.into(), "%orange%".into()]
     ///         ),
     ///         Transaction::from_sql_and_values(
@@ -909,7 +909,7 @@ pub trait EntityTrait: EntityName {
     ///     db.into_transaction_log(),
     ///     [Transaction::from_sql_and_values(
     ///         DbBackend::Postgres,
-    ///         r#"UPDATE "fruit" SET "cake_id" = $1 WHERE "fruit"."name" LIKE $2"#,
+    ///         r#"UPDATE "fruit" SET "cake_id" = $1 WHERE "fruit"."name" LIKE $2 ESCAPE E'\\'"#,
     ///         [Value::Int(None), "%Apple%".into()]
     ///     )]
     /// );
@@ -1014,7 +1014,7 @@ pub trait EntityTrait: EntityName {
     ///     db.into_transaction_log(),
     ///     [Transaction::from_sql_and_values(
     ///         DbBackend::Postgres,
-    ///         r#"DELETE FROM "fruit" WHERE "fruit"."name" LIKE $1"#,
+    ///         r#"DELETE FROM "fruit" WHERE "fruit"."name" LIKE $1 ESCAPE E'\\'"#,
     ///         ["%Apple%".into()]
     ///     )]
     /// );

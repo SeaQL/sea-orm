@@ -131,7 +131,7 @@ impl Update {
     ///         .filter(fruit::Column::Name.contains("Apple"))
     ///         .build(DbBackend::Postgres)
     ///         .to_string(),
-    ///     r#"UPDATE "fruit" SET "name" = 'Golden Apple' WHERE "fruit"."name" LIKE '%Apple%'"#,
+    ///     r#"UPDATE "fruit" SET "name" = 'Golden Apple' WHERE "fruit"."name" LIKE '%Apple%' ESCAPE E'\\'"#,
     /// );
     /// ```
     pub fn many<E>(entity: E) -> UpdateMany<E>
