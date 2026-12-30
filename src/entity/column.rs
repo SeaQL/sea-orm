@@ -585,6 +585,7 @@ impl ColumnTypeTrait for ColumnDef {
     }
 }
 
+// AI-generated: doc comment
 /// Escape LIKE wildcard characters (`%`, `_`, `\`) in user input so that
 /// `starts_with`, `ends_with`, and `contains` match the literal string.
 fn escape_like_wildcards(s: &str) -> String {

@@ -1,3 +1,4 @@
+// AI-generated: test file
 //! SQLite integration test: verify LIKE escaping with actual database execution.
 //! Run: cargo test -p sea-orm --test like_escape_sqlite --features sqlx-sqlite,runtime-tokio
 
