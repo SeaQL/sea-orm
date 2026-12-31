@@ -1,12 +1,12 @@
 use super::{returning_all, returning_all_columns, returning_one};
 use crate::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, Insert, InsertMany,
-    IntoActiveModel, Iterable, PrimaryKeyToColumn, PrimaryKeyTrait, TryFromU64, TryInsert,
-    error::*,
+    IntoActiveModel, Iterable, PrimaryKeyToColumn, PrimaryKeyTrait, QueryResult, TryFromU64,
+    TryInsert, error::*,
 };
 use futures_util::FutureExt;
 use futures_util::TryFutureExt;
-use sea_query::{FromValueTuple, Iden, InsertStatement, Query, ReturningClause, ValueTuple};
+use sea_query::{FromValueTuple, InsertStatement, Query, ReturningClause, ValueTuple};
 use std::{future::Future, marker::PhantomData};
 
 type PrimaryKey<A> = <<A as ActiveModelTrait>::Entity as EntityTrait>::PrimaryKey;
@@ -380,12 +380,7 @@ where
             if returning {
                 let mut rows = db.query_all(&self.query).await?;
                 let row = rows.pop().ok_or(DbErr::RecordNotInserted)?;
-                let cols = PrimaryKey::<A>::iter()
-                    .map(|col| col.to_string())
-                    .collect::<Vec<_>>();
-                let last_insert_id = row
-                    .try_get_many("", cols.as_ref())
-                    .map_err(|_| DbErr::UnpackInsertId)?;
+                let last_insert_id = decode_returning_pk::<A>(&row)?;
                 Ok(InsertResult { last_insert_id })
             } else {
                 let res = db.execute(&self.query).await?;
@@ -482,15 +477,9 @@ where
             self.query.returning(returning_pk::<A>(db_backend));
             async move {
                 let rows = db.query_all(&self.query).await?;
-                let cols = PrimaryKey::<A>::iter()
-                    .map(|col| col.to_string())
-                    .collect::<Vec<_>>();
-                let mut keys = Vec::new();
+                let mut keys = Vec::with_capacity(rows.len());
                 for row in rows {
-                    keys.push(
-                        row.try_get_many("", cols.as_ref())
-                            .map_err(|_| DbErr::UnpackInsertId)?,
-                    );
+                    keys.push(decode_returning_pk::<A>(&row)?);
                 }
                 Ok(keys)
             }
@@ -542,6 +531,33 @@ where
     }))
 }
 
+/// Decode the primary key returned by [`returning_pk`].
+///
+/// `sea_query::ReturningClause::Exprs` cannot emit `AS <alias>` clauses, so
+/// backends like SQLite name `select_as` expressions after the SQL expression
+/// (e.g. `CAST("id" AS INTEGER)`) rather than the column name. Decoding by
+/// column position matches the exact order emitted by [`returning_pk`], while
+/// `MockDatabase` rows keep name-based lookup because mock fixtures may include
+/// extra non-PK columns in `BTreeMap` order.
+fn decode_returning_pk<A>(row: &QueryResult) -> Result<PrimaryKeyValue<A>, DbErr>
+where
+    A: ActiveModelTrait,
+{
+    #[cfg(feature = "mock")]
+    if matches!(row.row, crate::QueryResultRow::Mock(_)) {
+        use sea_query::Iden;
+
+        let cols = PrimaryKey::<A>::iter()
+            .map(|col| col.to_string())
+            .collect::<Vec<_>>();
+        return row
+            .try_get_many("", cols.as_ref())
+            .map_err(|_| DbErr::UnpackInsertId);
+    }
+    row.try_get_many_by_index()
+        .map_err(|_| DbErr::UnpackInsertId)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{
@@ -581,5 +597,67 @@ mod tests {
                 "Failed to find inserted item".to_owned()
             ))
         );
+    }
+
+    #[cfg(all(
+        feature = "sqlx-sqlite",
+        feature = "sqlite-use-returning-for-3_35",
+        feature = "runtime-tokio"
+    ))]
+    #[tokio::test]
+    async fn returning_pk_with_select_as_sqlite() -> Result<(), DbErr> {
+        use crate::{ConnectionTrait, Database, DbBackend, EntityTrait, Schema, Set};
+
+        mod item {
+            use crate as sea_orm;
+            use crate::entity::prelude::*;
+
+            #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+            #[sea_orm(table_name = "returning_pk_select_as_item")]
+            pub struct Model {
+                #[sea_orm(
+                    primary_key,
+                    auto_increment = false,
+                    select_as = "INTEGER",
+                    save_as = "TEXT"
+                )]
+                pub id: i32,
+                pub name: String,
+            }
+
+            #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+            pub enum Relation {}
+
+            impl ActiveModelBehavior for ActiveModel {}
+        }
+
+        let db = Database::connect("sqlite::memory:").await?;
+        let schema = Schema::new(DbBackend::Sqlite);
+        db.execute(&schema.create_table_from_entity(item::Entity))
+            .await?;
+
+        let inserted = item::Entity::insert(item::ActiveModel {
+            id: Set(42),
+            name: Set("alpha".to_owned()),
+        })
+        .exec(&db)
+        .await?;
+        assert_eq!(inserted.last_insert_id, 42);
+
+        let keys = item::Entity::insert_many([
+            item::ActiveModel {
+                id: Set(43),
+                name: Set("beta".to_owned()),
+            },
+            item::ActiveModel {
+                id: Set(44),
+                name: Set("gamma".to_owned()),
+            },
+        ])
+        .exec_with_returning_keys(&db)
+        .await?;
+        assert_eq!(keys, vec![43, 44]);
+
+        Ok(())
     }
 }
