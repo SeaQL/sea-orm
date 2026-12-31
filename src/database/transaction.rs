@@ -173,13 +173,9 @@ impl DatabaseTransaction {
                                 }
                                 #[cfg(feature = "sqlx-postgres")]
                                 InnerConnection::Postgres(c) => {
-                                    use crate::driver::sqlx_postgres::set_transaction_config;
+                                    use crate::driver::sqlx_postgres::begin_transaction;
 
-                                    PgTransactionManager::begin(c, None)
-                                        .await
-                                        .map_err(sqlx_error_to_query_err)?;
-                                    // in PostgreSQL SET TRANSACTION operations must be executed inside transaction
-                                    set_transaction_config(c, _isolation_level, _access_mode).await
+                                    begin_transaction(c, _isolation_level, _access_mode).await
                                 }
                                 #[cfg(feature = "sqlx-sqlite")]
                                 InnerConnection::Sqlite(c) => {
@@ -1176,5 +1172,69 @@ where
 {
     fn from(e: DbErr) -> Self {
         Self::Connection(e)
+    }
+}
+
+#[cfg(any(test, feature = "sqlx-postgres"))]
+pub(crate) fn postgres_transaction_sql(
+    nested: bool,
+    isolation_level: Option<IsolationLevel>,
+    access_mode: Option<AccessMode>,
+) -> Option<String> {
+    use std::fmt::Write;
+
+    if isolation_level.is_none() && access_mode.is_none() {
+        return None;
+    }
+
+    // SAVEPOINT takes no transaction modes
+    let mut sql = String::from(if nested { "SET TRANSACTION" } else { "BEGIN" });
+    if let Some(level) = isolation_level {
+        write!(&mut sql, " ISOLATION LEVEL {level}").expect("Infallible");
+    }
+    if let Some(mode) = access_mode {
+        write!(&mut sql, " {mode}").expect("Infallible");
+    }
+    Some(sql)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn test_postgres_transaction_sql() {
+        let level = Some(IsolationLevel::Serializable);
+        let mode = Some(AccessMode::ReadOnly);
+
+        for (nested, level, mode, expected) in [
+            (false, None, None, None),
+            (
+                false,
+                level,
+                None,
+                Some("BEGIN ISOLATION LEVEL SERIALIZABLE"),
+            ),
+            (false, None, mode, Some("BEGIN READ ONLY")),
+            (
+                false,
+                level,
+                mode,
+                Some("BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY"),
+            ),
+            (true, None, None, None),
+            (
+                true,
+                level,
+                mode,
+                Some("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE READ ONLY"),
+            ),
+        ] {
+            assert_eq!(
+                postgres_transaction_sql(nested, level, mode).as_deref(),
+                expected
+            );
+        }
     }
 }

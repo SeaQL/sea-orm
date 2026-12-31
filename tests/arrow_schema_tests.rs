@@ -274,6 +274,8 @@ mod special_types_entity {
         pub bin_val: Vec<u8>,
         #[sea_orm(column_type = "VarBinary(StringLen::N(256))")]
         pub varbin_val: Vec<u8>,
+        #[sea_orm(arrow_byte_width = 16)]
+        pub digest: Option<Vec<u8>>,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -510,6 +512,7 @@ fn test_special_types() {
     assert_eq!(fields[4].data_type(), &DataType::Binary);
     // VarBinary -> Binary
     assert_eq!(fields[5].data_type(), &DataType::Binary);
+    assert_eq!(fields[6].data_type(), &DataType::FixedSizeBinary(16));
 }
 
 #[test]
@@ -645,6 +648,7 @@ mod chrono_schema_tests {
             pub datetime_val: ChronoDateTime,
             pub datetime_utc: ChronoDateTimeUtc,
             pub optional_date: Option<ChronoDate>,
+            pub qualified_utc: Option<chrono::DateTime<chrono::Utc>>,
         }
 
         impl ActiveModelBehavior for ActiveModel {}
@@ -713,6 +717,10 @@ mod chrono_schema_tests {
         assert_eq!(fields[4].name(), "datetime_utc");
         assert_eq!(
             fields[4].data_type(),
+            &DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
+        );
+        assert_eq!(
+            fields[6].data_type(),
             &DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
         );
     }

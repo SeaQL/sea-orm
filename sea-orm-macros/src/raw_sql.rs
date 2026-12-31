@@ -1,49 +1,59 @@
-use proc_macro2::TokenStream;
-use quote::quote;
+use proc_macro2::{Span, TokenStream};
+use quote::{ToTokens, quote};
 use syn::{
     Ident, LitStr, Token,
     parse::{Parse, ParseStream},
 };
 
-struct CallArgs {
+pub(crate) struct RawSql {
     backend: Ident,
-    _comma: Token![,],
+    builder: Ident,
     sql_string: LitStr,
 }
 
-impl Parse for CallArgs {
-    fn parse(input: ParseStream) -> syn::Result<Self> {
-        Ok(CallArgs {
-            backend: input.parse()?,
-            _comma: input.parse()?,
-            sql_string: input.parse()?,
+impl Parse for RawSql {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let backend: Ident = input.parse()?;
+        input.parse::<Token![,]>()?;
+        let sql_string = input.parse()?;
+
+        let builder = if backend == "MySql" {
+            "MysqlQueryBuilder"
+        } else if backend == "Postgres" {
+            "PostgresQueryBuilder"
+        } else if backend == "Sqlite" {
+            "SqliteQueryBuilder"
+        } else {
+            return Err(syn::Error::new(
+                backend.span(),
+                format!("unsupported backend `{backend}`. Use `MySql`, `Postgres`, or `Sqlite`"),
+            ));
+        };
+
+        Ok(Self {
+            backend,
+            builder: Ident::new(builder, Span::call_site()),
+            sql_string,
         })
     }
 }
 
-pub fn expand(input: proc_macro::TokenStream) -> syn::Result<TokenStream> {
-    let CallArgs {
-        backend,
-        sql_string,
-        ..
-    } = syn::parse(input)?;
+impl ToTokens for RawSql {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        let Self {
+            backend,
+            builder,
+            sql_string,
+        } = self;
+        tokens.extend(quote! {{
+            use sea_orm::sea_query;
 
-    let builder = match backend.to_string().as_str() {
-        "MySql" => quote!(MysqlQueryBuilder),
-        "Postgres" => quote!(PostgresQueryBuilder),
-        "Sqlite" => quote!(SqliteQueryBuilder),
-        backend => panic!("Unsupported backend {backend}"),
-    };
-
-    Ok(quote! {{
-        use sea_orm::sea_query;
-
-        let query = sea_query::raw_query!(#builder, #sql_string);
-
-        sea_orm::Statement {
-            sql: query.sql,
-            values: Some(query.values),
-            db_backend: sea_orm::DbBackend::#backend,
-        }
-    }})
+            let query = sea_query::raw_query!(#builder, #sql_string);
+            sea_orm::Statement {
+                sql: query.sql,
+                values: Some(query.values),
+                db_backend: sea_orm::DbBackend::#backend,
+            }
+        }});
+    }
 }

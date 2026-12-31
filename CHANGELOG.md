@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 - Support joins in `Entity::load()` queries via a new trait `QueryJoin` https://github.com/SeaQL/sea-orm/pull/3213
 
+- Declare table-level indexes on an entity with `#[sea_orm(index("name", on(..)))]`, including composite, ordered and partial indexes. See `EntityName::table_indexes` https://github.com/SeaQL/sea-orm/pull/3231
+
 - Support invoking `sea-orm-cli` as a Cargo subcommand (`cargo sea generate entity`, `cargo sea migrate`) https://github.com/SeaQL/sea-orm/pull/3187
 
 - Add `from` and `to` to `#[sea_orm(has_many, via = "...")]` to choose which junction relations to use
@@ -126,6 +128,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
     | `DatabaseExecutor`                                                                       | `execute_raw`, `query_one_raw`, `query_all_raw`      |             16 |            16 |    N/A |          400 |         208 | -48.0% |
     | `DatabaseExecutor`                                                                       | `execute_unprepared`                                 |             16 |            16 |    N/A |          232 |         128 | -44.8% |
 
+- Improve the error message for unsupported backends in `raw_sql!` 
+
 ### Bug Fixes
 
 - Fix compilation failures with the `proxy` feature https://github.com/SeaQL/sea-orm/pull/3220
@@ -153,6 +157,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 ### Compatibility Notes
 
 - Update the declared MSRV of `sea-orm-cli` to Rust 1.94, matching its existing SQLx 0.9 dependency requirement https://github.com/SeaQL/sea-orm/pull/3187
+
+- Derive macros now report compile errors for unknown, duplicate, or conflicting `#[sea_orm(...)]` options that they previously accepted.
 
 ## [2.0.4](changelog/2.0.4.md) - 2026-09-27
 

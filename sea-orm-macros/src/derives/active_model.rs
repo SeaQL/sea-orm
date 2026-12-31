@@ -1,73 +1,33 @@
+use super::model_schema::{ModelField, ModelSchema};
 #[cfg(feature = "with-json")]
 use super::serde_attributes::SerdeMeta;
-use super::util::{escape_rust_keyword, field_not_ignored, trim_starting_raw_identifier};
-use heck::ToUpperCamelCase;
 #[cfg(feature = "with-json")]
 use proc_macro2::Span;
 use proc_macro2::{Ident, TokenStream};
-use quote::{format_ident, quote};
-use syn::{Data, DataStruct, DeriveInput, Expr, Fields, FieldsNamed, LitStr, Type, Visibility};
+#[cfg(feature = "with-json")]
+use quote::format_ident;
+use quote::{ToTokens, quote};
 
-struct ActiveModelField<'a> {
-    ident: &'a Ident,
-    column: Ident,
-    ty: &'a Type,
+pub(super) struct ActiveModelTraitMethods<'a> {
+    pub(super) fields: Vec<&'a Ident>,
+    columns: Vec<&'a Ident>,
 }
 
-pub(super) struct ActiveModelFields<'a>(Vec<ActiveModelField<'a>>);
-
-impl<'a> ActiveModelFields<'a> {
-    pub(super) fn new(model_fields: &'a FieldsNamed) -> syn::Result<Self> {
-        let mut fields = Vec::new();
-
-        for field in model_fields.named.iter().filter(|f| field_not_ignored(f)) {
-            let field_ident = field.ident.as_ref().expect("named fields have identifiers");
-
-            let ident = field_ident.to_string();
-            let ident = trim_starting_raw_identifier(ident).to_upper_camel_case();
-            let ident = escape_rust_keyword(ident);
-            let mut ident = format_ident!("{}", &ident);
-            field
-                .attrs
-                .iter()
-                .filter(|attr| attr.path().is_ident("sea_orm"))
-                .try_for_each(|attr| {
-                    attr.parse_nested_meta(|meta| {
-                        if meta.path.is_ident("enum_name") {
-                            let litstr: LitStr = meta.value()?.parse()?;
-                            ident = syn::parse_str(&litstr.value()).unwrap();
-                        } else {
-                            // Reads the value expression to advance the parse stream.
-                            // Some parameters, such as `primary_key`, do not have any value,
-                            // so ignoring an error occurred here.
-                            let _: Option<Expr> = meta.value().and_then(|v| v.parse()).ok();
-                        }
-
-                        Ok(())
-                    })
-                })?;
-
-            fields.push(ActiveModelField {
-                ident: field_ident,
-                column: ident,
-                ty: &field.ty,
-            });
-        }
-
-        Ok(Self(fields))
+impl<'a> FromIterator<(&'a Ident, &'a Ident)> for ActiveModelTraitMethods<'a> {
+    fn from_iter<I: IntoIterator<Item = (&'a Ident, &'a Ident)>>(iter: I) -> Self {
+        let (fields, columns) = iter.into_iter().unzip();
+        Self { fields, columns }
     }
+}
 
-    pub(super) fn impl_active_model_trait_methods(&self) -> TokenStream {
-        let (fields, names): (Vec<_>, Vec<_>) = self
-            .0
-            .iter()
-            .map(|field| (field.ident, &field.column))
-            .unzip();
+impl ToTokens for ActiveModelTraitMethods<'_> {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        let Self { fields, columns } = self;
 
-        quote!(
+        tokens.extend(quote!(
             fn take(&mut self, c: <Self::Entity as sea_orm::EntityTrait>::Column) -> sea_orm::ActiveValue<sea_orm::Value> {
                 match c {
-                    #(<Self::Entity as sea_orm::EntityTrait>::Column::#names => {
+                    #(<Self::Entity as sea_orm::EntityTrait>::Column::#columns => {
                         let mut value = sea_orm::ActiveValue::NotSet;
                         std::mem::swap(&mut value, &mut self.#fields);
                         value.into_wrapped_value()
@@ -78,21 +38,21 @@ impl<'a> ActiveModelFields<'a> {
 
             fn get(&self, c: <Self::Entity as sea_orm::EntityTrait>::Column) -> sea_orm::ActiveValue<sea_orm::Value> {
                 match c {
-                    #(<Self::Entity as sea_orm::EntityTrait>::Column::#names => self.#fields.clone().into_wrapped_value(),)*
+                    #(<Self::Entity as sea_orm::EntityTrait>::Column::#columns => self.#fields.clone().into_wrapped_value(),)*
                     _ => sea_orm::ActiveValue::NotSet,
                 }
             }
 
             fn set_if_not_equals(&mut self, c: <Self::Entity as sea_orm::EntityTrait>::Column, v: sea_orm::Value) {
                 match c {
-                    #(<Self::Entity as sea_orm::EntityTrait>::Column::#names => self.#fields.set_if_not_equals(v.unwrap()),)*
+                    #(<Self::Entity as sea_orm::EntityTrait>::Column::#columns => self.#fields.set_if_not_equals(v.unwrap()),)*
                     _ => (),
                 }
             }
 
             fn try_set(&mut self, c: <Self::Entity as sea_orm::EntityTrait>::Column, v: sea_orm::Value) -> Result<(), sea_orm::DbErr> {
                 match c {
-                    #(<Self::Entity as sea_orm::EntityTrait>::Column::#names => self.#fields = sea_orm::ActiveValue::Set(sea_orm::sea_query::ValueType::try_from(v).map_err(|e| sea_orm::DbErr::Type(e.to_string()))?),)*
+                    #(<Self::Entity as sea_orm::EntityTrait>::Column::#columns => self.#fields = sea_orm::ActiveValue::Set(sea_orm::sea_query::ValueType::try_from(v).map_err(|e| sea_orm::DbErr::Type(e.to_string()))?),)*
                     _ => return Err(sea_orm::DbErr::Type(format!("ActiveModel does not have this field: {:?}", sea_orm::ColumnTrait::as_column_ref(&c)))),
                 }
                 Ok(())
@@ -100,21 +60,21 @@ impl<'a> ActiveModelFields<'a> {
 
             fn not_set(&mut self, c: <Self::Entity as sea_orm::EntityTrait>::Column) {
                 match c {
-                    #(<Self::Entity as sea_orm::EntityTrait>::Column::#names => self.#fields = sea_orm::ActiveValue::NotSet,)*
+                    #(<Self::Entity as sea_orm::EntityTrait>::Column::#columns => self.#fields = sea_orm::ActiveValue::NotSet,)*
                     _ => (),
                 }
             }
 
             fn is_not_set(&self, c: <Self::Entity as sea_orm::EntityTrait>::Column) -> bool {
                 match c {
-                    #(<Self::Entity as sea_orm::EntityTrait>::Column::#names => self.#fields.is_not_set(),)*
+                    #(<Self::Entity as sea_orm::EntityTrait>::Column::#columns => self.#fields.is_not_set(),)*
                     _ => panic!("This ActiveModel does not have this field"),
                 }
             }
 
             fn reset(&mut self, c: <Self::Entity as sea_orm::EntityTrait>::Column) {
                 match c {
-                    #(<Self::Entity as sea_orm::EntityTrait>::Column::#names => self.#fields.reset(),)*
+                    #(<Self::Entity as sea_orm::EntityTrait>::Column::#columns => self.#fields.reset(),)*
                     _ => panic!("This ActiveModel does not have this field"),
                 }
             }
@@ -125,57 +85,26 @@ impl<'a> ActiveModelFields<'a> {
                 #(default.#fields = (&default.#fields).default_value();)*
                 default
             }
-        )
+        ));
     }
 }
 
-pub struct DeriveActiveModel<'a> {
-    model: &'a Ident,
-    vis: &'a Visibility,
-    model_fields: &'a FieldsNamed,
-    active_fields: ActiveModelFields<'a>,
+pub(crate) struct DeriveActiveModel<'a> {
+    pub(crate) schema: &'a ModelSchema<'a>,
     #[cfg(feature = "with-json")]
-    pub(crate) serde_meta: SerdeMeta<'a>,
+    pub(crate) serde_meta: &'a SerdeMeta<'a>,
 }
 
-impl<'a> TryFrom<&'a DeriveInput> for DeriveActiveModel<'a> {
-    type Error = syn::Error;
-
-    fn try_from(input: &'a DeriveInput) -> syn::Result<Self> {
-        let model_fields = match &input.data {
-            Data::Struct(DataStruct {
-                fields: Fields::Named(named),
-                ..
-            }) => named,
-            _ => {
-                return Err(syn::Error::new_spanned(
-                    &input.ident,
-                    "You can only derive DeriveActiveModel on structs",
-                ));
-            }
-        };
-
-        Ok(Self {
-            model: &input.ident,
-            vis: &input.vis,
-            model_fields,
-            active_fields: ActiveModelFields::new(model_fields)?,
-            #[cfg(feature = "with-json")]
-            serde_meta: SerdeMeta::new(input)?,
-        })
-    }
-}
-
-impl DeriveActiveModel<'_> {
-    pub(crate) fn expand(&self) -> TokenStream {
-        let vis = &self.vis;
-        let fields = self.active_fields.0.iter().map(|field| field.ident);
-        let types = self.active_fields.0.iter().map(|field| field.ty);
+impl ToTokens for DeriveActiveModel<'_> {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        let vis = self.schema.vis;
+        let fields = self.active_fields().map(|field| field.ident);
+        let types = self.active_fields().map(|field| &field.original.ty);
         let impl_active_model_convert = self.impl_active_model_convert();
         let impl_active_model_trait = self.impl_active_model_trait();
         let derive_into_model = self.derive_into_model();
 
-        quote!(
+        tokens.extend(quote!(
             #[doc = " Generated by sea-orm-macros"]
             #[derive(Clone, Debug, PartialEq)]
             #vis struct ActiveModel {
@@ -190,12 +119,21 @@ impl DeriveActiveModel<'_> {
             #impl_active_model_trait
 
             #derive_into_model
-        )
+        ));
+    }
+}
+
+impl<'a> DeriveActiveModel<'a> {
+    fn active_fields(&self) -> impl Iterator<Item = &ModelField<'a>> {
+        self.schema
+            .fields
+            .iter()
+            .filter(|field| field.column.is_some())
     }
 
     fn impl_active_model_convert(&self) -> TokenStream {
-        let model = &self.model;
-        let fields = self.active_fields.0.iter().map(|field| field.ident);
+        let model = self.schema.ident;
+        let fields = self.active_fields().map(|field| field.ident);
 
         quote!(
             #[automatically_derived]
@@ -224,37 +162,16 @@ impl DeriveActiveModel<'_> {
     }
 
     fn derive_into_model(&self) -> TokenStream {
-        let ident = self.model;
-        let model_fields = &self.model_fields.named;
-
-        let active_model_field: Vec<Ident> = model_fields
-            .iter()
-            .filter(|f| field_not_ignored(f))
-            .map(|field| field.ident.clone().expect("named fields have identifiers"))
-            .collect();
-
-        let model_field: Vec<Ident> = model_fields
-            .iter()
-            .map(|field| field.ident.clone().expect("named fields have identifiers"))
-            .collect();
-
-        let ignore_attr: Vec<bool> = model_fields.iter().map(|f| !field_not_ignored(f)).collect();
-
-        let model_field_value: Vec<TokenStream> = model_field
-            .iter()
-            .zip(ignore_attr)
-            .map(|(field, ignore)| {
-                if ignore {
-                    quote! {
-                        Default::default()
-                    }
-                } else {
-                    quote! {
-                        a.#field.unwrap()
-                    }
-                }
-            })
-            .collect();
+        let ident = self.schema.ident;
+        let active_model_field = self.active_fields().map(|field| field.ident);
+        let model_fields = self.schema.fields.iter().map(|field| {
+            let ident = field.ident;
+            if field.column.is_some() {
+                quote!(#ident: a.#ident.unwrap())
+            } else {
+                quote!(#ident: Default::default())
+            }
+        });
 
         quote!(
             #[automatically_derived]
@@ -266,7 +183,7 @@ impl DeriveActiveModel<'_> {
                     })*
                     Ok(
                         Self {
-                            #(#model_field: #model_field_value),*
+                            #(#model_fields),*
                         }
                     )
                 }
@@ -282,8 +199,14 @@ impl DeriveActiveModel<'_> {
     }
 
     fn impl_active_model_trait(&self) -> TokenStream {
-        let fields = self.active_fields.0.iter().map(|field| field.ident);
-        let methods = self.active_fields.impl_active_model_trait_methods();
+        let methods: ActiveModelTraitMethods = self
+            .schema
+            .fields
+            .iter()
+            .filter_map(|field| Some((field.ident, field.column.as_ref()?)))
+            .collect();
+        let fields = &methods.fields;
+
         #[cfg(feature = "with-json")]
         let from_json = self.impl_from_json();
         #[cfg(not(feature = "with-json"))]
@@ -331,8 +254,13 @@ impl DeriveActiveModel<'_> {
         let mut fn_defs = Vec::new();
         let mut active_model_values = Vec::new();
 
-        for (index, field) in serde_meta.data.all_fields().enumerate() {
-            let is_active_field = field_not_ignored(field.original);
+        for (index, (field, model_field)) in serde_meta
+            .data
+            .all_fields()
+            .zip(&self.schema.fields)
+            .enumerate()
+        {
+            let is_active_field = model_field.column.is_some();
             let ty = field.ty;
             let attrs = &field.attrs;
             let field = &field.member;

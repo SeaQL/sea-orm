@@ -1,354 +1,258 @@
-use super::case_style::{CaseStyle, CaseStyleHelpers};
-use super::util::camel_case_with_escaped_non_uax31;
+mod storage;
+mod try_getable;
+mod variant;
+
 use heck::ToUpperCamelCase;
-use proc_macro2::TokenStream;
-use quote::{format_ident, quote, quote_spanned};
-use syn::{Expr, Lit, LitInt, LitStr, UnOp, parse};
+use proc_macro2::{Ident, TokenStream};
+use quote::{ToTokens, format_ident, quote};
+use std::collections::{HashMap, hash_map::Entry};
+use storage::{ActiveEnumAttrs, Storage};
+use syn::{Data, DeriveInput, LitStr};
+pub(super) use variant::VariantAttrs;
+use variant::VariantValue;
 
-struct ActiveEnum {
-    ident: syn::Ident,
-    enum_name: String,
-    rs_type: RsType,
-    db_type: DbType,
-    is_string: bool,
-    variants: Vec<ActiveEnumVariant>,
-    variant_idents: Vec<syn::Ident>,
-    variant_values: Vec<TokenStream>,
-    rename_all: Option<CaseStyle>,
+pub(crate) struct DeriveActiveEnum<'a> {
+    ident: &'a Ident,
+    enum_name: LitStr,
+    storage: Storage,
+    variants: Vec<(&'a Ident, VariantValue<'a>)>,
 }
 
-enum RsType {
-    String,
-    Enum,
-    Other(TokenStream),
-}
+impl<'a> TryFrom<&'a DeriveInput> for DeriveActiveEnum<'a> {
+    type Error = syn::Error;
 
-impl RsType {
-    fn from_attr(
-        ident_span: proc_macro2::Span,
-        rs_type: Option<String>,
-        db_type: &DbType,
-    ) -> Result<Self, Error> {
-        if db_type.is_enum() {
-            match rs_type.as_deref() {
-                None => Ok(RsType::Enum),
-                Some(value) => RsType::from_database_enum_attr_value(value).ok_or_else(|| {
-                    Error::TT(quote_spanned! {
-                        ident_span => compile_error!("`db_type = \"Enum\"` only supports `rs_type = \"String\"` or `rs_type = \"Enum\"` (or omit `rs_type`)");
-                    })
-                }),
-            }
-        } else {
-            let rs_type = match rs_type {
-                Some(rs_type) => rs_type,
-                None => {
-                    return Err(Error::TT(quote_spanned! {
-                        ident_span => compile_error!("Missing macro attribute `rs_type`");
-                    }));
-                }
-            };
-
-            if rs_type == "Enum" {
-                return Err(Error::TT(quote_spanned! {
-                    ident_span => compile_error!("`rs_type = \"Enum\"` requires `db_type = \"Enum\"`");
-                }));
-            }
-
-            RsType::from_str(&rs_type).map_err(Error::Syn)
-        }
-    }
-
-    fn from_str(value: &str) -> syn::Result<Self> {
-        Ok(Self::Other(syn::parse_str::<TokenStream>(value)?))
-    }
-
-    fn from_database_enum_attr_value(value: &str) -> Option<Self> {
-        match value {
-            "Enum" => Some(Self::Enum),
-            "String" => Some(Self::String),
-            _ => None,
-        }
-    }
-}
-
-impl quote::ToTokens for RsType {
-    fn to_tokens(&self, tokens: &mut TokenStream) {
-        match self {
-            RsType::String => tokens.extend(quote! { String }),
-            RsType::Enum => tokens.extend(quote! { sea_orm::sea_query::Enum }),
-            RsType::Other(rs_type) => tokens.extend(rs_type.clone()),
-        }
-    }
-}
-
-enum DbType {
-    Enum,
-    Other(TokenStream),
-}
-
-impl DbType {
-    fn from_attr(ident_span: proc_macro2::Span, db_type: Option<String>) -> Result<Self, Error> {
-        let db_type = match db_type {
-            Some(db_type) => db_type,
-            None => {
-                return Err(Error::TT(quote_spanned! {
-                    ident_span => compile_error!("Missing macro attribute `db_type`");
-                }));
-            }
+    fn try_from(input: &'a DeriveInput) -> syn::Result<Self> {
+        let ident = &input.ident;
+        let Data::Enum(data) = &input.data else {
+            return Err(syn::Error::new(
+                ident.span(),
+                "you can only derive ActiveEnum on enums",
+            ));
         };
 
-        DbType::from_str(&db_type).map_err(Error::Syn)
-    }
-
-    fn from_str(value: &str) -> syn::Result<Self> {
-        match value {
-            "Enum" => Ok(Self::Enum),
-            _ => Ok(Self::Other(syn::parse_str::<TokenStream>(value)?)),
-        }
-    }
-
-    fn is_enum(&self) -> bool {
-        matches!(self, DbType::Enum)
-    }
-}
-
-struct ActiveEnumVariant {
-    ident: syn::Ident,
-    string_value: Option<LitStr>,
-    num_value: Option<LitInt>,
-    rename: Option<CaseStyle>,
-}
-
-enum Error {
-    InputNotEnum,
-    Syn(syn::Error),
-    TT(TokenStream),
-}
-
-impl ActiveEnum {
-    fn new(input: syn::DeriveInput) -> Result<Self, Error> {
-        let ident_span = input.ident.span();
-        let ident = input.ident;
-
-        let mut enum_name = ident.to_string().to_upper_camel_case();
-        let mut rs_type = None;
-        let mut db_type = None;
-        let mut rename_all = None;
-
-        input
-            .attrs
-            .iter()
-            .filter(|attr| attr.path().is_ident("sea_orm"))
-            .try_for_each(|attr| {
-                attr.parse_nested_meta(|meta| {
-                    if meta.path.is_ident("rs_type") {
-                        let litstr: LitStr = meta.value()?.parse()?;
-                        rs_type = Some(litstr.value());
-                    } else if meta.path.is_ident("db_type") {
-                        let litstr: LitStr = meta.value()?.parse()?;
-                        db_type = Some(litstr.value());
-                    } else if meta.path.is_ident("enum_name") {
-                        let litstr: LitStr = meta.value()?.parse()?;
-                        enum_name = litstr.value();
-                    } else if meta.path.is_ident("rename_all") {
-                        rename_all = Some((&meta).try_into()?);
-                    } else {
-                        return Err(meta.error(format!(
-                            "Unknown attribute parameter found: {:?}",
-                            meta.path.get_ident()
-                        )));
-                    }
-                    Ok(())
-                })
-                .map_err(Error::Syn)
-            })?;
-
-        let db_type = DbType::from_attr(ident_span, db_type)?;
-        let rs_type = RsType::from_attr(ident_span, rs_type, &db_type)?;
-
-        let variant_vec = match input.data {
-            syn::Data::Enum(syn::DataEnum { variants, .. }) => variants,
-            _ => return Err(Error::InputNotEnum),
-        };
-
-        let mut is_string = rename_all.is_some();
-        let mut is_int = false;
-        let mut variants = Vec::new();
-
-        for variant in variant_vec {
-            let variant_span = variant.ident.span();
-            let mut string_value = None;
-            let mut num_value = None;
-            let mut rename_rule = None;
-
-            for attr in variant.attrs.iter() {
-                if !attr.path().is_ident("sea_orm") {
-                    continue;
-                }
-                attr.parse_nested_meta(|meta| {
-                    if meta.path.is_ident("string_value") {
-                        is_string = true;
-                        string_value = Some(meta.value()?.parse::<LitStr>()?);
-                    } else if meta.path.is_ident("num_value") {
-                        is_int = true;
-                        num_value = Some(meta.value()?.parse::<LitInt>()?);
-                    } else if meta.path.is_ident("display_value") {
-                        // This is a placeholder to prevent the `display_value` proc_macro attribute of `DeriveDisplay`
-                        // to be considered unknown attribute parameter
-                        meta.value()?.parse::<LitStr>()?;
-                    } else if meta.path.is_ident("rename") {
-                        is_string = true;
-                        rename_rule = Some((&meta).try_into()?);
-                    } else {
-                        return Err(meta.error(format!(
-                            "Unknown attribute parameter found: {:?}",
-                            meta.path.get_ident()
-                        )));
-                    }
-
-                    Ok(())
-                })
-                .map_err(Error::Syn)?;
-            }
-
-            if is_string && is_int {
-                return Err(Error::TT(quote_spanned! {
-                    ident_span => compile_error!("All enum variants should specify the same `*_value` macro attribute, either `string_value` or `num_value` but not both");
-                }));
-            }
-
-            if string_value.is_none() && num_value.is_none() && rename_rule.or(rename_all).is_none()
-            {
-                match variant.discriminant {
-                    Some((_, Expr::Lit(exprlit))) => {
-                        if let Lit::Int(litint) = exprlit.lit {
-                            is_int = true;
-                            num_value = Some(litint);
-                        } else {
-                            return Err(Error::TT(quote_spanned! {
-                                variant_span => compile_error!("Enum variant discriminant is not an integer");
-                            }));
-                        }
-                    }
-                    //rust doesn't provide negative variants in enums as a single LitInt, this workarounds that
-                    Some((_, Expr::Unary(exprnlit))) => {
-                        if let UnOp::Neg(_) = exprnlit.op {
-                            if let Expr::Lit(exprlit) = *exprnlit.expr {
-                                if let Lit::Int(litint) = exprlit.lit {
-                                    let negative_token = quote! { -#litint };
-                                    let litint = parse(negative_token.into()).unwrap();
-
-                                    is_int = true;
-                                    num_value = Some(litint);
-                                }
-                            }
-                        } else {
-                            return Err(Error::TT(quote_spanned! {
-                                variant_span => compile_error!("Only - token is supported in enum variants, not ! and *");
-                            }));
-                        }
-                    }
-                    _ => {
-                        return Err(Error::TT(quote_spanned! {
-                            variant_span => compile_error!("Missing macro attribute, either `string_value`, `num_value` or `rename` should be specified or specify repr[X] and have a value for every entry");
-                        }));
-                    }
-                }
-            }
-
-            variants.push(ActiveEnumVariant {
-                ident: variant.ident,
-                string_value,
-                num_value,
-                rename: rename_rule,
-            });
-        }
-
-        if db_type.is_enum() && is_int {
-            return Err(Error::TT(quote_spanned! {
-                ident_span => compile_error!("`db_type = \"Enum\"` does not support `num_value` or numeric discriminants");
-            }));
-        }
-
-        let variant_idents: Vec<syn::Ident> = variants
-            .iter()
-            .map(|variant| variant.ident.clone())
-            .collect();
-
-        let variant_values: Vec<TokenStream> = variants
+        let attrs = ActiveEnumAttrs::try_from(input.attrs.as_slice())?;
+        let storage = attrs.resolve_storage(ident.span())?;
+        let variants = data
+            .variants
             .iter()
             .map(|variant| {
-                let variant_span = variant.ident.span();
-
-                if let Some(string_value) = &variant.string_value {
-                    let string = string_value.value();
-                    Ok(quote! { #string })
-                } else if let Some(num_value) = &variant.num_value {
-                    Ok(quote! { #num_value })
-                } else if let Some(rename_rule) = variant.rename.or(rename_all) {
-                    let variant_ident = variant.ident.convert_case(Some(rename_rule));
-                    Ok(quote! { #variant_ident })
-                } else {
-                    Err(Error::TT(quote_spanned! {
-                        variant_span => compile_error!("Missing macro attribute, either `string_value`, `num_value` or `rename_all` should be specified");
-                    }))
-                }
+                let value = VariantValue::from_variant(variant, attrs.rename_all)?;
+                Ok((&variant.ident, value))
             })
-            .collect::<Result<_, _>>()?;
+            .collect::<syn::Result<Vec<_>>>()?;
+
+        let Some((_, first)) = variants.first() else {
+            return Err(syn::Error::new(
+                ident.span(),
+                "ActiveEnum requires at least one variant",
+            ));
+        };
+
+        let mut labels = HashMap::new();
+        for (_, value) in &variants {
+            if storage.is_native_enum() && !value.is_string() {
+                return Err(syn::Error::new_spanned(
+                    value,
+                    "`db_type = \"Enum\"` does not support `num_value` or numeric discriminants",
+                ));
+            }
+
+            if value.is_string() != first.is_string() {
+                return Err(syn::Error::new_spanned(
+                    value,
+                    "all variants must use the same kind of value, either strings or integers",
+                ));
+            }
+
+            let VariantValue::String { iden, value } = value else {
+                continue;
+            };
+
+            match labels.entry(iden) {
+                Entry::Vacant(entry) => {
+                    entry.insert(value.span());
+                }
+                Entry::Occupied(entry) => {
+                    let message = format!(
+                        "multiple labels generate the same variant `{ident}Variant::{iden}`"
+                    );
+                    let mut error = syn::Error::new(value.span(), message);
+                    error.combine(syn::Error::new(*entry.get(), "first label defined here"));
+                    return Err(error);
+                }
+            }
+        }
 
         Ok(Self {
             ident,
-            enum_name,
-            rs_type,
-            db_type,
-            is_string,
+            enum_name: attrs.enum_name.unwrap_or_else(|| {
+                LitStr::new(&ident.to_string().to_upper_camel_case(), ident.span())
+            }),
+            storage,
             variants,
-            variant_idents,
-            variant_values,
-            rename_all,
         })
     }
+}
 
-    fn generate_enum_impls(&self) -> bool {
-        self.db_type.is_enum() && matches!(self.rs_type, RsType::Enum)
+impl ToTokens for DeriveActiveEnum<'_> {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        let enum_name_iden = format_ident!("{}Enum", self.ident);
+        EnumName {
+            enum_name_iden: &enum_name_iden,
+            enum_name: &self.enum_name,
+        }
+        .to_tokens(tokens);
+
+        if self.uses_string_values() {
+            EnumVariants(self).to_tokens(tokens);
+        }
+
+        self.impl_active_enum(tokens, &enum_name_iden);
+        self.impl_value_type(tokens);
+        self.impl_try_getable(tokens);
+    }
+}
+
+impl DeriveActiveEnum<'_> {
+    fn uses_string_values(&self) -> bool {
+        self.variants
+            .first()
+            .is_some_and(|(_, value)| value.is_string())
     }
 
-    fn to_value_impl(&self) -> TokenStream {
-        let enum_name = &self.enum_name;
-        let variant_idents = &self.variant_idents;
-        let variant_values = &self.variant_values;
-
-        if self.generate_enum_impls() {
-            quote! {
-                let value = match self {
-                    #( Self::#variant_idents => #variant_values, )*
-                };
-                sea_orm::sea_query::Enum {
-                    type_name: #enum_name.into(),
-                    value: value.into(),
-                }
+    fn impl_active_enum(&self, tokens: &mut TokenStream, enum_name_iden: &Ident) {
+        let Self {
+            ident,
+            enum_name,
+            variants,
+            storage,
+        } = self;
+        let from_value_arms = variants
+            .iter()
+            .map(|(ident, value)| quote!(#value => Ok(Self::#ident),));
+        let from_value = quote! {
+            match value {
+                #(#from_value_arms)*
+                _ => Err(sea_orm::DbErr::Type(format!(
+                    "unexpected value for {} enum: {}",
+                    stringify!(#ident),
+                    value
+                ))),
             }
+        };
+        let value = match storage {
+            Storage::Enum => quote!(v.value.as_ref()),
+            Storage::StringEnum(_) => quote!(v.as_str()),
+            Storage::Column { .. } if self.uses_string_values() => quote!(
+                <<Self as sea_orm::ActiveEnum>::Value as std::convert::AsRef<str>>::as_ref(v)
+            ),
+            Storage::Column { .. } => quote!(v),
+        };
+        let try_from_value = if storage.is_native_enum() {
+            tokens.extend(quote! {
+                #[automatically_derived]
+                impl std::convert::TryFrom<&str> for #ident {
+                    type Error = sea_orm::DbErr;
+
+                    fn try_from(value: &str) -> std::result::Result<Self, sea_orm::DbErr> {
+                        #from_value
+                    }
+                }
+            });
+            quote!(<Self as std::convert::TryFrom<&str>>::try_from(#value))
         } else {
             quote! {
-                match self {
-                    #( Self::#variant_idents => #variant_values, )*
-                }
-                .to_owned()
+                let value = #value;
+                #from_value
             }
-        }
+        };
+
+        let to_value_arms = variants
+            .iter()
+            .map(|(ident, value)| quote!(Self::#ident => #value,));
+        let (value_type, to_value) = match storage {
+            Storage::StringEnum(ty) | Storage::Column { rs_type: ty, .. } => {
+                (quote!(#ty), quote!(value.to_owned()))
+            }
+            Storage::Enum => {
+                tokens.extend(quote! {
+                    #[automatically_derived]
+                    impl std::convert::From<#ident> for sea_orm::sea_query::Enum {
+                        fn from(source: #ident) -> Self {
+                            <#ident as sea_orm::ActiveEnum>::to_value(&source)
+                        }
+                    }
+                });
+                (
+                    quote!(sea_orm::sea_query::Enum),
+                    quote! {
+                        sea_orm::sea_query::Enum {
+                            type_name: #enum_name.into(),
+                            value: value.into(),
+                        }
+                    },
+                )
+            }
+        };
+
+        tokens.extend(quote! {
+            #[automatically_derived]
+            impl sea_orm::ActiveEnum for #ident {
+                type Value = #value_type;
+
+                type ValueVec = Vec<#value_type>;
+
+                fn name() -> sea_orm::sea_query::DynIden {
+                    #enum_name_iden.into()
+                }
+
+                fn to_value(&self) -> <Self as sea_orm::ActiveEnum>::Value {
+                    let value = match self {
+                        #(#to_value_arms)*
+                    };
+                    #to_value
+                }
+
+                fn try_from_value(v: &<Self as sea_orm::ActiveEnum>::Value) -> std::result::Result<Self, sea_orm::DbErr> {
+                    #try_from_value
+                }
+
+                fn db_type() -> sea_orm::ColumnDef {
+                    sea_orm::prelude::ColumnTypeTrait::def(sea_orm::ColumnType::#storage)
+                }
+            }
+
+            #[automatically_derived]
+            impl std::convert::From<#ident> for sea_orm::sea_query::Value {
+                fn from(source: #ident) -> Self {
+                    <#ident as sea_orm::ActiveEnum>::to_value(&source).into()
+                }
+            }
+
+            #[automatically_derived]
+            impl sea_orm::IntoActiveValue<#ident> for #ident {
+                fn into_active_value(self) -> sea_orm::ActiveValue<#ident> {
+                    sea_orm::ActiveValue::set(self)
+                }
+            }
+        });
     }
 
-    fn value_type_try_from_impl(&self) -> TokenStream {
-        if self.generate_enum_impls() {
+    fn impl_value_type(&self, tokens: &mut TokenStream) {
+        let Self {
+            ident,
+            enum_name,
+            storage,
+            ..
+        } = self;
+        let use_enum_value = matches!(storage, Storage::Enum);
+        let try_from = if use_enum_value {
             quote! {
                 use sea_orm::sea_query::{OptionEnum, Value, ValueTypeErr};
 
                 match v {
-                    Value::Enum(value) => match value {
-                        OptionEnum::Some(value) => <Self as sea_orm::ActiveEnum>::try_from_value(value.as_ref())
-                            .map_err(|_| ValueTypeErr),
-                        OptionEnum::None(_) => Err(ValueTypeErr),
-                    },
+                    Value::Enum(OptionEnum::Some(value)) => <Self as sea_orm::ActiveEnum>::try_from_value(value.as_ref())
+                        .map_err(|_| ValueTypeErr),
                     _ => Err(ValueTypeErr),
                 }
             }
@@ -359,13 +263,9 @@ impl ActiveEnum {
                 let value = <<Self as sea_orm::ActiveEnum>::Value as ValueType>::try_from(v)?;
                 <Self as sea_orm::ActiveEnum>::try_from_value(&value).map_err(|_| ValueTypeErr)
             }
-        }
-    }
+        };
 
-    fn nullable_impl(&self) -> TokenStream {
-        let ident = &self.ident;
-        let enum_name = &self.enum_name;
-        let nullable_value_impl = if self.generate_enum_impls() {
+        let null = if use_enum_value {
             quote! {
                 use sea_orm::sea_query::{OptionEnum, Value};
                 Value::Enum(OptionEnum::None(#enum_name.into()))
@@ -377,25 +277,7 @@ impl ActiveEnum {
             }
         };
 
-        quote! {
-            #[automatically_derived]
-            #[allow(unexpected_cfgs)]
-            impl sea_orm::sea_query::Nullable for #ident {
-                fn null() -> sea_orm::sea_query::Value {
-                    #nullable_value_impl
-                }
-            }
-        }
-    }
-
-    fn value_type_impl(&self) -> TokenStream {
-        let ident = &self.ident;
-        let value_type_try_from_impl = self.value_type_try_from_impl();
-        let enum_name = &self.enum_name;
-
-        let type_name_impl = quote! { stringify!(#ident).to_owned() };
-
-        let value_type_array_type = if self.generate_enum_impls() {
+        let array_type = if use_enum_value {
             quote! {
                 sea_orm::sea_query::ArrayType::Enum(Box::new(#enum_name.into()))
             }
@@ -405,26 +287,25 @@ impl ActiveEnum {
             }
         };
 
-        let enum_type_name = if self.db_type.is_enum() {
+        let enum_type_name = if storage.is_native_enum() {
             quote! { Some(#enum_name) }
         } else {
             quote! { None }
         };
 
-        quote! {
+        tokens.extend(quote! {
             #[automatically_derived]
-            #[allow(unexpected_cfgs)]
             impl sea_orm::sea_query::ValueType for #ident {
                 fn try_from(v: sea_orm::sea_query::Value) -> std::result::Result<Self, sea_orm::sea_query::ValueTypeErr> {
-                    #value_type_try_from_impl
+                    #try_from
                 }
 
                 fn type_name() -> String {
-                    #type_name_impl
+                    stringify!(#ident).to_owned()
                 }
 
                 fn array_type() -> sea_orm::sea_query::ArrayType {
-                    #value_type_array_type
+                    #array_type
                 }
 
                 fn column_type() -> sea_orm::sea_query::ColumnType {
@@ -438,416 +319,29 @@ impl ActiveEnum {
                     #enum_type_name
                 }
             }
-        }
-    }
-
-    fn try_getable_impl(&self) -> TokenStream {
-        let ident = &self.ident;
-        let sqlx_postgres_try_get = if cfg!(feature = "sqlx-postgres") && self.db_type.is_enum() {
-            quote! {
-                if let Some(result) = res.try_get_from_sqlx_postgres::<Self, I>(idx) {
-                    return result;
-                }
-            }
-        } else {
-            quote!()
-        };
-        let sqlx_postgres_try_get_optional =
-            if cfg!(feature = "sqlx-postgres") && self.db_type.is_enum() {
-                quote! {
-                    if let Some(result) = res.try_get_from_sqlx_postgres_optional::<Self, I>(idx) {
-                        return result;
-                    }
-                }
-            } else {
-                quote!()
-            };
-        let try_get_by_impl = {
-            let enum_name = &self.enum_name;
-            if self.generate_enum_impls() {
-                quote! {
-                    #sqlx_postgres_try_get
-                    let value: String = <String as sea_orm::TryGetable>::try_get_by(res, idx)?;
-                    let value = sea_orm::sea_query::Enum {
-                        type_name: #enum_name.into(),
-                        value: value.into(),
-                    };
-                    <Self as sea_orm::ActiveEnum>::try_from_value(&value)
-                        .map_err(sea_orm::TryGetError::DbErr)
-                }
-            } else {
-                quote! {
-                    #sqlx_postgres_try_get
-                    let value = <<Self as sea_orm::ActiveEnum>::Value as sea_orm::TryGetable>::try_get_by(res, idx)?;
-                    <Self as sea_orm::ActiveEnum>::try_from_value(&value)
-                        .map_err(sea_orm::TryGetError::DbErr)
-                }
-            }
-        };
-        let try_get_by_optional_impl = {
-            let enum_name = &self.enum_name;
-            if self.generate_enum_impls() {
-                quote! {
-                    #sqlx_postgres_try_get_optional
-                    <String as sea_orm::TryGetable>::try_get_by_optional(res, idx)?
-                        .map(|value| {
-                            let value = sea_orm::sea_query::Enum {
-                                type_name: #enum_name.into(),
-                                value: value.into(),
-                            };
-                            <Self as sea_orm::ActiveEnum>::try_from_value(&value)
-                                .map_err(sea_orm::TryGetError::DbErr)
-                        })
-                        .transpose()
-                }
-            } else {
-                quote! {
-                    #sqlx_postgres_try_get_optional
-                    <<Self as sea_orm::ActiveEnum>::Value as sea_orm::TryGetable>::try_get_by_optional(res, idx)?
-                        .map(|value| <Self as sea_orm::ActiveEnum>::try_from_value(&value).map_err(sea_orm::TryGetError::DbErr))
-                        .transpose()
-                }
-            }
-        };
-
-        quote! {
-            #[automatically_derived]
-            impl sea_orm::TryGetable for #ident {
-                fn try_get_by<I: sea_orm::ColIdx>(res: &sea_orm::QueryResult, idx: I) -> std::result::Result<Self, sea_orm::TryGetError> {
-                    #try_get_by_impl
-                }
-
-                fn try_get_by_optional<I: sea_orm::ColIdx>(res: &sea_orm::QueryResult, idx: I) -> std::result::Result<Option<Self>, sea_orm::TryGetError> {
-                    #try_get_by_optional_impl
-                }
-            }
-        }
-    }
-
-    fn active_enum_impl(&self) -> TokenStream {
-        let ident = &self.ident;
-        let enum_name_iden = format_ident!("{}Enum", ident);
-        let rs_type = &self.rs_type;
-        let variant_idents = &self.variant_idents;
-        let variant_values = &self.variant_values;
-        let to_value_body = self.to_value_impl();
-        let column_type = {
-            match &self.db_type {
-                DbType::Enum => quote! {
-                    Enum {
-                        name: <Self as sea_orm::ActiveEnum>::name(),
-                        variants: Self::iden_values(),
-                    }
-                },
-                DbType::Other(db_type) => db_type.clone(),
-            }
-        };
-
-        let val = if self.generate_enum_impls() {
-            quote! { v.value.as_ref() }
-        } else if self.is_string {
-            quote! { <<Self as sea_orm::ActiveEnum>::Value as std::convert::AsRef<str>>::as_ref(v) }
-        } else {
-            quote! { v }
-        };
-
-        quote! {
-            #[automatically_derived]
-            impl sea_orm::ActiveEnum for #ident {
-                type Value = #rs_type;
-
-                type ValueVec = Vec<#rs_type>;
-
-                fn name() -> sea_orm::sea_query::DynIden {
-                    #enum_name_iden.into()
-                }
-
-                fn to_value(&self) -> <Self as sea_orm::ActiveEnum>::Value {
-                    #to_value_body
-                }
-
-                fn try_from_value(v: &<Self as sea_orm::ActiveEnum>::Value) -> std::result::Result<Self, sea_orm::DbErr> {
-                    match #val {
-                        #( #variant_values => Ok(Self::#variant_idents), )*
-                        _ => Err(sea_orm::DbErr::Type(format!(
-                            "unexpected value for {} enum: {}",
-                            stringify!(#ident),
-                            #val
-                        ))),
-                    }
-                }
-
-                fn db_type() -> sea_orm::ColumnDef {
-                    sea_orm::prelude::ColumnTypeTrait::def(sea_orm::ColumnType::#column_type)
-                }
-            }
-        }
-    }
-
-    fn convert_impls(&self) -> TokenStream {
-        let ident = &self.ident;
-        let variant_idents = &self.variant_idents;
-        let variant_values = &self.variant_values;
-
-        let try_from_str_impl = if self.db_type.is_enum() {
-            quote! {
-                #[automatically_derived]
-                impl std::convert::TryFrom<&str> for #ident {
-                    type Error = sea_orm::DbErr;
-
-                    fn try_from(source: &str) -> std::result::Result<Self, sea_orm::DbErr> {
-                        match source {
-                            #( #variant_values => Ok(Self::#variant_idents), )*
-                            _ => Err(sea_orm::DbErr::Type(format!(
-                                "unexpected value for {} enum: {}",
-                                stringify!(#ident),
-                                source
-                            ))),
-                        }
-                    }
-                }
-            }
-        } else {
-            quote!()
-        };
-
-        if self.generate_enum_impls() {
-            let enum_name = &self.enum_name;
-
-            quote! {
-                #[automatically_derived]
-                impl std::convert::From<#ident> for sea_orm::sea_query::Enum {
-                    fn from(source: #ident) -> Self {
-                        let value = match source {
-                            #( #ident::#variant_idents => #variant_values, )*
-                        };
-                        Self {
-                            type_name: #enum_name.into(),
-                            value: value.into(),
-                        }
-                    }
-                }
-
-                #[automatically_derived]
-                impl std::convert::From<#ident> for sea_orm::sea_query::Value {
-                    fn from(source: #ident) -> Self {
-                        let enum_value = sea_orm::sea_query::Enum::from(source);
-                        sea_orm::sea_query::Value::from(enum_value)
-                    }
-                }
-
-                #try_from_str_impl
-            }
-        } else {
-            quote! {
-                #[automatically_derived]
-                impl std::convert::From<#ident> for sea_orm::sea_query::Value {
-                    fn from(source: #ident) -> Self {
-                        <#ident as sea_orm::ActiveEnum>::to_value(&source).into()
-                    }
-                }
-
-                #try_from_str_impl
-            }
-        }
-    }
-
-    fn sqlx_postgres_impl(&self) -> TokenStream {
-        if !cfg!(feature = "sqlx-postgres") || !self.db_type.is_enum() {
-            return quote!();
-        }
-
-        let ident = &self.ident;
-        let enum_name = &self.enum_name;
-        let ident_s = ident.to_string();
-        let variant_idents = &self.variant_idents;
-        let variant_values = &self.variant_values;
-
-        quote! {
-            #[automatically_derived]
-            impl sea_orm::sqlx::Type<sea_orm::sqlx::Postgres> for #ident {
-                fn type_info() -> sea_orm::sqlx::postgres::PgTypeInfo {
-                    sea_orm::sqlx::postgres::PgTypeInfo::with_name(#enum_name)
-                }
-            }
 
             #[automatically_derived]
-            impl<'r> sea_orm::sqlx::decode::Decode<'r, sea_orm::sqlx::Postgres> for #ident {
-                fn decode(
-                    value: sea_orm::sqlx::postgres::PgValueRef<'r>,
-                ) -> std::result::Result<
-                    Self,
-                    std::boxed::Box<
-                        dyn std::error::Error + 'static + std::marker::Send + std::marker::Sync,
-                    >,
-                > {
-                    let value = <&'r str as sea_orm::sqlx::decode::Decode<
-                        'r,
-                        sea_orm::sqlx::Postgres,
-                    >>::decode(value)?;
-
-                    match value {
-                        #( #variant_values => Ok(Self::#variant_idents), )*
-                        _ => Err(format!("invalid value {:?} for enum {}", value, #ident_s).into()),
-                    }
+            impl sea_orm::sea_query::Nullable for #ident {
+                fn null() -> sea_orm::sea_query::Value {
+                    #null
                 }
             }
-
-            #[automatically_derived]
-            impl sea_orm::sqlx::postgres::PgHasArrayType for #ident {
-                fn array_type_info() -> sea_orm::sqlx::postgres::PgTypeInfo {
-                    sea_orm::sqlx::postgres::PgTypeInfo::array_of(#enum_name)
-                }
-            }
-        }
+        });
     }
+}
 
-    fn try_getable_array_impl(&self) -> TokenStream {
-        let ident = &self.ident;
+struct EnumName<'a> {
+    enum_name_iden: &'a Ident,
+    enum_name: &'a LitStr,
+}
 
-        if cfg!(feature = "postgres-array") {
-            let sqlx_postgres_try_get = if cfg!(feature = "sqlx-postgres") && self.db_type.is_enum()
-            {
-                quote! {
-                    if let Some(result) = res.try_get_from_sqlx_postgres::<Vec<Self>, I>(index) {
-                        return result;
-                    }
-                }
-            } else {
-                quote!()
-            };
-            let sqlx_postgres_try_get_optional = if cfg!(feature = "sqlx-postgres")
-                && self.db_type.is_enum()
-            {
-                quote! {
-                    if let Some(result) = res.try_get_from_sqlx_postgres_optional::<Vec<Self>, I>(index) {
-                        return result;
-                    }
-                }
-            } else {
-                quote!()
-            };
-            quote!(
-                #[automatically_derived]
-                impl sea_orm::TryGetableArray for #ident {
-                    fn try_get_by<I: sea_orm::ColIdx>(res: &sea_orm::QueryResult, index: I) -> std::result::Result<Vec<Self>, sea_orm::TryGetError> {
-                        #sqlx_postgres_try_get
-                        <<Self as sea_orm::ActiveEnum>::Value as sea_orm::ActiveEnumValue>::try_get_vec_by(res, index)?
-                            .into_iter()
-                            .map(|value| <Self as sea_orm::ActiveEnum>::try_from_value(&value).map_err(Into::into))
-                            .collect()
-                    }
-
-                    fn try_get_by_optional<I: sea_orm::ColIdx>(
-                        res: &sea_orm::QueryResult,
-                        index: I,
-                    ) -> std::result::Result<Option<Vec<Self>>, sea_orm::TryGetError> {
-                        #sqlx_postgres_try_get_optional
-                        <<Self as sea_orm::ActiveEnum>::Value as sea_orm::ActiveEnumValue>::try_get_vec_by_optional(res, index)?
-                            .map(|values| {
-                                values.into_iter()
-                                    .map(|value| <Self as sea_orm::ActiveEnum>::try_from_value(&value).map_err(Into::into))
-                                    .collect()
-                            })
-                            .transpose()
-                    }
-                }
-            )
-        } else {
-            quote!()
-        }
-    }
-
-    fn expand(&self) -> TokenStream {
+impl ToTokens for EnumName<'_> {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
         let Self {
-            ident,
+            enum_name_iden,
             enum_name,
-            variants,
-            rename_all,
-            ..
         } = self;
-
-        let enum_name_iden = format_ident!("{}Enum", ident);
-
-        let str_variants: Vec<String> = variants
-            .iter()
-            .filter_map(|variant| {
-                variant
-                    .string_value
-                    .as_ref()
-                    .map(|string_value| string_value.value())
-                    .or(variant
-                        .rename
-                        .map(|rename| variant.ident.convert_case(Some(rename))))
-                    .or_else(|| rename_all.map(|rule| variant.ident.convert_case(Some(rule))))
-            })
-            .collect();
-
-        let impl_enum_variant_iden = if !str_variants.is_empty() {
-            let enum_variant_iden = format_ident!("{}Variant", ident);
-            let enum_variants: Vec<syn::Ident> = str_variants
-                .iter()
-                .map(|v| {
-                    let v_cleaned = camel_case_with_escaped_non_uax31(v);
-
-                    format_ident!("{}", v_cleaned)
-                })
-                .collect();
-
-            quote!(
-                #[doc = " Generated by sea-orm-macros"]
-                #[derive(Debug, Clone, PartialEq, Eq, sea_orm::EnumIter)]
-                pub enum #enum_variant_iden {
-                    #(
-                        #[doc = " Generated by sea-orm-macros"]
-                        #enum_variants,
-                    )*
-                }
-
-                #[automatically_derived]
-                impl sea_orm::Iden for #enum_variant_iden {
-                    fn unquoted(&self) -> &str {
-                        match self {
-                            #(
-                                Self::#enum_variants => #str_variants,
-                            )*
-                        }
-                    }
-                }
-
-                #[automatically_derived]
-                impl #ident {
-                    #[doc = " Generated by sea-orm-macros"]
-                    pub fn iden_values() -> Vec<sea_orm::sea_query::DynIden> {
-                        <#enum_variant_iden as sea_orm::strum::IntoEnumIterator>::iter()
-                            // TODO: Use DynIden constructor
-                            .map(|v| sea_orm::sea_query::SeaRc::new(v) as sea_orm::sea_query::DynIden)
-                            .collect()
-                    }
-                }
-            )
-        } else {
-            quote!()
-        };
-
-        let not_u8_impl = if cfg!(feature = "postgres-array") {
-            quote!(
-                #[automatically_derived]
-                impl sea_orm::sea_query::postgres_array::NotU8 for #ident {}
-            )
-        } else {
-            quote!()
-        };
-
-        let value_type_impl = self.value_type_impl();
-        let convert_impls = self.convert_impls();
-        let nullable_impl = self.nullable_impl();
-        let impl_try_getable_array = self.try_getable_array_impl();
-        let active_enum_impl = self.active_enum_impl();
-        let try_getable_impl = self.try_getable_impl();
-        let sqlx_postgres_impl = self.sqlx_postgres_impl();
-
-        quote!(
+        tokens.extend(quote! {
             #[doc = " Generated by sea-orm-macros"]
             #[derive(Debug, Clone, PartialEq, Eq)]
             pub struct #enum_name_iden;
@@ -858,44 +352,83 @@ impl ActiveEnum {
                     #enum_name
                 }
             }
-
-            #impl_enum_variant_iden
-
-            #active_enum_impl
-
-            #impl_try_getable_array
-
-            #convert_impls
-
-            #try_getable_impl
-
-            #sqlx_postgres_impl
-
-            #value_type_impl
-
-            #nullable_impl
-
-            #[automatically_derived]
-            impl sea_orm::IntoActiveValue<#ident> for #ident {
-                fn into_active_value(self) -> sea_orm::ActiveValue<#ident> {
-                    sea_orm::ActiveValue::set(self)
-                }
-            }
-
-            #not_u8_impl
-        )
+        });
     }
 }
 
-pub fn expand_derive_active_enum(input: syn::DeriveInput) -> syn::Result<TokenStream> {
-    let ident_span = input.ident.span();
+struct EnumVariants<'a>(&'a DeriveActiveEnum<'a>);
 
-    match ActiveEnum::new(input) {
-        Ok(model) => Ok(model.expand()),
-        Err(Error::InputNotEnum) => Ok(quote_spanned! {
-            ident_span => compile_error!("you can only derive ActiveEnum on enums");
-        }),
-        Err(Error::TT(token_stream)) => Ok(token_stream),
-        Err(Error::Syn(e)) => Err(e),
+impl ToTokens for EnumVariants<'_> {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        let DeriveActiveEnum {
+            ident, variants, ..
+        } = self.0;
+        let enum_variant_iden = format_ident!("{}Variant", ident);
+        let strings = variants.iter().filter_map(|(_, value)| match value {
+            VariantValue::String { iden, value } => Some((iden, value)),
+            _ => None,
+        });
+        let enum_variants = strings.clone().map(|(iden, _)| iden);
+        let iden_arms = strings.map(|(iden, value)| quote!(Self::#iden => #value,));
+        tokens.extend(quote! {
+            #[doc = " Generated by sea-orm-macros"]
+            #[derive(Debug, Clone, PartialEq, Eq, sea_orm::EnumIter)]
+            pub enum #enum_variant_iden {
+                #(
+                    #[doc = " Generated by sea-orm-macros"]
+                    #enum_variants,
+                )*
+            }
+
+            #[automatically_derived]
+            impl sea_orm::Iden for #enum_variant_iden {
+                fn unquoted(&self) -> &str {
+                    match self {
+                        #(#iden_arms)*
+                    }
+                }
+            }
+
+            #[automatically_derived]
+            impl #ident {
+                #[doc = " Generated by sea-orm-macros"]
+                pub fn iden_values() -> Vec<sea_orm::sea_query::DynIden> {
+                    <#enum_variant_iden as sea_orm::strum::IntoEnumIterator>::iter()
+                        // TODO: Use DynIden constructor
+                        .map(|v| sea_orm::sea_query::SeaRc::new(v) as sea_orm::sea_query::DynIden)
+                        .collect()
+                }
+            }
+        });
     }
+}
+
+#[test]
+fn rejects_variant_rename_with_string_value() {
+    let input: DeriveInput = syn::parse_quote! {
+        #[sea_orm(db_type = "Enum")]
+        enum Tea {
+            #[sea_orm(rename = "lowercase", string_value = "Breakfast")]
+            BreakfastTea,
+        }
+    };
+
+    assert!(DeriveActiveEnum::try_from(&input).is_err());
+}
+
+#[test]
+fn rejects_labels_that_generate_the_same_variant() {
+    let input: DeriveInput = syn::parse_quote! {
+        #[sea_orm(db_type = "Enum", rename_all = "lowercase")]
+        enum Example {
+            Foo,
+            #[sea_orm(string_value = "Foo")]
+            Other,
+        }
+    };
+
+    let Err(error) = DeriveActiveEnum::try_from(&input) else {
+        panic!("expected a collision between foo and Foo");
+    };
+    assert_eq!(error.into_iter().count(), 2);
 }

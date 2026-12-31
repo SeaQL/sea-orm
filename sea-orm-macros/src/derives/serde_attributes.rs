@@ -6,7 +6,7 @@ pub(crate) struct SerdeMeta<'a> {
 }
 
 impl<'a> SerdeMeta<'a> {
-    pub(super) fn new(input: &'a DeriveInput) -> syn::Result<Self> {
+    pub(crate) fn new(input: &'a DeriveInput) -> syn::Result<Self> {
         let context = Ctxt::new();
         let container = ast::Container::from_ast(&context, input, Derive::Deserialize);
         context.check()?;
