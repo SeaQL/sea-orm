@@ -345,11 +345,7 @@ async fn test_sync_change_index_uniqueness() -> Result<(), DbErr> {
 
         assert_eq!(
             sync_indexes(db, seat_v3::Entity).await?,
-            [
-                "idx-sync_seat-code",
-                "idx-sync_seat-room",
-                "idx-sync_seat-seat_room"
-            ]
+            ["idx-sync_seat-code", "idx-sync_seat-seat_room"]
         );
         assert!(insert(db, 2, 1).await, "code is no longer unique");
         assert!(!insert(db, 2, 2).await, "room is unique");
@@ -359,7 +355,7 @@ async fn test_sync_change_index_uniqueness() -> Result<(), DbErr> {
 }
 
 /// Table-level indexes are created on an existing table and matched by name. A partial
-/// unique index does not make its column unique, and a unique index that is renamed or
+/// unique index does not make its column unique, and an index that is renamed or
 /// removed is dropped. MySQL is excluded because it has no partial indexes.
 #[sea_orm_macros::test]
 #[cfg(any(
@@ -398,14 +394,9 @@ async fn test_sync_table_level_indexes() -> Result<(), DbErr> {
                 "uq_ledger_code",
             ]
         );
-        // Only unique indexes are dropped when they are no longer declared.
         assert_eq!(
             sync_indexes(db, ledger_v1::Entity).await?,
-            [
-                "idx-sync_ledger-archived_at",
-                "idx_ledger_archived",
-                "idx_ledger_feed",
-            ]
+            ["idx-sync_ledger-archived_at"]
         );
     }
 

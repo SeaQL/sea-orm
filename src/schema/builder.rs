@@ -1,4 +1,7 @@
-use super::{Schema, TableId, TopologicalSort};
+use super::{
+    Schema, TableId, TopologicalSort,
+    entity::{create_index_from_entity, create_table_index_from_entity},
+};
 use crate::{ConnectionTrait, DbBackend, DbErr, EntityTrait, Statement};
 use sea_query::{
     IndexCreateStatement, TableCreateStatement, extension::postgres::TypeCreateStatement,
@@ -12,13 +15,18 @@ pub struct SchemaBuilder {
     excluded_tables: Vec<String>,
     #[cfg(feature = "schema-sync")]
     excluded_schemas: Vec<String>,
+    #[cfg(feature = "schema-sync")]
+    excluded_indexes: Vec<String>,
 }
 
 /// Schema info for Entity. Can be used to re-create schema in database.
 pub struct EntitySchemaInfo {
     table: TableCreateStatement,
     enums: Vec<TypeCreateStatement>,
+    /// Column-level.
     indexes: Vec<IndexCreateStatement>,
+    /// See [`EntityName::table_indexes`](crate::EntityName::table_indexes).
+    table_indexes: Vec<IndexCreateStatement>,
     /// The schema name from the entity definition (e.g., `#[sea_orm(schema_name = "sys")]`).
     /// `None` means the entity uses the database's current/default schema.
     schema_name: Option<String>,
@@ -58,6 +66,8 @@ impl SchemaBuilder {
             excluded_tables: Default::default(),
             #[cfg(feature = "schema-sync")]
             excluded_schemas: Default::default(),
+            #[cfg(feature = "schema-sync")]
+            excluded_indexes: Default::default(),
         }
     }
 
@@ -112,6 +122,16 @@ impl SchemaBuilder {
         self
     }
 
+    /// Exclude indexes by name, in every table: never created nor dropped.
+    ///
+    /// Use for hand-written indexes entities can't declare, e.g. on expressions.
+    #[cfg(feature = "schema-sync")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "schema-sync")))]
+    pub fn exclude_index(mut self, index: impl Into<String>) -> Self {
+        self.excluded_indexes.push(index.into());
+        self
+    }
+
     #[cfg(feature = "schema-sync")]
     pub(crate) fn backend(&self) -> DbBackend {
         self.helper.backend
@@ -129,6 +149,7 @@ impl SchemaBuilder {
         super::ScanOptions {
             excluded_tables: self.excluded_tables.iter().map(TableId::new).collect(),
             excluded_namespaces: self.excluded_schemas.clone(),
+            excluded_indexes: self.excluded_indexes.clone(),
         }
     }
 
@@ -173,7 +194,7 @@ impl SchemaBuilder {
                     }
                 }
                 stmts.push(backend.build(&entity.table));
-                for stmt in &entity.indexes {
+                for stmt in entity.all_indexes() {
                     stmts.push(backend.build(stmt));
                 }
             }
@@ -227,7 +248,8 @@ impl EntitySchemaInfo {
         Self {
             table: helper.create_table_from_entity(entity),
             enums: helper.create_enum_from_entity(entity),
-            indexes: helper.create_index_from_entity(entity),
+            indexes: create_index_from_entity(entity, helper.backend),
+            table_indexes: create_table_index_from_entity(entity, helper.backend),
             schema_name: entity.schema_name().map(|s| s.to_string()),
             #[cfg(feature = "schema-sync")]
             enum_defs: super::entity::enum_defs_from_entity(entity, helper.backend),
@@ -246,10 +268,19 @@ impl EntitySchemaInfo {
         &self.table
     }
 
-    /// Returns a reference to the index create statements.
+    /// Returns a reference to the column-level index create statements.
     #[cfg(feature = "schema-sync")]
     pub(crate) fn indexes(&self) -> &[IndexCreateStatement] {
         &self.indexes
+    }
+
+    #[cfg(feature = "schema-sync")]
+    pub(crate) fn table_indexes(&self) -> &[IndexCreateStatement] {
+        &self.table_indexes
+    }
+
+    fn all_indexes(&self) -> impl Iterator<Item = &IndexCreateStatement> {
+        self.indexes.iter().chain(&self.table_indexes)
     }
 
     async fn apply<C: ConnectionTrait>(
@@ -265,7 +296,7 @@ impl EntitySchemaInfo {
             }
         }
         db.execute(&self.table).await?;
-        for stmt in self.indexes.iter() {
+        for stmt in self.all_indexes() {
             db.execute(stmt).await?;
         }
         Ok(())
@@ -287,7 +318,7 @@ impl EntitySchemaInfo {
         }
         write!(f, " ]")?;
         write!(f, " indexes: [")?;
-        for (i, stmt) in self.indexes.iter().enumerate() {
+        for (i, stmt) in self.all_indexes().enumerate() {
             if i > 0 {
                 write!(f, ", ")?;
             }

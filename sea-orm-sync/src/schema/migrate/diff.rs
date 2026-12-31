@@ -1,7 +1,7 @@
 #![allow(missing_docs)]
 //! Pure comparison `live → entities` under confirmed mappings. Facts only.
 
-use super::snapshot::{Column, EnumId, EnumType, ForeignKey, Index, Snapshot, Table};
+use super::snapshot::{Column, EnumId, EnumType, ForeignKey, Index, IndexMatch, Snapshot, Table};
 use crate::TableId;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,11 +18,11 @@ pub struct Mappings {
 }
 
 impl Mappings {
-    fn table(&self, id: &TableId) -> TableId {
+    pub(super) fn table(&self, id: &TableId) -> TableId {
         self.tables.get(id).unwrap_or(id).clone()
     }
 
-    fn column(&self, table: &TableId, column: &str) -> String {
+    pub(super) fn column(&self, table: &TableId, column: &str) -> String {
         self.columns
             .get(&(table.clone(), column.to_owned()))
             .map_or(column, String::as_str)
@@ -92,6 +92,17 @@ pub enum Change {
         table: TableId,
         index: Index,
     },
+    IndexRenamed {
+        table: TableId,
+        from: Index,
+        to: Index,
+    },
+    /// Same name and shape; but expressions may differ
+    IndexUnsure {
+        table: TableId,
+        from: Index,
+        to: Index,
+    },
     CheckPresent {
         table: TableId,
         column: String,
@@ -150,6 +161,7 @@ pub enum ChangeKey {
     Index {
         op: Op,
         table: TableId,
+        name: Option<String>,
         columns: Vec<String>,
         unique: bool,
     },
@@ -180,15 +192,16 @@ impl std::fmt::Display for ChangeKey {
             Self::Index {
                 op,
                 table,
+                name,
                 columns,
                 unique,
             } => {
                 let unique = if *unique { "unique " } else { "" };
-                write!(
-                    f,
-                    "{op:?} {unique}index on `{table}` ({})",
-                    columns.join(", ")
-                )
+                write!(f, "{op:?} {unique}index ")?;
+                if let Some(name) = name {
+                    write!(f, "`{name}` ")?;
+                }
+                write!(f, "on `{table}` ({})", columns.join(", "))
             }
             Self::Check { table, column } => write!(f, "Check on `{table}.{column}`"),
         }
@@ -212,6 +225,7 @@ impl Change {
         let index = |op, table: &TableId, index: &Index| K::Index {
             op,
             table: table.clone(),
+            name: index.name.clone(),
             columns: index.columns.clone(),
             unique: index.unique,
         };
@@ -253,6 +267,8 @@ impl Change {
             Self::ForeignKeyRemoved { table, fk: f } => fk(Op::Remove, table, f),
             Self::IndexAdded { table, index: i } => index(Op::Add, table, i),
             Self::IndexRemoved { table, index: i } => index(Op::Remove, table, i),
+            Self::IndexRenamed { table, from, .. } => index(Op::Rename, table, from),
+            Self::IndexUnsure { table, to, .. } => index(Op::Change, table, to),
             Self::CheckPresent { table, column } => K::Check {
                 table: table.clone(),
                 column: column.clone(),
@@ -410,34 +426,88 @@ fn diff_table(live: &Table, entity: &Table, mappings: &Mappings, changes: &mut V
         }
     }
 
-    let live_indexes: Vec<Index> = live
-        .indexes
-        .iter()
-        .map(|idx| Index {
-            columns: idx.columns.iter().map(|c| mappings.column(id, c)).collect(),
-            ..idx.clone()
-        })
-        .collect();
-    for index in &live_indexes {
-        if !entity.indexes.contains(index) {
-            changes.push(Change::IndexRemoved {
-                table: id.clone(),
-                index: index.clone(),
-            });
+    let live_indexes = live.indexes.iter().map(|idx| Index {
+        columns: idx.columns.iter().map(|c| mappings.column(id, c)).collect(),
+        ..idx.clone()
+    });
+    diff_indexes(id, live_indexes.collect(), &entity.indexes, changes);
+}
+
+/// Each declared index claims one live index; unclaimed ones are undeclared.
+fn diff_indexes(
+    table: &TableId,
+    mut live: Vec<Index>,
+    declared: &[Index],
+    changes: &mut Vec<Change>,
+) {
+    let added = |index: &Index| Change::IndexAdded {
+        table: table.clone(),
+        index: index.clone(),
+    };
+    let removed = |index| Change::IndexRemoved {
+        table: table.clone(),
+        index,
+    };
+    let renamed = |from, to: &Index| Change::IndexRenamed {
+        table: table.clone(),
+        from,
+        to: Index {
+            name: Some(to.name_on(table)),
+            ..to.clone()
+        },
+    };
+    let mut missing = Vec::new();
+    let (by_name, by_columns): (Vec<_>, Vec<_>) = declared.iter().partition(|i| i.def.is_some());
+    for index in by_name {
+        let name = index.name_on(table);
+        let Some(i) = live.iter().position(|l| l.is_named(&name)) else {
+            missing.push(index);
+            continue;
+        };
+        let from = live.remove(i);
+        match from.compare(index) {
+            IndexMatch::Same => {}
+            IndexMatch::Changed => changes.extend([removed(from), added(index)]),
+            IndexMatch::Unsure => changes.push(Change::IndexUnsure {
+                table: table.clone(),
+                from,
+                to: index.clone(),
+            }),
         }
     }
-    for index in &entity.indexes {
-        if !live_indexes.contains(index) {
-            changes.push(Change::IndexAdded {
-                table: id.clone(),
-                index: index.clone(),
+    for index in by_columns {
+        let name = index.name_on(table);
+        // Prefer own name, then `UNIQUE` constraint
+        let claimed = (0..live.len())
+            .filter(|&i| live[i].is_column_level(index))
+            .min_by_key(|&i| match &live[i] {
+                l if l.is_named(&name) => 0,
+                l if l.name.is_none() || l.is_constraint => 1,
+                _ => 2,
             });
+        let Some(i) = claimed else {
+            changes.push(added(index));
+            continue;
+        };
+        let from = live.remove(i);
+        // Generated for old table or column name, which may get reused
+        let generated = from.name.as_ref().is_some_and(|n| n.starts_with("idx-"));
+        if generated && !from.is_named(&name) {
+            changes.push(renamed(from, index));
         }
     }
+    for index in missing {
+        let same = |l: &Index| l.name.is_some() && l.compare(index) == IndexMatch::Same;
+        changes.push(match live.iter().position(same) {
+            Some(i) => renamed(live.remove(i), index),
+            None => added(index),
+        });
+    }
+    changes.extend(live.into_iter().map(removed));
 }
 
 /// Live FK expressed in new identities: own columns, target table, target columns.
-fn map_fk(fk: &ForeignKey, table: &TableId, mappings: &Mappings) -> ForeignKey {
+pub(super) fn map_fk(fk: &ForeignKey, table: &TableId, mappings: &Mappings) -> ForeignKey {
     let ref_table = mappings.table(&fk.ref_table);
     ForeignKey {
         columns: fk
@@ -498,10 +568,123 @@ mod tests {
         let index = ChangeKey::Index {
             op: Op::Remove,
             table: TableId::new("cake"),
+            name: Some("uq".into()),
             columns: vec!["a".into(), "b".into()],
             unique: true,
         };
-        assert_eq!(index.to_string(), "Remove unique index on `cake` (a, b)");
+        assert_eq!(
+            index.to_string(),
+            "Remove unique index `uq` on `cake` (a, b)"
+        );
+    }
+
+    fn index_changes(live: &[Index], entities: &[Index]) -> Vec<String> {
+        let side = |indexes: &[Index]| {
+            let mut t = table(t("cake"), vec![int("id"), text("name")]);
+            t.indexes = indexes.to_vec();
+            snap(vec![t])
+        };
+        keys(&diff(&side(live), &side(entities), &Mappings::default()))
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    fn named(name: &str, index: Index) -> Index {
+        Index {
+            name: Some(name.into()),
+            ..index
+        }
+    }
+
+    fn table_level(index: Index) -> Index {
+        let mut def = sea_query::Index::create();
+        for c in &index.columns {
+            def.col(sea_query::Alias::new(c));
+        }
+        Index {
+            def: Some(def),
+            ..index
+        }
+    }
+
+    #[test]
+    fn table_level_index_edited_in_place() {
+        let live = named("i", index(&["name", "id"], false));
+        let partial = |sql: &str| Index {
+            predicate: Some(sql.into()),
+            ..live.clone()
+        };
+        let changes = |live: &Index, entity: Index| {
+            index_changes(std::slice::from_ref(live), &[table_level(entity)])
+        };
+        let none: [&str; 0] = [];
+        assert_eq!(changes(&live, live.clone()), none);
+        for edited in [
+            named("i", index(&["name", "id"], true)),
+            named("i", index(&["id", "name"], false)),
+            named("i", index(&["name"], false)),
+            Index {
+                desc: vec![false, true],
+                ..live.clone()
+            },
+            partial("id > 1"),
+        ] {
+            let changes = changes(&live, edited);
+            assert_eq!(changes.len(), 2, "{changes:?}");
+            assert_eq!(changes[0], "Remove index `i` on `cake` (name, id)");
+        }
+        assert_eq!(changes(&partial("(id > 1)"), partial("id > 1")), none);
+        assert_eq!(
+            changes(&partial("(id > 1)"), partial("id > 2")),
+            ["Change index `i` on `cake` (name, id)"]
+        );
+    }
+
+    #[test]
+    fn index_renames() {
+        let i = |name: &str| named(name, index(&["name"], false));
+        // Generated name of renamed table or column
+        assert_eq!(
+            index_changes(&[i("idx-pie-title")], &[i("idx-cake-name")]),
+            ["Rename index `idx-pie-title` on `cake` (name)"]
+        );
+        // Hand-picked name stays
+        assert!(index_changes(&[i("by_name")], &[i("idx-cake-name")]).is_empty());
+        assert_eq!(
+            index_changes(&[i("old")], &[table_level(i("new"))]),
+            ["Rename index `old` on `cake` (name)"]
+        );
+        let long = "idx-".to_owned() + &"x".repeat(80);
+        assert!(index_changes(&[i(&long[..63])], &[i(&long)]).is_empty());
+        assert!(index_changes(&[i(&long[..63])], &[table_level(i(&long))]).is_empty());
+    }
+
+    /// One live index can't stand in for two, nor hide others on same columns.
+    #[test]
+    fn declared_index_claims_one_live() {
+        let plain = index(&["name"], false);
+        let live = |name: &str| named(name, plain.clone());
+        let own = live("idx-cake-name");
+        assert_eq!(
+            index_changes(&[live("dup"), own.clone()], std::slice::from_ref(&own)),
+            ["Remove index `dup` on `cake` (name)"]
+        );
+        assert_eq!(
+            index_changes(&[live("t")], &[own.clone(), table_level(live("t"))]),
+            ["Add index `idx-cake-name` on `cake` (name)"]
+        );
+        let hash = Index {
+            is_custom: true,
+            ..live("hash")
+        };
+        assert_eq!(
+            index_changes(&[hash], &[own]),
+            [
+                "Add index `idx-cake-name` on `cake` (name)",
+                "Remove index `hash` on `cake` (name)"
+            ]
+        );
     }
 
     #[test]

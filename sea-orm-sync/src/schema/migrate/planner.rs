@@ -2,9 +2,9 @@
 //! `snapshots + decisions + exclusions → Plan`. Pure, deterministic.
 
 use super::compat;
-use super::diff::{Change, ChangeKey, ColumnAspects, Diff, Mappings, diff};
+use super::diff::{Change, ChangeKey, ColumnAspects, Diff, Mappings, diff, map_fk};
 use super::operation::Operation;
-use super::snapshot::{Column, EnumId, ForeignKey, Snapshot, Table};
+use super::snapshot::{Column, EnumId, ForeignKey, Index, Snapshot, Table};
 use crate::{DbBackend, DbErr, TableId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
@@ -211,8 +211,27 @@ pub fn plan(
         }
     }
     keep_referenced(&mut operations, kept, &mut warnings);
+    let dropped: BTreeSet<TableId> = operations
+        .iter()
+        .filter(|o| !excluded.contains(&o.key))
+        .filter_map(|o| match &o.op {
+            Operation::DropTable(t) => Some(t.id.clone()),
+            _ => None,
+        })
+        .collect();
+    free_index_names(&mut operations, live, &dropped);
+    keep_fk_indexes(
+        &mut operations,
+        live,
+        &mappings,
+        &dropped,
+        excluded,
+        &mut warnings,
+    );
     check_exclusions(&operations, excluded)?;
     operations.retain(|o| !excluded.contains(&o.key));
+    warn_taken_index_names(&operations, live, &mappings, &mut warnings);
+    warn_unmatched_excludes(&operations, live, &mut warnings);
     warnings.retain(|w| !excluded.contains(&w.key));
 
     Ok(Plan {
@@ -607,6 +626,30 @@ fn convert(
         Change::ForeignKeyRemoved { table, fk } => Operation::DropForeignKey { table, fk },
         Change::IndexAdded { table, index } => Operation::CreateIndex { table, index },
         Change::IndexRemoved { table, index } => Operation::DropIndex { table, index },
+        // SQLite can't rename
+        Change::IndexRenamed { table, from, to } if sqlite => {
+            operations.push(PlannedOperation {
+                key: key.clone(),
+                op: Operation::DropIndex {
+                    table: table.clone(),
+                    index: from,
+                },
+            });
+            Operation::CreateIndex { table, index: to }
+        }
+        Change::IndexRenamed { table, from, to } => Operation::RenameIndex { table, from, to },
+        Change::IndexUnsure { table, from, to } => {
+            let sql = |i: &Index| match &i.predicate {
+                Some(p) => format!("({}) WHERE {p}", i.describe_columns()),
+                None => format!("({})", i.describe_columns()),
+            };
+            return warn(format!(
+                "Index `{}` on `{table}` may have changed: database has `{}`, entity `{}`. If so, rename it to recreate",
+                to.name_on(&table),
+                sql(&from),
+                sql(&to)
+            ));
+        }
         Change::CheckPresent { table, column } => {
             return warn(format!(
                 "Column `{table}.{column}` has a CHECK constraint; CHECKs aren't diffed, verify manually"
@@ -706,7 +749,12 @@ fn requires(op: &Operation) -> Vec<Object> {
             out.push(table_obj(t));
             out.extend(fk_refs(t, fk));
         }
-        Operation::CreateIndex { table: t, index } => {
+        Operation::CreateIndex { table: t, index }
+        | Operation::RenameIndex {
+            table: t,
+            from: index,
+            ..
+        } => {
             out.push(table_obj(t));
             out.extend(column_objs(t, &index.columns));
         }
@@ -827,7 +875,255 @@ fn check_exclusions(
     )))
 }
 
-/// Renames before creates, drops of FKs/indexes before re-adds (same names), drops last.
+/// Namespace an index name must be unique in; `None` on MySQL, where it's the table.
+fn index_scope(backend: DbBackend, table: &TableId) -> (Option<String>, Option<TableId>) {
+    match backend {
+        DbBackend::MySql => (None, Some(table.clone())),
+        _ => (table.namespace.clone(), None),
+    }
+}
+
+/// Index names `op` introduces.
+fn new_index_names(op: &Operation) -> Vec<(&TableId, String)> {
+    match op {
+        Operation::CreateIndex { table, index }
+        | Operation::RenameIndex {
+            table, to: index, ..
+        } => vec![(table, index.name_on(table))],
+        Operation::CreateTable(t) => {
+            let named = t.indexes.iter().filter(|i| i.name.is_some());
+            named.map(|i| (&t.id, i.name_on(&t.id))).collect()
+        }
+        _ => vec![],
+    }
+}
+
+/// Tables are dropped last: drop their indexes earlier if names are needed.
+fn free_index_names(
+    operations: &mut Vec<PlannedOperation>,
+    live: &Snapshot,
+    dropped: &BTreeSet<TableId>,
+) {
+    let needed: Vec<_> = operations
+        .iter()
+        .flat_map(|o| new_index_names(&o.op))
+        .map(|(table, name)| (index_scope(live.backend, table), name))
+        .collect();
+    for table in dropped.iter().filter_map(|id| live.tables.get(id)) {
+        let scope = index_scope(live.backend, &table.id);
+        for index in &table.indexes {
+            if needed
+                .iter()
+                .any(|(s, name)| *s == scope && index.is_named(name))
+            {
+                let change = Change::IndexRemoved {
+                    table: table.id.clone(),
+                    index: index.clone(),
+                };
+                operations.push(PlannedOperation {
+                    key: change.key(),
+                    op: Operation::DropIndex {
+                        table: table.id.clone(),
+                        index: index.clone(),
+                    },
+                });
+            }
+        }
+    }
+}
+
+/// Withholds index drops a remaining FK relies on. FK of a dropped table is dropped first.
+fn keep_fk_indexes(
+    operations: &mut Vec<PlannedOperation>,
+    live: &Snapshot,
+    mappings: &Mappings,
+    dropped: &BTreeSet<TableId>,
+    excluded: &BTreeSet<ChangeKey>,
+    warnings: &mut Vec<Warning>,
+) {
+    let mysql = live.backend == DbBackend::MySql;
+    let sqlite = live.backend == DbBackend::Sqlite;
+    let active = |o: &&PlannedOperation| !excluded.contains(&o.key);
+    let fks: Vec<(TableId, ForeignKey)> = live
+        .tables
+        .values()
+        .flat_map(|t| {
+            let id = mappings.table(&t.id);
+            let fks = t.foreign_keys.iter().map(|fk| map_fk(fk, &id, mappings));
+            fks.map(|fk| (id.clone(), fk)).collect::<Vec<_>>()
+        })
+        .filter(|(id, fk)| {
+            !operations.iter().filter(active).any(
+                |o| matches!(&o.op, Operation::DropForeignKey { table, fk: f } if table == id && f == fk),
+            )
+        })
+        .collect();
+    let sorted = |columns: &[String]| columns.iter().cloned().collect::<BTreeSet<_>>();
+    // MySQL needs index starting with FK columns on both sides, others unique target
+    let serves = |index: &Index, columns: &[String]| match mysql {
+        true => index.columns.starts_with(columns),
+        false => {
+            index.unique
+                && !index.is_custom
+                && index.predicate.is_none()
+                && sorted(&index.columns) == sorted(columns)
+        }
+    };
+    let mut fk_drops: Vec<PlannedOperation> = Vec::new();
+    let mut kept: Vec<(TableId, String)> = Vec::new();
+    for o in operations.iter().filter(active) {
+        let Operation::DropIndex { table, index } = &o.op else {
+            continue;
+        };
+        let drops = |i: &Index| {
+            operations.iter().filter(active).any(
+                |o| matches!(&o.op, Operation::DropIndex { table: t, index } if t == table && index.name == i.name),
+            )
+        };
+        let live_table = live
+            .tables
+            .values()
+            .find(|t| mappings.table(&t.id) == *table);
+        let mut others: Vec<Index> = Vec::new();
+        if let Some(t) = live_table {
+            let map = |columns: &[String]| -> Vec<String> {
+                columns.iter().map(|c| mappings.column(table, c)).collect()
+            };
+            others.extend(t.indexes.iter().filter(|i| !drops(i)).map(|i| Index {
+                columns: map(&i.columns),
+                ..i.clone()
+            }));
+            others.push(Index {
+                name: None,
+                columns: map(&t.primary_key),
+                unique: true,
+                predicate: None,
+                is_custom: false,
+                ..index.clone()
+            });
+        }
+        // SQLite checks on writes only, so later create counts
+        others.extend(
+            operations
+                .iter()
+                .filter(active)
+                .filter_map(|o| match &o.op {
+                    Operation::CreateIndex { table: t, index } if sqlite && t == table => {
+                        Some(index.clone())
+                    }
+                    _ => None,
+                }),
+        );
+        for (id, fk) in &fks {
+            let needs = |columns: &[String]| {
+                serves(index, columns) && !others.iter().any(|i| serves(i, columns))
+            };
+            let used = fk.ref_table == *table && needs(&fk.ref_columns)
+                || mysql && id == table && needs(&fk.columns);
+            if !used {
+                continue;
+            }
+            if dropped.contains(id) {
+                let change = Change::ForeignKeyRemoved {
+                    table: id.clone(),
+                    fk: fk.clone(),
+                };
+                let key = change.key();
+                if !sqlite && fk.name.is_some() && !fk_drops.iter().any(|o| o.key == key) {
+                    fk_drops.push(PlannedOperation {
+                        key,
+                        op: Operation::DropForeignKey {
+                            table: id.clone(),
+                            fk: fk.clone(),
+                        },
+                    });
+                }
+                continue;
+            }
+            let name = index.name_on(table);
+            warnings.push(Warning {
+                key: o.key.clone(),
+                message: format!(
+                    "Index `{name}` on `{table}` kept: foreign key `{id}` ({}) → `{}` ({}) needs it. \
+                     Change it manually",
+                    fk.columns.join(", "),
+                    fk.ref_table,
+                    fk.ref_columns.join(", ")
+                ),
+            });
+            kept.push((table.clone(), name));
+            break;
+        }
+    }
+    // Drop and its replacement of same name
+    operations.retain(|o| match &o.op {
+        Operation::DropIndex { table, index } | Operation::CreateIndex { table, index } => {
+            !kept.contains(&(table.clone(), index.name_on(table)))
+        }
+        _ => true,
+    });
+    operations.extend(fk_drops);
+}
+
+fn warn_taken_index_names(
+    operations: &[PlannedOperation],
+    live: &Snapshot,
+    mappings: &Mappings,
+    warnings: &mut Vec<Warning>,
+) {
+    let mut taken = BTreeMap::new();
+    for t in live.tables.values() {
+        let id = mappings.table(&t.id);
+        for name in t.indexes.iter().filter_map(|i| i.name.clone()) {
+            taken.insert((index_scope(live.backend, &id), name), id.clone());
+        }
+    }
+    for o in operations {
+        if let Operation::DropIndex { table, index }
+        | Operation::RenameIndex {
+            table, from: index, ..
+        } = &o.op
+        {
+            taken.remove(&(index_scope(live.backend, table), index.name_on(table)));
+        }
+    }
+    for o in operations {
+        for (table, name) in new_index_names(&o.op) {
+            let key = (index_scope(live.backend, table), name.clone());
+            if let Some(owner) = taken.insert(key, table.clone()) {
+                warnings.push(Warning {
+                    key: o.key.clone(),
+                    message: format!(
+                        "Index name `{name}` for `{table}` is already used on `{owner}`: migration will fail. Rename either index"
+                    ),
+                });
+            }
+        }
+    }
+}
+
+/// Only next to index drops: excluded index may be absent in other databases.
+fn warn_unmatched_excludes(
+    operations: &[PlannedOperation],
+    live: &Snapshot,
+    warnings: &mut Vec<Warning>,
+) {
+    let drop = operations
+        .iter()
+        .find(|o| matches!(o.op, Operation::DropIndex { .. }));
+    let Some(drop) = drop else { return };
+    for name in &live.unmatched_excludes {
+        warnings.push(Warning {
+            key: drop.key.clone(),
+            message: format!(
+                "`exclude_index(\"{name}\")` matches no index, but indexes are being dropped; check for typo"
+            ),
+        });
+    }
+}
+
+/// Renames before creates; drops of FKs/indexes before anything reusing their names;
+/// other drops last.
 fn rank(op: &Operation) -> u8 {
     match op {
         Operation::CreateNamespace(_) => 0,
@@ -837,14 +1133,15 @@ fn rank(op: &Operation) -> u8 {
         Operation::RenameColumn { .. } => 4,
         Operation::AddColumn { .. } => 5,
         Operation::AlterColumn { .. } => 6,
-        Operation::CreateTable(_) => 7,
-        Operation::DropForeignKey { .. } => 8,
-        Operation::DropIndex { .. } => 9,
-        Operation::CreateIndex { .. } => 10,
-        Operation::AddForeignKey { .. } => 11,
-        Operation::DropColumn { .. } => 12,
-        Operation::DropTable(_) => 13,
-        Operation::DropEnum(_) => 14,
+        Operation::DropForeignKey { .. } => 7,
+        Operation::DropIndex { .. } => 8,
+        Operation::RenameIndex { .. } => 9,
+        Operation::CreateTable(_) => 10,
+        Operation::CreateIndex { .. } => 11,
+        Operation::AddForeignKey { .. } => 12,
+        Operation::DropColumn { .. } => 13,
+        Operation::DropTable(_) => 14,
+        Operation::DropEnum(_) => 15,
     }
 }
 
@@ -857,7 +1154,7 @@ fn order(mut operations: Vec<PlannedOperation>) -> Vec<PlannedOperation> {
         .collect()
 }
 
-/// Stable topological sort by FK references. Cycles keep input order.
+/// Stable topological sort by FK references and index names. Cycles keep input order.
 fn topo(mut rest: Vec<PlannedOperation>) -> Vec<PlannedOperation> {
     let references =
         |a: &Table, b: &Table| a.id != b.id && a.foreign_keys.iter().any(|fk| fk.ref_table == b.id);
@@ -865,6 +1162,9 @@ fn topo(mut rest: Vec<PlannedOperation>) -> Vec<PlannedOperation> {
     let after = |a: &Operation, b: &Operation| match (a, b) {
         (Operation::CreateTable(a), Operation::CreateTable(b)) => references(a, b),
         (Operation::DropTable(a), Operation::DropTable(b)) => references(b, a),
+        (Operation::RenameIndex { to, .. }, Operation::RenameIndex { from, .. }) => {
+            to.name == from.name
+        }
         _ => false,
     };
     let mut out = Vec::with_capacity(rest.len());
@@ -882,7 +1182,6 @@ mod tests {
     use super::*;
     use crate::schema::migrate::diff::Op;
     use crate::schema::migrate::fixtures::*;
-    use crate::schema::migrate::snapshot::Index;
     use crate::schema::migrate::summary::summarize;
 
     fn person() -> TableId {
@@ -1398,6 +1697,85 @@ mod tests {
         );
     }
 
+    fn named(name: &str, index: Index) -> Index {
+        Index {
+            name: Some(name.into()),
+            ..index
+        }
+    }
+
+    fn with_indexes(name: &str, indexes: Vec<Index>) -> Table {
+        let mut t = table(t(name), vec![int("id"), text("name")]);
+        t.indexes = indexes;
+        t
+    }
+
+    /// Reused table name: old index renamed before new table creates its own.
+    #[test]
+    fn index_name_freed_by_rename() {
+        let own = |table: &str| named(&format!("idx-{table}-name"), index(&["name"], false));
+        let live = snap(vec![with_indexes("pie", vec![own("cake")])]);
+        let entities = snap(vec![
+            with_indexes("pie", vec![own("pie")]),
+            with_indexes("cake", vec![own("cake")]),
+        ]);
+        let plan = run(&live, &entities, &[]);
+        assert_eq!(
+            ops(&plan),
+            [
+                "Rename index `idx-cake-name` on `pie` to `idx-pie-name`",
+                "Create table `cake`"
+            ]
+        );
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+    }
+
+    #[test]
+    fn taken_index_name_warns() {
+        let shared = || vec![named("shared", index(&["name"], false))];
+        let live = snap(vec![with_indexes("pie", shared())]);
+        let entities = snap(vec![
+            with_indexes("pie", shared()),
+            with_indexes("cake", shared()),
+        ]);
+        let plan = run(&live, &entities, &[]);
+        assert_eq!(plan.warnings.len(), 1);
+        assert!(plan.warnings[0].message.contains("already used on `pie`"));
+    }
+
+    /// Unique index used by FK: kept, unless FK goes away with its table.
+    #[test]
+    fn unique_index_kept_for_fk() {
+        let cake = |unique: bool| {
+            let unique = unique.then(|| named("uq", index(&["name"], true)));
+            with_indexes("cake", unique.into_iter().collect())
+        };
+        let mut slice = table(t("slice"), vec![int("id"), text("cake_name")]);
+        slice.foreign_keys.push(ForeignKey {
+            name: Some("fk".into()),
+            ref_columns: vec!["name".into()],
+            ..fk("cake_name", t("cake"))
+        });
+        let live = snap(vec![cake(true), slice.clone()]);
+
+        let plan = run(&live, &snap(vec![cake(false), slice]), &[]);
+        assert!(plan.operations.is_empty());
+        assert!(
+            plan.warnings[0]
+                .message
+                .contains("Index `uq` on `cake` kept")
+        );
+
+        assert_eq!(
+            ops(&run(&live, &snap(vec![cake(false)]), &[])),
+            [
+                "Drop foreign key `slice` (cake_name) → `cake` (name)",
+                "Drop unique index `uq` on `cake` (name)",
+                "Drop table `slice`"
+            ]
+        );
+    }
+
     /// Changed index may keep its name: drop must run first.
     #[test]
     fn index_dropped_before_recreated() {
@@ -1412,8 +1790,8 @@ mod tests {
         assert_eq!(
             ops(&run(&with_index(false), &with_index(true), &[])),
             [
-                "Drop index on `cake` (name)",
-                "Create unique index on `cake` (name)"
+                "Drop index `idx-cake-name` on `cake` (name)",
+                "Create unique index `idx-cake-name` on `cake` (name)"
             ]
         );
     }

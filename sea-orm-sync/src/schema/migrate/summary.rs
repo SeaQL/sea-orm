@@ -16,7 +16,14 @@ pub fn summarize(op: &Operation) -> String {
     };
     let index = |table: &TableId, index: &Index| {
         let unique = if index.unique { "unique " } else { "" };
-        format!("{unique}index on `{table}` ({})", index.columns.join(", "))
+        let predicate = index.predicate.as_ref();
+        let predicate = predicate.map_or(String::new(), |p| format!(" where {p}"));
+        let name = index.name.as_ref().map(|n| format!("`{n}` "));
+        format!(
+            "{unique}index {}on `{table}` ({})",
+            name.unwrap_or_default(),
+            index.describe_columns()
+        ) + &predicate
     };
     match op {
         Operation::CreateNamespace(ns) => format!("Create namespace `{ns}`"),
@@ -60,6 +67,13 @@ pub fn summarize(op: &Operation) -> String {
         Operation::AddForeignKey { table, fk: f } => format!("Add foreign key {}", fk(table, f)),
         Operation::DropForeignKey { table, fk: f } => format!("Drop foreign key {}", fk(table, f)),
         Operation::CreateIndex { table, index: i } => format!("Create {}", index(table, i)),
+        Operation::RenameIndex { table, from, to } => {
+            format!(
+                "Rename index `{}` on `{table}` to `{}`",
+                from.name_on(table),
+                to.name_on(table)
+            )
+        }
         Operation::DropIndex { table, index: i } => format!("Drop {}", index(table, i)),
     }
 }

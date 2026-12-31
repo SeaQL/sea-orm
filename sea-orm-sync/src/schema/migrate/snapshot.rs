@@ -1,7 +1,8 @@
 #![allow(missing_docs)]
 
+use super::normalize::same_sql;
 use crate::{DbBackend, TableId};
-use sea_query::{ColumnDef, ColumnType, ForeignKeyAction};
+use sea_query::{ColumnDef, ColumnType, ForeignKeyAction, IndexCreateStatement};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,6 +15,8 @@ pub struct Snapshot {
     pub tables: BTreeMap<TableId, Table>,
     /// Postgres only.
     pub enums: BTreeMap<EnumId, EnumType>,
+    /// Live side only: `exclude_index` names matching nothing.
+    pub unmatched_excludes: BTreeSet<String>,
 }
 
 impl Snapshot {
@@ -23,6 +26,7 @@ impl Snapshot {
             namespaces: Default::default(),
             tables: Default::default(),
             enums: Default::default(),
+            unmatched_excludes: Default::default(),
         }
     }
 }
@@ -183,21 +187,127 @@ impl FkAction {
     }
 }
 
-/// Equality ignores `name` and `is_constraint`: generated names differ per side.
-#[derive(Debug, Clone, Eq)]
+/// Equality ignores `name`: generated names differ per side.
+#[derive(Debug, Clone)]
 pub struct Index {
     pub name: Option<String>,
+    /// Column names; SQL for expressions.
     pub columns: Vec<String>,
+    /// Parallel to `columns`.
+    pub desc: Vec<bool>,
     pub unique: bool,
-    /// Postgres: uniqueness held by a constraint (drop via `DROP CONSTRAINT`).
+    /// `WHERE` of partial index, as SQL.
+    pub predicate: Option<String>,
+    /// Postgres: held by a constraint (drop via `DROP CONSTRAINT`).
     pub is_constraint: bool,
+    /// Live side only: has expressions, `INCLUDE` or non-btree method.
+    pub is_custom: bool,
+    /// Entity side only: table-level index, identified by name. Original, for rendering.
+    pub def: Option<IndexCreateStatement>,
+}
+
+/// Live index vs table-level one of same name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IndexMatch {
+    Same,
+    Changed,
+    /// SQL text differs, but backends rewrite expressions.
+    Unsure,
+}
+
+impl Index {
+    /// Name used on creation.
+    pub(crate) fn name_on(&self, table: &TableId) -> String {
+        self.name
+            .clone()
+            .unwrap_or_else(|| format!("idx-{}-{}", table.name, self.columns.join("-")))
+    }
+
+    /// Live `self` has the name `declared` gets. Postgres cuts names to 63 bytes.
+    pub(crate) fn is_named(&self, declared: &str) -> bool {
+        self.name.as_deref().is_some_and(|live| {
+            live == declared
+                || declared.len() > 63 && live == &declared[..declared.floor_char_boundary(63)]
+        })
+    }
+
+    /// `a, b DESC`
+    pub(crate) fn describe_columns(&self) -> String {
+        let columns = self.columns.iter().zip(&self.desc);
+        columns
+            .map(|(c, desc)| {
+                if *desc {
+                    format!("{c} DESC")
+                } else {
+                    c.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Live `self` is what column attribute declares.
+    pub(crate) fn is_column_level(&self, declared: &Self) -> bool {
+        !self.is_custom && self == declared
+    }
+
+    /// Live `self` vs table-level `declared`.
+    pub(crate) fn compare(&self, declared: &Self) -> IndexMatch {
+        if self.unique != declared.unique
+            || self.desc != declared.desc
+            || self.predicate.is_some() != declared.predicate.is_some()
+        {
+            return IndexMatch::Changed;
+        }
+        let plain = declared.def.as_ref().is_none_or(|d| {
+            let keys = d.get_index_spec().get_columns();
+            d.get_index_type().is_none()
+                && d.get_include_columns().is_empty()
+                && keys.iter().all(|k| k.get_col_name().is_some())
+        });
+        if plain && self.is_custom {
+            return IndexMatch::Changed;
+        }
+        let keys = declared
+            .def
+            .iter()
+            .flat_map(|d| d.get_index_spec().get_columns());
+        let mut same = true;
+        for ((live, entity), key) in self.columns.iter().zip(&declared.columns).zip(keys) {
+            if live != entity {
+                if key.get_col_name().is_some() {
+                    return IndexMatch::Changed;
+                }
+                same &= same_sql(live, entity);
+            }
+        }
+        if let (Some(live), Some(entity)) = (&self.predicate, &declared.predicate) {
+            same &= same_sql(live, entity);
+        }
+        if same {
+            IndexMatch::Same
+        } else {
+            IndexMatch::Unsure
+        }
+    }
+
+    fn shape(&self) -> (&[String], &[bool], bool, Option<&str>) {
+        (
+            &self.columns,
+            &self.desc,
+            self.unique,
+            self.predicate.as_deref(),
+        )
+    }
 }
 
 impl PartialEq for Index {
     fn eq(&self, other: &Self) -> bool {
-        self.columns == other.columns && self.unique == other.unique
+        self.shape() == other.shape()
     }
 }
+
+impl Eq for Index {}
 
 impl PartialOrd for Index {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
@@ -207,6 +317,6 @@ impl PartialOrd for Index {
 
 impl Ord for Index {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (&self.columns, self.unique).cmp(&(&other.columns, other.unique))
+        self.shape().cmp(&other.shape())
     }
 }

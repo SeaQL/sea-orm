@@ -84,10 +84,70 @@ pub(crate) fn normalize_default(backend: DbBackend, expr: &Expr) -> String {
     sql.to_owned()
 }
 
+/// Equal up to case, whitespace, parentheses, identifier quotes and Postgres casts.
+/// `false` proves nothing: Postgres also rewrites e.g. `BETWEEN`.
+pub(crate) fn same_sql(a: &str, b: &str) -> bool {
+    fold_sql(a) == fold_sql(b)
+}
+
+fn fold_sql(sql: &str) -> String {
+    let mut out = String::new();
+    // Odd parts are string literals, kept verbatim
+    for (i, part) in sql.split('\'').enumerate() {
+        if i % 2 == 1 {
+            out.extend(["'", part, "'"]);
+            continue;
+        }
+        let part = part
+            .to_lowercase()
+            .replace("character varying", "varchar")
+            .replace("double precision", "float8")
+            .replace(" without time zone", "")
+            .replace(" with time zone", "tz")
+            .replace("!=", "<>");
+        let ty = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '"' | '[' | ']');
+        let mut casts = part.split("::");
+        let mut code = casts.next().unwrap_or_default().to_owned();
+        code.extend(casts.map(|cast| cast.trim_start_matches(ty)));
+        code.retain(|c| !(c.is_whitespace() || matches!(c, '(' | ')' | '"' | '`')));
+        // Postgres stores `IN` as `= ANY (ARRAY[..])`
+        out += &code
+            .replace("=anyarray[", "in")
+            .replace("<>allarray[", "notin")
+            .replace(']', "");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use sea_query::{Alias, IntoIden};
+
+    #[test]
+    fn predicate_text() {
+        for (live, entity) in [
+            ("(archived_at IS NULL)", r#""archived_at" IS NULL"#),
+            (
+                "(((status)::text = 'In Use'::text) AND (n > 3))",
+                "status = 'In Use' and n > 3",
+            ),
+            ("((a)::character varying <> 'x''y'::text)", "a != 'x''y'"),
+            (
+                "((a)::text = ANY ((ARRAY['x'::character varying, 'y'::character varying])::text[]))",
+                "a IN ('x', 'y')",
+            ),
+            (
+                "(a <> ALL (ARRAY['x'::mood, 'y'::mood]))",
+                "a not in ('x','y')",
+            ),
+        ] {
+            assert!(same_sql(live, entity), "{live} vs {entity}");
+        }
+        assert!(!same_sql("(a = 'X'::text)", "a = 'x'"));
+        assert!(!same_sql("(a = 'x y'::text)", "a = 'xy'"));
+        assert!(!same_sql("(a IS NULL)", "a IS NOT NULL"));
+    }
 
     /// Newer sea-query quotes `Enum`; normalized type must stay bare name.
     #[test]

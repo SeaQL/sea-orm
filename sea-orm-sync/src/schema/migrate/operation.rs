@@ -51,6 +51,11 @@ pub enum Operation {
         table: TableId,
         index: Index,
     },
+    RenameIndex {
+        table: TableId,
+        from: Index,
+        to: Index,
+    },
     DropIndex {
         table: TableId,
         index: Index,

@@ -59,8 +59,12 @@ pub(crate) fn index(columns: &[&str], unique: bool) -> Index {
     Index {
         name: None,
         columns: columns.iter().map(|c| c.to_string()).collect(),
+        desc: vec![false; columns.len()],
         unique,
+        predicate: None,
         is_constraint: false,
+        is_custom: false,
+        def: None,
     }
 }
 

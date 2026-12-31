@@ -40,8 +40,8 @@ pub trait EntityName: IdenStatic + Default {
     ///
     /// The statements carry no table; [`Schema::create_index_from_entity`](crate::Schema::create_index_from_entity)
     /// fills it in. Each index must have an explicit name.
-    /// Schema sync identifies these indexes by name and does not compare definitions, so
-    /// give an index a new name when changing it.
+    /// Schema sync identifies these indexes by name and recreates changed ones. Changed
+    /// `where` only gives a warning: give such index a new name.
     ///
     /// ```ignore
     /// #[sea_orm::model]

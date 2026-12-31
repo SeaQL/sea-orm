@@ -131,6 +131,30 @@ fn render_one(
             ]
         }
         Operation::CreateIndex { table, index } => vec![b.build(&index_stmt(table, index, b))],
+        Operation::RenameIndex { table, from, to } => {
+            let from = live_name(&from.name, "index", table)?;
+            let to = to.name_on(table);
+            let sql = match b {
+                DbBackend::Postgres => format!(
+                    "ALTER INDEX {} RENAME TO {}",
+                    qualified(&table.namespace, from),
+                    quote_pg(&to)
+                ),
+                DbBackend::MySql => {
+                    let quote = |s: &str| format!("`{}`", s.replace('`', "``"));
+                    let table: Vec<_> = table.namespace.iter().chain([&table.name]).collect();
+                    let table: Vec<_> = table.into_iter().map(|s| quote(s)).collect();
+                    let table = table.join(".");
+                    format!(
+                        "ALTER TABLE {table} RENAME INDEX {} TO {}",
+                        quote(from),
+                        quote(&to)
+                    )
+                }
+                _ => return Err(DbErr::Custom(format!("{b:?} can't rename index `{from}`"))),
+            };
+            vec![Statement::from_string(b, sql)]
+        }
         Operation::DropIndex { table, index } => {
             let name = live_name(&index.name, "index", table)?;
             if b == DbBackend::Postgres && index.is_constraint {
@@ -354,13 +378,12 @@ fn fk_stmt(table: &TableId, fk: &ForeignKey) -> ForeignKeyCreateStatement {
 }
 
 fn index_stmt(table: &TableId, index: &Index, b: DbBackend) -> IndexCreateStatement {
+    let table_ref = index_table_ref(table.to_table_ref(), b);
+    if let Some(def) = &index.def {
+        return def.clone().table(table_ref).take();
+    }
     let mut stmt = sea_query::Index::create();
-    let name = index
-        .name
-        .clone()
-        .unwrap_or_else(|| format!("idx-{}-{}", table.name, index.columns.join("-")));
-    stmt.name(name)
-        .table(index_table_ref(table.to_table_ref(), b));
+    stmt.name(index.name_on(table)).table(table_ref);
     for c in &index.columns {
         stmt.col(Alias::new(c));
     }
