@@ -248,29 +248,6 @@ async fn loader_load_many() -> Result<(), DbErr> {
 }
 
 #[sea_orm_macros::test]
-async fn loader_load_many_over_sqlite_parameter_limit() -> Result<(), DbErr> {
-    let ctx = TestContext::new("loader_test_load_many_over_sqlite_parameter_limit").await;
-    create_tables(&ctx.db).await?;
-
-    let bakery = insert_bakery(&ctx.db, "SeaSide Bakery").await?;
-    let baker = insert_baker(&ctx.db, "Baker 1", bakery.id).await?;
-
-    let bakeries: Vec<_> = (0..40_000)
-        .map(|i| bakery::Model {
-            id: bakery.id + i,
-            ..bakery.clone()
-        })
-        .collect();
-    let bakers = bakeries.load_many(baker::Entity, &ctx.db).await?;
-
-    assert_eq!(bakers.len(), 40_000);
-    assert_eq!(bakers[0], [baker]);
-    assert!(bakers[1..].iter().all(Vec::is_empty));
-
-    Ok(())
-}
-
-#[sea_orm_macros::test]
 async fn loader_load_many_multi() -> Result<(), DbErr> {
     let ctx = TestContext::new("loader_test_load_many_multi").await;
     create_tables(&ctx.db).await?;

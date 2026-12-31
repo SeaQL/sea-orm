@@ -210,7 +210,7 @@ jobs:
       - uses: mozilla-actions/sccache-action@v0.0.9
       - run: cargo test --workspace --no-run
       - run: cargo test --workspace
-      - run: cargo test --lib --features rbac
+      - run: cargo test --lib --features rbac,sqlite-use-json-each-for-3_38
       - run: cargo test --lib --features entity-registry -- registry
 
   cli-test:

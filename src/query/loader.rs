@@ -546,7 +546,7 @@ where
     if matches!(db_backend, DbBackend::Postgres) {
         prepare_condition_with_save_as::<Model>(table, from, to, keys)
     } else {
-        #[cfg(feature = "with-json")]
+        #[cfg(feature = "sqlite-use-json-each-for-3_38")]
         if let (DbBackend::Sqlite, Identity::Unary(to_col)) = (db_backend, to) {
             use sea_query::{Func, Query};
 
@@ -570,30 +570,44 @@ where
 ///
 /// Returns `None` if a key wouldn't come back as the same SQLite value. Integers above
 /// `i64::MAX` become REAL, and strings can be cut at NUL.
-#[cfg(feature = "with-json")]
+#[cfg(feature = "sqlite-use-json-each-for-3_38")]
 fn json_array(keys: &[ValueTuple]) -> Option<String> {
     use itertools::Itertools;
-    use sea_query::Value;
+    use sea_query::{Value, sea_value_to_json_value};
 
     let values = keys
         .iter()
-        .unique()
-        .filter(|key| !matches!(key, ValueTuple::One(value) if !value.is_some()))
         .map(|key| match key {
-            ValueTuple::One(Value::TinyInt(Some(v))) => Some((*v).into()),
-            ValueTuple::One(Value::SmallInt(Some(v))) => Some((*v).into()),
-            ValueTuple::One(Value::Int(Some(v))) => Some((*v).into()),
-            ValueTuple::One(Value::BigInt(Some(v))) => Some((*v).into()),
-            ValueTuple::One(Value::TinyUnsigned(Some(v))) => Some((*v).into()),
-            ValueTuple::One(Value::SmallUnsigned(Some(v))) => Some((*v).into()),
-            ValueTuple::One(Value::Unsigned(Some(v))) => Some((*v).into()),
-            ValueTuple::One(Value::BigUnsigned(Some(v))) => i64::try_from(*v).ok().map(Into::into),
-            ValueTuple::One(Value::String(Some(v))) if !v.contains('\0') => Some(v.as_str().into()),
+            ValueTuple::One(value) => Some(value),
             _ => None,
         })
-        .collect::<Option<Vec<serde_json::Value>>>()?;
+        .collect::<Option<Vec<_>>>()?;
 
-    Some(serde_json::Value::Array(values).to_string())
+    // Check every key first, so that falling back to `IN` costs no hashing or encoding
+    let encodable = values.iter().all(|value| match value {
+        Value::TinyInt(_)
+        | Value::SmallInt(_)
+        | Value::Int(_)
+        | Value::BigInt(_)
+        | Value::TinyUnsigned(_)
+        | Value::SmallUnsigned(_)
+        | Value::Unsigned(_) => true,
+        Value::BigUnsigned(Some(v)) => i64::try_from(*v).is_ok(),
+        Value::String(Some(v)) => !v.contains('\0'),
+        value => !value.is_some(),
+    });
+    if !encodable {
+        return None;
+    }
+
+    let array = values
+        .into_iter()
+        .filter(|value| value.is_some())
+        .unique()
+        .map(sea_value_to_json_value)
+        .collect();
+
+    Some(serde_json::Value::Array(array).to_string())
 }
 
 struct DirectRelation {
@@ -2751,14 +2765,14 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "with-json")]
+    #[cfg(feature = "sqlite-use-json-each-for-3_38")]
     #[test]
     fn test_prepare_condition_sqlite() {
         use super::prepare_condition;
         use crate::{DbBackend, IntoIdentity, tests_cfg::cake};
         use sea_query::{IntoIden, Query, SqliteQueryBuilder, Value, ValueTuple};
 
-        fn sql(keys: impl IntoIterator<Item = Value>) -> String {
+        fn build(keys: impl IntoIterator<Item = Value>) -> (String, Vec<Value>) {
             let keys: Vec<_> = keys.into_iter().map(ValueTuple::One).collect();
             let condition = prepare_condition::<cake::Model>(
                 &"child".into_iden(),
@@ -2768,27 +2782,38 @@ mod tests {
                 DbBackend::Sqlite,
             )
             .unwrap();
-            let sql = Query::select()
+            let (sql, values) = Query::select()
                 .cond_where(condition)
-                .to_string(SqliteQueryBuilder);
-            sql.strip_prefix(r#"SELECT  WHERE "#).unwrap().to_owned()
+                .build(SqliteQueryBuilder);
+            let sql = sql.strip_prefix(r#"SELECT  WHERE "#).unwrap().to_owned();
+            (sql, values.0)
         }
 
-        assert_eq!(
-            sql([Some(1), None, Some(2), Some(1)].map(Value::Int)),
-            r#""child"."key" IN (SELECT "value" FROM json_each('[1,2]') AS "json_each")"#
-        );
-        assert_eq!(
-            sql(["a".into(), "b\"".into()]),
-            r#""child"."key" IN (SELECT "value" FROM json_each('["a","b\""]') AS "json_each")"#
-        );
+        // One bound value, however many keys there are
+        let json_each = r#""child"."key" IN (SELECT "value" FROM json_each(?) AS "json_each")"#;
+        for (keys, array) in [
+            (
+                [Some(1), None, Some(2), Some(1)].map(Value::Int).to_vec(),
+                "[1,2]",
+            ),
+            (vec!["a".into(), "b\"".into()], r#"["a","b\""]"#),
+            (vec![(i64::MAX as u64).into()], "[9223372036854775807]"),
+            (vec![Value::Int(None)], "[]"),
+        ] {
+            assert_eq!(build(keys), (json_each.to_owned(), vec![array.into()]));
+        }
 
-        assert_eq!(sql([1.5.into()]), r#""child"."key" IN (1.5)"#);
-        assert_eq!(
-            sql([u64::MAX.into()]),
-            r#""child"."key" IN (18446744073709551615)"#
-        );
-        assert!(!sql(["a\0b".into()]).contains("json_each"));
+        // One key that can't be encoded puts the whole load back on `IN`
+        for keys in [
+            [1.5.into(), 2.5.into()],
+            [1u64.into(), u64::MAX.into()],
+            ["a".into(), "a\0b".into()],
+        ] {
+            assert_eq!(
+                build(keys.clone()),
+                (r#""child"."key" IN (?, ?)"#.to_owned(), keys.to_vec())
+            );
+        }
     }
 
     #[test]
