@@ -623,7 +623,7 @@ fn on_conflict_primary_key<A: ActiveModelTrait>() -> OnConflict {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use sea_query::OnConflict;
 
     use crate::tests_cfg::{cake, cake_filling, lunch_set, sea_orm_active_enums::Tea};
@@ -869,40 +869,40 @@ mod tests {
         Ok(())
     }
 
+    pub(crate) mod post {
+        use crate as sea_orm;
+        use crate::entity::prelude::*;
+
+        #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+        #[sea_orm(table_name = "posts")]
+        pub struct Model {
+            #[sea_orm(
+                primary_key,
+                auto_increment = false,
+                select_as = "INTEGER",
+                save_as = "TEXT"
+            )]
+            pub id_primary: i32,
+            #[sea_orm(
+                primary_key,
+                auto_increment = false,
+                select_as = "INTEGER",
+                save_as = "TEXT"
+            )]
+            pub id_secondary: i32,
+            pub title: String,
+            pub text: String,
+        }
+
+        #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+        pub enum Relation {}
+
+        impl ActiveModelBehavior for ActiveModel {}
+    }
+
     #[macro_rules_attribute::apply(smol_macros::test!)]
     async fn insert_9() -> Result<(), DbErr> {
         use crate::{DbBackend, MockDatabase, MockExecResult, Statement, Transaction};
-
-        mod post {
-            use crate as sea_orm;
-            use crate::entity::prelude::*;
-
-            #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-            #[sea_orm(table_name = "posts")]
-            pub struct Model {
-                #[sea_orm(
-                    primary_key,
-                    auto_increment = false,
-                    select_as = "INTEGER",
-                    save_as = "TEXT"
-                )]
-                pub id_primary: i32,
-                #[sea_orm(
-                    primary_key,
-                    auto_increment = false,
-                    select_as = "INTEGER",
-                    save_as = "TEXT"
-                )]
-                pub id_secondary: i32,
-                pub title: String,
-                pub text: String,
-            }
-
-            #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-            pub enum Relation {}
-
-            impl ActiveModelBehavior for ActiveModel {}
-        }
 
         let model = post::Model {
             id_primary: 1,

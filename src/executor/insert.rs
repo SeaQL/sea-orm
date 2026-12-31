@@ -537,14 +537,25 @@ where
 /// backends like SQLite name `select_as` expressions after the SQL expression
 /// (e.g. `CAST("id" AS INTEGER)`) rather than the column name. Decoding by
 /// column position matches the exact order emitted by [`returning_pk`], while
-/// `MockDatabase` rows keep name-based lookup because mock fixtures may include
-/// extra non-PK columns in `BTreeMap` order.
+/// `MockRow` and `ProxyRow` keep name-based lookup because both store columns
+/// in a `BTreeMap` (lexicographical order rather than `RETURNING` order).
 fn decode_returning_pk<A>(row: &QueryResult) -> Result<PrimaryKeyValue<A>, DbErr>
 where
     A: ActiveModelTrait,
 {
-    #[cfg(feature = "mock")]
-    if matches!(row.row, crate::QueryResultRow::Mock(_)) {
+    #[cfg(any(feature = "mock", feature = "proxy"))]
+    let decode_by_name = {
+        #[allow(unreachable_patterns)]
+        match row.row {
+            #[cfg(feature = "mock")]
+            crate::QueryResultRow::Mock(_) => true,
+            #[cfg(feature = "proxy")]
+            crate::QueryResultRow::Proxy(_) => true,
+            _ => false,
+        }
+    };
+    #[cfg(any(feature = "mock", feature = "proxy"))]
+    if decode_by_name {
         use sea_query::Iden;
 
         let cols = PrimaryKey::<A>::iter()
@@ -606,23 +617,56 @@ mod tests {
     ))]
     #[tokio::test]
     async fn returning_pk_with_select_as_sqlite() -> Result<(), DbErr> {
-        use crate::{ConnectionTrait, Database, DbBackend, EntityTrait, Schema, Set};
+        use crate::query::insert::tests::post;
+        use crate::{ConnectionTrait, Database, DbBackend, Schema, Set};
 
-        mod item {
+        let db = Database::connect("sqlite::memory:").await?;
+        let schema = Schema::new(DbBackend::Sqlite);
+        db.execute(&schema.create_table_from_entity(post::Entity))
+            .await?;
+
+        let inserted = post::Entity::insert(post::ActiveModel {
+            id_primary: Set(1),
+            id_secondary: Set(1001),
+            title: Set("alpha".to_owned()),
+            text: Set("body-1".to_owned()),
+        })
+        .exec(&db)
+        .await?;
+        assert_eq!(inserted.last_insert_id, (1, 1001));
+
+        let keys = post::Entity::insert_many([post::ActiveModel {
+            id_primary: Set(2),
+            id_secondary: Set(1002),
+            title: Set("beta".to_owned()),
+            text: Set("body-2".to_owned()),
+        }])
+        .exec_with_returning_keys(&db)
+        .await?;
+        assert_eq!(keys, vec![(2, 1002)]);
+
+        Ok(())
+    }
+
+    #[cfg(feature = "proxy")]
+    #[test]
+    fn decode_returning_pk_proxy_row_preserves_composite_pk_order() -> Result<(), DbErr> {
+        use std::collections::BTreeMap;
+
+        use super::decode_returning_pk;
+        use crate::{ProxyRow, QueryResult};
+
+        mod membership {
             use crate as sea_orm;
             use crate::entity::prelude::*;
 
             #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-            #[sea_orm(table_name = "returning_pk_select_as_item")]
+            #[sea_orm(table_name = "memberships")]
             pub struct Model {
-                #[sea_orm(
-                    primary_key,
-                    auto_increment = false,
-                    select_as = "INTEGER",
-                    save_as = "TEXT"
-                )]
-                pub id: i32,
-                pub name: String,
+                #[sea_orm(primary_key, auto_increment = false)]
+                pub user_id: i32,
+                #[sea_orm(primary_key, auto_increment = false)]
+                pub group_id: i32,
             }
 
             #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -631,32 +675,14 @@ mod tests {
             impl ActiveModelBehavior for ActiveModel {}
         }
 
-        let db = Database::connect("sqlite::memory:").await?;
-        let schema = Schema::new(DbBackend::Sqlite);
-        db.execute(&schema.create_table_from_entity(item::Entity))
-            .await?;
+        // BTreeMap orders "group_id" before "user_id", opposite of PrimaryKey order.
+        let row = QueryResult::from(ProxyRow::from(BTreeMap::from([
+            ("user_id".to_owned(), 10.into()),
+            ("group_id".to_owned(), 20.into()),
+        ])));
 
-        let inserted = item::Entity::insert(item::ActiveModel {
-            id: Set(42),
-            name: Set("alpha".to_owned()),
-        })
-        .exec(&db)
-        .await?;
-        assert_eq!(inserted.last_insert_id, 42);
-
-        let keys = item::Entity::insert_many([
-            item::ActiveModel {
-                id: Set(43),
-                name: Set("beta".to_owned()),
-            },
-            item::ActiveModel {
-                id: Set(44),
-                name: Set("gamma".to_owned()),
-            },
-        ])
-        .exec_with_returning_keys(&db)
-        .await?;
-        assert_eq!(keys, vec![43, 44]);
+        let pk = decode_returning_pk::<membership::ActiveModel>(&row)?;
+        assert_eq!(pk, (10, 20));
 
         Ok(())
     }
