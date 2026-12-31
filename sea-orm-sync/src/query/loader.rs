@@ -519,8 +519,10 @@ where
             use sea_query::{Func, Query};
 
             if let Some(array) = json_array(keys) {
+                // An `IN` list has no affinity, but a subquery keeps its column's.
+                // The unary `+` drops it: https://www.sqlite.org/datatype3.html#affinity_of_expressions
                 let values = Query::select()
-                    .column("value")
+                    .expr(Expr::cust(r#"+"value""#))
                     .from_function(Func::cust("json_each").arg(array), "json_each")
                     .take();
                 return Ok(Expr::col(table_column(table, to_col))
@@ -543,34 +545,32 @@ fn json_array(keys: &[ValueTuple]) -> Option<String> {
     use itertools::Itertools;
     use sea_query::{Value, sea_value_to_json_value};
 
-    let values = keys
-        .iter()
-        .map(|key| match key {
-            ValueTuple::One(value) => Some(value),
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>()?;
-
     // Check every key first, so that falling back to `IN` costs no hashing or encoding
-    let encodable = values.iter().all(|value| match value {
-        Value::TinyInt(_)
-        | Value::SmallInt(_)
-        | Value::Int(_)
-        | Value::BigInt(_)
-        | Value::TinyUnsigned(_)
-        | Value::SmallUnsigned(_)
-        | Value::Unsigned(_) => true,
-        Value::BigUnsigned(Some(v)) => i64::try_from(*v).is_ok(),
-        Value::String(Some(v)) => !v.contains('\0'),
-        value => !value.is_some(),
+    let encodable = keys.iter().all(|key| match key {
+        ValueTuple::One(value) => match value {
+            Value::TinyInt(_)
+            | Value::SmallInt(_)
+            | Value::Int(_)
+            | Value::BigInt(_)
+            | Value::TinyUnsigned(_)
+            | Value::SmallUnsigned(_)
+            | Value::Unsigned(_) => true,
+            Value::BigUnsigned(Some(v)) => i64::try_from(*v).is_ok(),
+            Value::String(Some(v)) => !v.contains('\0'),
+            value => !value.is_some(),
+        },
+        _ => false,
     });
     if !encodable {
         return None;
     }
 
-    let array = values
-        .into_iter()
-        .filter(|value| value.is_some())
+    let array = keys
+        .iter()
+        .filter_map(|key| match key {
+            ValueTuple::One(value) if value.is_some() => Some(value),
+            _ => None,
+        })
         .unique()
         .map(sea_value_to_json_value)
         .collect();
@@ -2703,7 +2703,7 @@ mod tests {
         }
 
         // One bound value, however many keys there are
-        let json_each = r#""child"."key" IN (SELECT "value" FROM json_each(?) AS "json_each")"#;
+        let json_each = r#""child"."key" IN (SELECT +"value" FROM json_each(?) AS "json_each")"#;
         for (keys, array) in [
             (
                 [Some(1), None, Some(2), Some(1)].map(Value::Int).to_vec(),
