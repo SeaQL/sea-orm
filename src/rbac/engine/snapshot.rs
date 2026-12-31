@@ -110,14 +110,18 @@ impl RbacSnapshot {
     }
 
     pub(super) fn find_role(&self, role: &str) -> RoleId {
-        self.roles.iter().find(|r| r.role == role).unwrap().id
+        self.roles
+            .iter()
+            .find(|r| r.role == role)
+            .expect("Role is missing from the snapshot")
+            .id
     }
 
     pub(super) fn find_permission(&self, permission: &PermissionRequest) -> PermissionId {
         self.permissions
             .iter()
             .find(|r| r.action == permission.action)
-            .unwrap()
+            .expect("Permission is missing from the snapshot")
             .id
     }
 
@@ -125,7 +129,7 @@ impl RbacSnapshot {
         self.resources
             .iter()
             .find(|r| r.schema == resource.schema && r.table == resource.table)
-            .unwrap()
+            .expect("Resource is missing from the snapshot")
             .id
     }
 }

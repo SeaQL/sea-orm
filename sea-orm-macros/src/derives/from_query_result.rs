@@ -1,258 +1,310 @@
-use std::collections::{HashMap, hash_map::Entry};
+use std::borrow::Cow;
+use std::collections::HashMap;
 
-use super::util::GetMeta;
+use super::attributes::{parse_attrs, require_lit_str};
 use proc_macro2::{Ident, Span, TokenStream};
-use quote::{ToTokens, quote};
+use quote::{ToTokens, quote_spanned};
 use syn::{
-    Data, DataStruct, DeriveInput, Error, Fields, Generics, Meta, ext::IdentExt,
-    punctuated::Punctuated, token::Comma,
+    Attribute, Data, DataStruct, DeriveInput, Field, Fields, FieldsNamed, Generics, Meta,
+    ext::IdentExt, punctuated::Punctuated, token::Comma,
 };
 
-pub(super) enum ItemType {
-    Flat,
+pub(super) enum FieldKind<'a> {
+    Column { alias: Option<String> },
     Skip,
-    Nested { prefix: Option<String> },
+    Nested { prefix: Option<Cow<'a, str>> },
 }
 
-pub(super) struct DeriveFromQueryResult {
-    pub ident: syn::Ident,
-    pub generics: Generics,
-    pub fields: Vec<FromQueryResultItem>,
-}
+impl TryFrom<&[Attribute]> for FieldKind<'_> {
+    type Error = syn::Error;
 
-pub(super) struct FromQueryResultItem {
-    pub typ: ItemType,
-    pub ident: Ident,
-    pub alias: Option<String>,
-}
-
-/// Initially, we try to obtain the value for each field and check if it is an ordinary DB error
-/// (which we return immediatly), or a null error.
-///
-/// ### Background
-///
-/// Null errors do not necessarily mean that the deserialization as a whole fails,
-/// since structs embedding the current one might have wrapped the current one in an `Option`.
-/// In this case, we do not want to swallow other errors, which are very likely to actually be
-/// programming errors that should be noticed (and fixed).
-struct TryFromQueryResultCheck<'a> {
-    use_field_prefix: bool,
-    item: &'a FromQueryResultItem,
-    row: &'a Ident,
-    pre: &'a Ident,
-}
-
-impl ToTokens for TryFromQueryResultCheck<'_> {
-    fn to_tokens(&self, tokens: &mut TokenStream) {
-        let FromQueryResultItem { ident, typ, alias } = self.item;
-        let row = self.row;
-        let pre = self.pre;
-
-        match typ {
-            ItemType::Flat => {
-                let name = alias
-                    .to_owned()
-                    .unwrap_or_else(|| ident.unraw().to_string());
-                tokens.extend(quote! {
-                    let #ident = match #row.try_get_nullable(#pre, #name) {
-                        Err(v @ sea_orm::TryGetError::DbErr(_)) => {
-                            return Err(v);
-                        }
-                        v => v,
-                    };
-                });
-            }
-            ItemType::Skip => {
-                tokens.extend(quote! {
-                    let #ident = std::default::Default::default();
-                });
-            }
-            ItemType::Nested { prefix } => {
-                let prefix = match (self.use_field_prefix, prefix) {
-                    (_, Some(p)) => quote! { &format!("{}{}", #pre, #p) },
-                    (true, None) => {
-                        let name = ident.unraw().to_string();
-                        quote! { &format!("{}{}_", #pre, #name) }
-                    }
-                    (false, None) => quote! { #pre },
-                };
-
-                tokens.extend(quote! {
-                    let #ident = match sea_orm::FromQueryResult::from_query_result_nullable(#row, #prefix) {
-                        Err(v @ sea_orm::TryGetError::DbErr(_)) => {
-                            return Err(v);
-                        }
-                        v => v,
-                    };
-                });
-            }
-        }
-    }
-}
-
-struct TryFromQueryResultAssignment<'a>(&'a FromQueryResultItem);
-
-impl ToTokens for TryFromQueryResultAssignment<'_> {
-    fn to_tokens(&self, tokens: &mut TokenStream) {
-        let FromQueryResultItem { ident, typ, .. } = self.0;
-
-        match typ {
-            ItemType::Flat | ItemType::Nested { .. } => {
-                tokens.extend(quote! {
-                    #ident: #ident?,
-                });
-            }
-            ItemType::Skip => {
-                tokens.extend(quote! {
-                    #ident,
-                });
-            }
-        }
-    }
-}
-
-impl DeriveFromQueryResult {
-    fn new(
-        DeriveInput {
-            ident,
-            data,
-            generics,
+    fn try_from(attrs: &[Attribute]) -> syn::Result<Self> {
+        parse_attrs! { sea_orm, attrs =>
+            #[attr(one_of(alias, from_alias, nested, skip))]
+            mapping: Option<Meta>,
             ..
-        }: DeriveInput,
-    ) -> Result<Self, Error> {
-        let parsed_fields = match data {
-            Data::Struct(DataStruct {
-                fields: Fields::Named(named),
-                ..
-            }) => named.named,
-            _ => {
-                return Err(Error::new(
-                    ident.span(),
-                    "you can only derive `FromQueryResult` on named struct",
-                ));
+        }
+
+        match mapping {
+            None => Ok(Self::Column { alias: None }),
+            Some(meta) if meta.path().is_ident("nested") => Ok(Self::Nested {
+                prefix: parse_nested_prefix(&meta)?.map(Cow::Owned),
+            }),
+            Some(meta) if meta.path().is_ident("skip") => {
+                meta.require_path_only()?;
+                Ok(Self::Skip)
+            }
+            Some(meta) => Ok(Self::Column {
+                alias: Some(require_lit_str(&meta)?.value()),
+            }),
+        }
+    }
+}
+
+pub(super) struct FromQueryResultField<'a> {
+    pub kind: FieldKind<'a>,
+    pub ident: &'a Ident,
+}
+
+impl<'a> TryFrom<&'a Field> for FromQueryResultField<'a> {
+    type Error = syn::Error;
+
+    fn try_from(field: &'a Field) -> syn::Result<Self> {
+        Ok(Self {
+            ident: field.ident.as_ref().expect("named fields have identifiers"),
+            kind: FieldKind::try_from(field.attrs.as_slice())?,
+        })
+    }
+}
+
+impl FromQueryResultField<'_> {
+    /// Generates a field binding that propagates database errors immediately and defers null errors.
+    ///
+    /// When a nested model is optional, `Option<T>` treats `TryGetError::Null` as a missing model.
+    /// Returning on the first null would hide a decoding error in a later column.
+    fn binding(&self) -> TokenStream {
+        let Self { ident, kind } = self;
+        let span = Span::mixed_site();
+        let value = match kind {
+            FieldKind::Column { alias } => {
+                let name = match alias {
+                    Some(alias) => Cow::Borrowed(alias.as_str()),
+                    None => Cow::Owned(ident.unraw().to_string()),
+                };
+                quote_spanned! {span=> row.try_get_nullable(pre, #name) }
+            }
+            FieldKind::Nested { prefix } => {
+                let prefix = match prefix {
+                    Some(prefix) => quote_spanned! {span=> &format!("{}{}", pre, #prefix) },
+                    None => quote_spanned! {span=> pre },
+                };
+                quote_spanned! {span=>
+                    sea_orm::FromQueryResult::from_query_result_nullable(row, #prefix)
+                }
+            }
+            FieldKind::Skip => {
+                return quote_spanned! {span=>
+                    let #ident = std::default::Default::default();
+                };
             }
         };
 
-        let mut fields = Vec::with_capacity(parsed_fields.len());
-        let mut seen_nested: HashMap<(syn::Type, Option<String>), TokenStream> = HashMap::new();
-
-        for parsed_field in parsed_fields {
-            let mut typ = ItemType::Flat;
-            let mut alias = None;
-            for attr in parsed_field.attrs.iter() {
-                if !attr.path().is_ident("sea_orm") {
-                    continue;
-                }
-                if let Ok(list) = attr.parse_args_with(Punctuated::<Meta, Comma>::parse_terminated)
-                {
-                    for meta in list.iter() {
-                        if meta.exists("skip") {
-                            typ = ItemType::Skip;
-                        } else if meta.exists("nested") {
-                            typ = ItemType::Nested { prefix: None };
-                        } else if let Some(list) = meta.get_list_args("nested") {
-                            let mut prefix = None;
-
-                            for m in list.iter() {
-                                match m.get_as_kv("prefix") {
-                                    Some(p) => prefix = (!p.is_empty()).then_some(p),
-                                    None => {
-                                        return Err(Error::new_spanned(
-                                            m,
-                                            "invalid nested attribute, expected `prefix = \"...\"`",
-                                        ));
-                                    }
-                                }
-                            }
-
-                            typ = ItemType::Nested { prefix };
-                        } else {
-                            alias = meta
-                                .get_as_kv("from_alias")
-                                .or_else(|| meta.get_as_kv("alias"));
-                        }
-                    }
-                }
-            }
-
-            let field_tokens = parsed_field.to_token_stream();
-            let ident = parsed_field.ident.unwrap();
-
-            if let ItemType::Nested {
-                prefix: Some(prefix),
-            } = &typ
-            {
-                let key = (parsed_field.ty, Some(prefix.clone()));
-                match seen_nested.entry(key) {
-                    Entry::Occupied(e) => {
-                        let msg = format!(
-                            "multiple nested fields with the same type share prefix \"{prefix}\""
-                        );
-                        let mut err = Error::new_spanned(&field_tokens, msg);
-                        err.combine(Error::new_spanned(e.get(), "first defined here"));
-                        return Err(err);
-                    }
-                    Entry::Vacant(e) => {
-                        e.insert(field_tokens);
-                    }
-                }
-            }
-
-            fields.push(FromQueryResultItem { typ, ident, alias });
+        quote_spanned! {span=>
+            let #ident = match #value {
+                Err(v @ sea_orm::TryGetError::DbErr(_)) => return Err(v),
+                v => v,
+            };
         }
+    }
+
+    /// Generates a field initializer that propagates null errors after all fields have been checked.
+    fn initializer(&self) -> TokenStream {
+        let Self { ident, kind } = self;
+        let span = Span::mixed_site();
+        match kind {
+            FieldKind::Column { .. } | FieldKind::Nested { .. } => {
+                quote_spanned! {span=> #ident: #ident?, }
+            }
+            FieldKind::Skip => quote_spanned! {span=> #ident, },
+        }
+    }
+}
+
+/// Parses the optional column prefix of a nested field.
+///
+/// If the prefix is omitted or empty, `FromQueryResult` inherits the parent prefix.
+/// In that case, `DerivePartialModel` appends the field name and an underscore to the parent prefix.
+pub(super) fn parse_nested_prefix(meta: &Meta) -> syn::Result<Option<String>> {
+    if matches!(meta, Meta::Path(path) if path.is_ident("nested")) {
+        return Ok(None);
+    }
+
+    let args = meta
+        .require_list()?
+        .parse_args_with(Punctuated::<Meta, Comma>::parse_terminated)?;
+    let mut prefix = None;
+    for arg in &args {
+        let invalid_prefix = || {
+            syn::Error::new_spanned(arg, "invalid nested attribute, expected `prefix = \"...\"`")
+        };
+        if !arg.path().is_ident("prefix") {
+            return Err(invalid_prefix());
+        }
+        let lit = require_lit_str(arg).map_err(|_| invalid_prefix())?;
+        if prefix.is_some() {
+            return Err(syn::Error::new_spanned(
+                arg.path(),
+                "duplicate `prefix` argument",
+            ));
+        }
+        prefix = Some(lit.value());
+    }
+    Ok(prefix.filter(|value| !value.is_empty()))
+}
+
+/// Rejects nested fields of the same type that share an explicit column prefix.
+pub(super) fn check_nested_prefixes<'a>(
+    fields: impl Iterator<Item = (&'a Field, &'a str)>,
+) -> syn::Result<()> {
+    let mut seen = HashMap::new();
+    for (field, prefix) in fields {
+        if let Some(first) = seen.insert((&field.ty, prefix), field) {
+            let msg =
+                format!("multiple nested fields with the same type share prefix \"{prefix}\"");
+            let mut err = syn::Error::new_spanned(field, msg);
+            err.combine(syn::Error::new_spanned(first, "first defined here"));
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct DeriveFromQueryResult<'a> {
+    pub(super) ident: &'a Ident,
+    pub(super) generics: &'a Generics,
+    pub(super) fields: Vec<FromQueryResultField<'a>>,
+}
+
+impl<'a> TryFrom<&'a DeriveInput> for DeriveFromQueryResult<'a> {
+    type Error = syn::Error;
+
+    fn try_from(input: &'a DeriveInput) -> syn::Result<Self> {
+        let Data::Struct(DataStruct {
+            fields: Fields::Named(FieldsNamed { named, .. }),
+            ..
+        }) = &input.data
+        else {
+            return Err(syn::Error::new(
+                input.ident.span(),
+                "you can only derive `FromQueryResult` on named struct",
+            ));
+        };
+
+        let fields = named
+            .iter()
+            .map(FromQueryResultField::try_from)
+            .collect::<syn::Result<Vec<_>>>()?;
+
+        check_nested_prefixes(named.iter().zip(&fields).filter_map(|(field, parsed)| {
+            match &parsed.kind {
+                FieldKind::Nested {
+                    prefix: Some(prefix),
+                } => Some((field, prefix.as_ref())),
+                _ => None,
+            }
+        }))?;
 
         Ok(Self {
-            ident,
-            generics,
+            ident: &input.ident,
+            generics: &input.generics,
             fields,
         })
     }
+}
 
-    fn expand(&self) -> syn::Result<TokenStream> {
-        Ok(self.impl_from_query_result(false))
-    }
-
-    pub(super) fn impl_from_query_result(&self, use_field_prefix: bool) -> TokenStream {
+impl ToTokens for DeriveFromQueryResult<'_> {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
         let Self {
             ident,
             generics,
             fields,
         } = self;
-
         let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+        let span = Span::mixed_site();
+        let bindings = fields.iter().map(FromQueryResultField::binding);
+        let initializers = fields.iter().map(FromQueryResultField::initializer);
 
-        let row = Ident::new("row", Span::mixed_site());
-        let pre = Ident::new("pre", Span::mixed_site());
-        let ident_try_init: Vec<_> = fields
-            .iter()
-            .map(|item| TryFromQueryResultCheck {
-                use_field_prefix,
-                item,
-                row: &row,
-                pre: &pre,
-            })
-            .collect();
-        let ident_try_assign: Vec<_> = fields.iter().map(TryFromQueryResultAssignment).collect();
-
-        quote!(
+        tokens.extend(quote_spanned! {span=>
             #[automatically_derived]
             impl #impl_generics sea_orm::FromQueryResult for #ident #ty_generics #where_clause {
-                fn from_query_result(#row: &sea_orm::QueryResult, #pre: &str) -> std::result::Result<Self, sea_orm::DbErr> {
-                    Ok(Self::from_query_result_nullable(#row, #pre)?)
+                fn from_query_result(
+                    row: &sea_orm::QueryResult,
+                    pre: &str,
+                ) -> std::result::Result<Self, sea_orm::DbErr> {
+                    Ok(Self::from_query_result_nullable(row, pre)?)
                 }
 
-                fn from_query_result_nullable(#row: &sea_orm::QueryResult, #pre: &str) -> std::result::Result<Self, sea_orm::TryGetError> {
-                    #(#ident_try_init)*
+                fn from_query_result_nullable(
+                    row: &sea_orm::QueryResult,
+                    pre: &str,
+                ) -> std::result::Result<Self, sea_orm::TryGetError> {
+                    #(#bindings)*
 
                     Ok(Self {
-                        #(#ident_try_assign)*
+                        #(#initializers)*
                     })
                 }
             }
-        )
+        });
     }
 }
 
-pub fn expand_derive_from_query_result(input: DeriveInput) -> syn::Result<TokenStream> {
-    DeriveFromQueryResult::new(input)?.expand()
+#[cfg(test)]
+mod test {
+    use super::{FieldKind, parse_nested_prefix};
+    use syn::{Attribute, Meta, parse_quote};
+
+    #[test]
+    fn a_second_mapping_on_the_same_field_is_rejected() {
+        let mappings: [Meta; 5] = [
+            parse_quote!(skip),
+            parse_quote!(nested),
+            parse_quote!(nested(prefix = "child_")),
+            parse_quote!(alias = "id"),
+            parse_quote!(from_alias = "other_id"),
+        ];
+        for first in &mappings {
+            for second in &mappings {
+                let attrs: [Attribute; 2] = [
+                    parse_quote!(#[sea_orm(#first)]),
+                    parse_quote!(#[sea_orm(#second)]),
+                ];
+                assert!(
+                    FieldKind::try_from(attrs.as_slice()).is_err(),
+                    "accepted {first:?} followed by {second:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_field_mappings_are_rejected() {
+        let attrs: [Attribute; 4] = [
+            parse_quote!(#[sea_orm(alias = )]),
+            parse_quote!(#[sea_orm(alias)]),
+            parse_quote!(#[sea_orm(from_alias = 1)]),
+            parse_quote!(#[sea_orm(skip = false)]),
+        ];
+        for attr in &attrs {
+            assert!(
+                FieldKind::try_from(std::slice::from_ref(attr)).is_err(),
+                "accepted {attr:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_attributes_preserve_the_column_alias() {
+        let attrs: [Attribute; 2] = [
+            parse_quote!(#[sea_orm(alias = "renamed", column_type = "Integer")]),
+            parse_quote!(#[sea_orm(column_type = "Integer", from_alias = "renamed")]),
+        ];
+        for attr in &attrs {
+            assert!(matches!(
+                FieldKind::try_from(std::slice::from_ref(attr)),
+                Ok(FieldKind::Column { alias: Some(alias) }) if alias == "renamed"
+            ));
+        }
+    }
+
+    #[test]
+    fn repeating_a_prefix_is_rejected_even_if_the_first_is_empty() {
+        let attrs: [Meta; 2] = [
+            parse_quote!(nested(prefix = "first_", prefix = "second_")),
+            parse_quote!(nested(prefix = "", prefix = "second_")),
+        ];
+        for attr in &attrs {
+            assert!(parse_nested_prefix(attr).is_err());
+        }
+    }
 }

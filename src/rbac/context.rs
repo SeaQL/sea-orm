@@ -86,6 +86,7 @@ impl RbacContext {
         let txn = db.begin().await?;
 
         for table_name in tables {
+            #[cfg_attr(not(feature = "sync"), expect(clippy::large_futures))]
             if let Some(table_id) = resource::Entity::insert(Resource {
                 table: Set(table_name.to_string()),
                 ..Default::default()
@@ -112,6 +113,7 @@ impl RbacContext {
             AccessType::Update,
             AccessType::Delete,
         ] {
+            #[cfg_attr(not(feature = "sync"), expect(clippy::large_futures))]
             if let Some(permission_id) = permission::Entity::insert(Permission {
                 action: Set(action.as_str().to_owned()),
                 ..Default::default()
@@ -138,6 +140,7 @@ impl RbacContext {
         let txn = db.begin().await?;
 
         for role in roles {
+            #[cfg_attr(not(feature = "sync"), expect(clippy::large_futures))]
             if let Some(role_id) = role::Entity::insert(Role {
                 role: Set(role.to_string()),
                 ..Default::default()
@@ -212,11 +215,13 @@ impl RbacContext {
                     })?),
                 };
                 if grant {
+                    #[cfg_attr(not(feature = "sync"), expect(clippy::large_futures))]
                     role_permission::Entity::insert(model)
                         .on_conflict_do_nothing()
                         .exec(&txn)
                         .await?;
                 } else {
+                    #[cfg_attr(not(feature = "sync"), expect(clippy::large_futures))]
                     role_permission::Entity::delete(model).exec(&txn).await?;
                 }
             }
@@ -239,6 +244,7 @@ impl RbacContext {
             grant,
         } in rows
         {
+            #[cfg_attr(not(feature = "sync"), expect(clippy::large_futures))]
             user_override::Entity::insert(UserOverride {
                 user_id: Set(RbacUserId(*user_id)),
                 permission_id: Set(*self.permissions.get(*action).ok_or_else(|| {
@@ -274,6 +280,7 @@ impl RbacContext {
         let txn = db.begin().await?;
 
         for RbacAddRoleHierarchy { super_role, role } in rows {
+            #[cfg_attr(not(feature = "sync"), expect(clippy::large_futures))]
             role_hierarchy::Entity::insert(RoleHierarchy {
                 super_role_id: Set(*self.roles.get(*super_role).ok_or_else(|| {
                     DbErr::RbacError(RbacError::RoleNotFound(super_role.to_string()).to_string())
@@ -301,6 +308,7 @@ impl RbacContext {
         let txn = db.begin().await?;
 
         for (user_id, role) in rows {
+            #[cfg_attr(not(feature = "sync"), expect(clippy::large_futures))]
             user_role::Entity::insert(UserRole {
                 user_id: Set(RbacUserId(*user_id)),
                 role_id: Set(*self.roles.get(*role).ok_or_else(|| {

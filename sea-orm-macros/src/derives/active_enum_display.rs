@@ -1,108 +1,91 @@
-use super::case_style::CaseStyle;
-use proc_macro2::TokenStream;
-use quote::{ToTokens, quote, quote_spanned};
-use syn::{LitInt, LitStr};
+use super::active_enum::VariantAttrs;
+use proc_macro2::{Ident, TokenStream};
+use quote::{ToTokens, quote};
+use syn::{Data, DeriveInput, LitStr, Variant};
 
-enum Error {
-    InputNotEnum,
-    Syn(syn::Error),
+struct DisplayVariant<'a> {
+    ident: &'a Ident,
+    display_value: LitStr,
 }
 
-struct Display {
-    ident: syn::Ident,
-    variants: Vec<DisplayVariant>,
+impl<'a> TryFrom<&'a Variant> for DisplayVariant<'a> {
+    type Error = syn::Error;
+
+    fn try_from(variant: &'a Variant) -> syn::Result<Self> {
+        let attrs = VariantAttrs::try_from(variant.attrs.as_slice())?;
+        let ident = &variant.ident;
+        Ok(Self {
+            ident,
+            display_value: attrs
+                .display_value
+                .unwrap_or_else(|| LitStr::new(&ident.to_string(), ident.span())),
+        })
+    }
 }
 
-struct DisplayVariant {
-    ident: syn::Ident,
-    display_value: TokenStream,
+impl ToTokens for DisplayVariant<'_> {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
+        let Self {
+            ident,
+            display_value,
+        } = self;
+        tokens.extend(quote! { Self::#ident => #display_value });
+    }
 }
 
-impl Display {
-    fn new(input: syn::DeriveInput) -> Result<Self, Error> {
-        let ident = input.ident;
+pub(crate) struct Display<'a> {
+    ident: &'a Ident,
+    variants: Vec<DisplayVariant<'a>>,
+}
 
-        let variant_vec = match input.data {
-            syn::Data::Enum(syn::DataEnum { variants, .. }) => variants,
-            _ => return Err(Error::InputNotEnum),
+impl<'a> TryFrom<&'a DeriveInput> for Display<'a> {
+    type Error = syn::Error;
+
+    fn try_from(input: &'a DeriveInput) -> syn::Result<Self> {
+        let Data::Enum(data) = &input.data else {
+            return Err(syn::Error::new(
+                input.ident.span(),
+                "you can only derive EnumDisplay on enums",
+            ));
         };
 
-        let mut variants = Vec::new();
-        for variant in variant_vec {
-            let mut display_value = variant.ident.to_string().to_token_stream();
-
-            for attr in variant.attrs.iter() {
-                if !attr.path().is_ident("sea_orm") {
-                    continue;
-                }
-                attr.parse_nested_meta(|meta| {
-                    if meta.path.is_ident("string_value") {
-                        meta.value()?.parse::<LitStr>()?;
-                    } else if meta.path.is_ident("num_value") {
-                        meta.value()?.parse::<LitInt>()?;
-                    } else if meta.path.is_ident("display_value") {
-                        display_value = meta.value()?.parse::<LitStr>()?.to_token_stream();
-                    } else if meta.path.is_ident("rename") {
-                        CaseStyle::try_from(&meta)?;
-                    } else {
-                        return Err(meta.error(format!(
-                            "Unknown attribute parameter found: {:?}",
-                            meta.path.get_ident()
-                        )));
-                    }
-
-                    Ok(())
-                })
-                .map_err(Error::Syn)?;
-            }
-            variants.push(DisplayVariant {
-                ident: variant.ident,
-                display_value,
-            });
-        }
-        Ok(Display { ident, variants })
+        let variants = data
+            .variants
+            .iter()
+            .map(DisplayVariant::try_from)
+            .collect::<syn::Result<_>>()?;
+        Ok(Self {
+            ident: &input.ident,
+            variants,
+        })
     }
+}
 
-    fn expand(&self) -> syn::Result<TokenStream> {
-        let expanded_impl_active_enum_display = self.impl_active_enum_display();
-
-        Ok(expanded_impl_active_enum_display)
-    }
-
-    fn impl_active_enum_display(&self) -> TokenStream {
+impl ToTokens for Display<'_> {
+    fn to_tokens(&self, tokens: &mut TokenStream) {
         let Self { ident, variants } = self;
-
-        let variant_idents: Vec<_> = variants
-            .iter()
-            .map(|variant| variant.ident.clone())
-            .collect();
-
-        let variant_display: Vec<_> = variants
-            .iter()
-            .map(|variant| variant.display_value.to_owned())
-            .collect();
-
-        quote!(
+        tokens.extend(quote! {
             #[automatically_derived]
             impl std::fmt::Display for #ident {
                 fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                     write!(f, "{}", match self {
-                        #( Self::#variant_idents => #variant_display, )*
+                        #(#variants,)*
                     })
                 }
             }
-        )
+        });
     }
 }
 
-pub fn expand_derive_active_enum_display(input: syn::DeriveInput) -> syn::Result<TokenStream> {
-    let ident_span = input.ident.span();
+#[test]
+fn rejects_duplicate_display_values() {
+    let input: DeriveInput = syn::parse_quote! {
+        enum Tea {
+            #[sea_orm(display_value = "Breakfast")]
+            #[sea_orm(display_value = "Morning")]
+            Breakfast,
+        }
+    };
 
-    match Display::new(input) {
-        Ok(model) => model.expand(),
-        Err(Error::InputNotEnum) => Ok(quote_spanned! {
-            ident_span => compile_error!("you can only derive EnumDisplay on enums");
-        }),
-        Err(Error::Syn(e)) => Err(e),
-    }
+    assert!(Display::try_from(&input).is_err());
 }

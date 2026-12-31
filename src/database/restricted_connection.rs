@@ -1,17 +1,24 @@
-use super::transaction::run_async_transaction_callback;
+use super::BoxFuture;
+use super::{tracing_spans::attach_span, transaction::run_async_transaction_callback};
 use crate::{
     AccessMode, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr,
-    ExecResult, IsolationLevel, QueryResult, Statement, StatementBuilder, TransactionError,
-    TransactionSession, TransactionTrait,
+    ExecResult, IsolationLevel, QueryAccessAudit, QueryResult, Statement, StatementBuilder,
+    TransactionError, TransactionSession, TransactionTrait,
 };
 use crate::{
     TransactionOptions,
     rbac::{
-        PermissionRequest, RbacEngine, RbacError, RbacPermissionsByResources,
-        RbacResourcesAndPermissions, RbacRoleHierarchyList, RbacRolesAndRanks,
-        RbacUserRolePermissions, ResourceRequest,
+        PermissionRequest, RbacEngine, RbacPermissionsByResources, RbacResourcesAndPermissions,
+        RbacRoleHierarchyList, RbacRolesAndRanks, RbacUserRolePermissions, ResourceRequest,
         entity::{role::RoleId, user::UserId},
     },
+};
+#[cfg(not(feature = "sync"))]
+use futures_util::Stream;
+#[cfg(not(feature = "sync"))]
+use futures_util::{
+    FutureExt, TryFutureExt,
+    future::{lazy, ready},
 };
 use std::{
     future::Future,
@@ -19,6 +26,8 @@ use std::{
     sync::{Arc, RwLock},
 };
 use tracing::instrument;
+#[cfg(not(feature = "sync"))]
+use {sea_query::SelectStatement, std::borrow::Borrow};
 
 /// Wrapper of [`DatabaseConnection`] that performs authorization on all executed
 /// queries for the current user. Note that raw SQL [`Statement`] is not allowed
@@ -57,9 +66,44 @@ impl ConnectionTrait for RestrictedConnection {
         )))
     }
 
-    async fn execute<S: StatementBuilder>(&self, stmt: &S) -> Result<ExecResult, DbErr> {
-        self.user_can_run(stmt)?;
-        self.conn.execute(stmt).await
+    fn execute<'conn, 'query, 'task, S>(
+        &'conn self,
+        stmt: &'query S,
+    ) -> BoxFuture<'task, Result<ExecResult, DbErr>>
+    where
+        'conn: 'task,
+        'query: 'task,
+        S: StatementBuilder + 'task,
+        Self: 'task,
+    {
+        let backend = self.get_database_backend();
+        let prepared = stmt
+            .audit()
+            .map_err(|err| DbErr::RbacError(err.to_string()))
+            .map(|audit| (backend.build(stmt), audit));
+
+        match prepared {
+            Ok((stmt, audit)) => {
+                #[cfg(not(feature = "sync"))]
+                {
+                    lazy(move |_| {
+                        self.conn.rbac.user_can_run_audit(self.user_id, audit)?;
+                        Ok(self.conn.execute_raw(stmt))
+                    })
+                    .try_flatten()
+                    .boxed()
+                }
+                #[cfg(feature = "sync")]
+                {
+                    self.conn.rbac.user_can_run_audit(self.user_id, audit)?;
+                    self.conn.execute_raw(stmt)
+                }
+            }
+            #[cfg(not(feature = "sync"))]
+            Err(err) => ready(Err(err)).boxed(),
+            #[cfg(feature = "sync")]
+            Err(err) => Err(err),
+        }
     }
 
     async fn execute_unprepared(&self, sql: &str) -> Result<ExecResult, DbErr> {
@@ -74,9 +118,44 @@ impl ConnectionTrait for RestrictedConnection {
         )))
     }
 
-    async fn query_one<S: StatementBuilder>(&self, stmt: &S) -> Result<Option<QueryResult>, DbErr> {
-        self.user_can_run(stmt)?;
-        self.conn.query_one(stmt).await
+    fn query_one<'conn, 'query, 'task, S>(
+        &'conn self,
+        stmt: &'query S,
+    ) -> BoxFuture<'task, Result<Option<QueryResult>, DbErr>>
+    where
+        'conn: 'task,
+        'query: 'task,
+        S: StatementBuilder + 'task,
+        Self: 'task,
+    {
+        let backend = self.get_database_backend();
+        let prepared = stmt
+            .audit()
+            .map_err(|err| DbErr::RbacError(err.to_string()))
+            .map(|audit| (backend.build(stmt), audit));
+
+        match prepared {
+            Ok((stmt, audit)) => {
+                #[cfg(not(feature = "sync"))]
+                {
+                    lazy(move |_| {
+                        self.conn.rbac.user_can_run_audit(self.user_id, audit)?;
+                        Ok(self.conn.query_one_raw(stmt))
+                    })
+                    .try_flatten()
+                    .boxed()
+                }
+                #[cfg(feature = "sync")]
+                {
+                    self.conn.rbac.user_can_run_audit(self.user_id, audit)?;
+                    self.conn.query_one_raw(stmt)
+                }
+            }
+            #[cfg(not(feature = "sync"))]
+            Err(err) => ready(Err(err)).boxed(),
+            #[cfg(feature = "sync")]
+            Err(err) => Err(err),
+        }
     }
 
     async fn query_all_raw(&self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr> {
@@ -85,18 +164,67 @@ impl ConnectionTrait for RestrictedConnection {
         )))
     }
 
-    async fn query_all<S: StatementBuilder>(&self, stmt: &S) -> Result<Vec<QueryResult>, DbErr> {
-        self.user_can_run(stmt)?;
-        self.conn.query_all(stmt).await
+    fn query_all<'conn, 'query, 'task, S>(
+        &'conn self,
+        stmt: &'query S,
+    ) -> BoxFuture<'task, Result<Vec<QueryResult>, DbErr>>
+    where
+        'conn: 'task,
+        'query: 'task,
+        S: StatementBuilder + 'task,
+        Self: 'task,
+    {
+        let backend = self.get_database_backend();
+        let prepared = stmt
+            .audit()
+            .map_err(|err| DbErr::RbacError(err.to_string()))
+            .map(|audit| (backend.build(stmt), audit));
+
+        match prepared {
+            Ok((stmt, audit)) => {
+                #[cfg(not(feature = "sync"))]
+                {
+                    lazy(move |_| {
+                        self.conn.rbac.user_can_run_audit(self.user_id, audit)?;
+                        Ok(self.conn.query_all_raw(stmt))
+                    })
+                    .try_flatten()
+                    .boxed()
+                }
+                #[cfg(feature = "sync")]
+                {
+                    self.conn.rbac.user_can_run_audit(self.user_id, audit)?;
+                    self.conn.query_all_raw(stmt)
+                }
+            }
+            #[cfg(not(feature = "sync"))]
+            Err(err) => ready(Err(err)).boxed(),
+            #[cfg(feature = "sync")]
+            Err(err) => Err(err),
+        }
     }
 
     #[cfg(not(feature = "sync"))]
-    async fn query_rows<S: StatementBuilder>(
-        &self,
-        stmt: &S,
-    ) -> Result<crate::QueryRows<'_>, DbErr> {
-        self.user_can_run(stmt)?;
-        self.conn.query_rows(stmt).await
+    fn query_stream<'a, Q>(
+        &'a self,
+        stmt: Q,
+    ) -> impl Stream<Item = Result<QueryResult, DbErr>> + Send + use<'a, Q>
+    where
+        Q: Borrow<SelectStatement> + Send,
+    {
+        let stmt = stmt.borrow();
+        let backend = self.get_database_backend();
+        let prepared = stmt
+            .audit()
+            .map_err(|err| DbErr::RbacError(err.to_string()))
+            .map(|audit| (backend.build(stmt), audit));
+
+        lazy(move |_| {
+            let (stmt, audit) = prepared?;
+            self.conn.rbac.user_can_run_audit(self.user_id, audit)?;
+            Ok(self.conn.row_stream(stmt))
+        })
+        .try_flatten_stream()
     }
 }
 
@@ -112,9 +240,44 @@ impl ConnectionTrait for RestrictedTransaction {
         )))
     }
 
-    async fn execute<S: StatementBuilder>(&self, stmt: &S) -> Result<ExecResult, DbErr> {
-        self.user_can_run(stmt)?;
-        self.conn.execute(stmt).await
+    fn execute<'conn, 'query, 'task, S>(
+        &'conn self,
+        stmt: &'query S,
+    ) -> BoxFuture<'task, Result<ExecResult, DbErr>>
+    where
+        'conn: 'task,
+        'query: 'task,
+        S: StatementBuilder + 'task,
+        Self: 'task,
+    {
+        let backend = self.get_database_backend();
+        let prepared = stmt
+            .audit()
+            .map_err(|err| DbErr::RbacError(err.to_string()))
+            .map(|audit| (backend.build(stmt), audit));
+
+        match prepared {
+            Ok((stmt, audit)) => {
+                #[cfg(not(feature = "sync"))]
+                {
+                    lazy(move |_| {
+                        self.rbac.user_can_run_audit(self.user_id, audit)?;
+                        Ok(self.conn.execute_raw(stmt))
+                    })
+                    .try_flatten()
+                    .boxed()
+                }
+                #[cfg(feature = "sync")]
+                {
+                    self.rbac.user_can_run_audit(self.user_id, audit)?;
+                    self.conn.execute_raw(stmt)
+                }
+            }
+            #[cfg(not(feature = "sync"))]
+            Err(err) => ready(Err(err)).boxed(),
+            #[cfg(feature = "sync")]
+            Err(err) => Err(err),
+        }
     }
 
     async fn execute_unprepared(&self, sql: &str) -> Result<ExecResult, DbErr> {
@@ -129,9 +292,44 @@ impl ConnectionTrait for RestrictedTransaction {
         )))
     }
 
-    async fn query_one<S: StatementBuilder>(&self, stmt: &S) -> Result<Option<QueryResult>, DbErr> {
-        self.user_can_run(stmt)?;
-        self.conn.query_one(stmt).await
+    fn query_one<'conn, 'query, 'task, S>(
+        &'conn self,
+        stmt: &'query S,
+    ) -> BoxFuture<'task, Result<Option<QueryResult>, DbErr>>
+    where
+        'conn: 'task,
+        'query: 'task,
+        S: StatementBuilder + 'task,
+        Self: 'task,
+    {
+        let backend = self.get_database_backend();
+        let prepared = stmt
+            .audit()
+            .map_err(|err| DbErr::RbacError(err.to_string()))
+            .map(|audit| (backend.build(stmt), audit));
+
+        match prepared {
+            Ok((stmt, audit)) => {
+                #[cfg(not(feature = "sync"))]
+                {
+                    lazy(move |_| {
+                        self.rbac.user_can_run_audit(self.user_id, audit)?;
+                        Ok(self.conn.query_one_raw(stmt))
+                    })
+                    .try_flatten()
+                    .boxed()
+                }
+                #[cfg(feature = "sync")]
+                {
+                    self.rbac.user_can_run_audit(self.user_id, audit)?;
+                    self.conn.query_one_raw(stmt)
+                }
+            }
+            #[cfg(not(feature = "sync"))]
+            Err(err) => ready(Err(err)).boxed(),
+            #[cfg(feature = "sync")]
+            Err(err) => Err(err),
+        }
     }
 
     async fn query_all_raw(&self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr> {
@@ -140,18 +338,67 @@ impl ConnectionTrait for RestrictedTransaction {
         )))
     }
 
-    async fn query_all<S: StatementBuilder>(&self, stmt: &S) -> Result<Vec<QueryResult>, DbErr> {
-        self.user_can_run(stmt)?;
-        self.conn.query_all(stmt).await
+    fn query_all<'conn, 'query, 'task, S>(
+        &'conn self,
+        stmt: &'query S,
+    ) -> BoxFuture<'task, Result<Vec<QueryResult>, DbErr>>
+    where
+        'conn: 'task,
+        'query: 'task,
+        S: StatementBuilder + 'task,
+        Self: 'task,
+    {
+        let backend = self.get_database_backend();
+        let prepared = stmt
+            .audit()
+            .map_err(|err| DbErr::RbacError(err.to_string()))
+            .map(|audit| (backend.build(stmt), audit));
+
+        match prepared {
+            Ok((stmt, audit)) => {
+                #[cfg(not(feature = "sync"))]
+                {
+                    lazy(move |_| {
+                        self.rbac.user_can_run_audit(self.user_id, audit)?;
+                        Ok(self.conn.query_all_raw(stmt))
+                    })
+                    .try_flatten()
+                    .boxed()
+                }
+                #[cfg(feature = "sync")]
+                {
+                    self.rbac.user_can_run_audit(self.user_id, audit)?;
+                    self.conn.query_all_raw(stmt)
+                }
+            }
+            #[cfg(not(feature = "sync"))]
+            Err(err) => ready(Err(err)).boxed(),
+            #[cfg(feature = "sync")]
+            Err(err) => Err(err),
+        }
     }
 
     #[cfg(not(feature = "sync"))]
-    async fn query_rows<S: StatementBuilder>(
-        &self,
-        stmt: &S,
-    ) -> Result<crate::QueryRows<'_>, DbErr> {
-        self.user_can_run(stmt)?;
-        self.conn.query_rows(stmt).await
+    fn query_stream<'a, Q>(
+        &'a self,
+        stmt: Q,
+    ) -> impl Stream<Item = Result<QueryResult, DbErr>> + Send + use<'a, Q>
+    where
+        Q: Borrow<SelectStatement> + Send,
+    {
+        let stmt = stmt.borrow();
+        let backend = self.get_database_backend();
+        let prepared = stmt
+            .audit()
+            .map_err(|err| DbErr::RbacError(err.to_string()))
+            .map(|audit| (backend.build(stmt), audit));
+
+        lazy(move |_| {
+            let (stmt, audit) = prepared?;
+            self.rbac.user_can_run_audit(self.user_id, audit)?;
+            Ok(self.conn.rows_from_statement(stmt))
+        })
+        .try_flatten_stream()
     }
 }
 
@@ -466,14 +713,31 @@ impl TransactionTrait for RestrictedTransaction {
     }
 }
 
-#[async_trait::async_trait]
 impl TransactionSession for RestrictedTransaction {
-    async fn commit(self) -> Result<(), DbErr> {
-        self.commit().await
+    #[cfg(not(feature = "sync"))]
+    fn commit<'task>(self) -> BoxFuture<'task, Result<(), DbErr>>
+    where
+        Self: 'task,
+    {
+        Box::pin(self.commit())
     }
 
-    async fn rollback(self) -> Result<(), DbErr> {
-        self.rollback().await
+    #[cfg(feature = "sync")]
+    fn commit(self) -> Result<(), DbErr> {
+        self.commit()
+    }
+
+    #[cfg(not(feature = "sync"))]
+    fn rollback<'task>(self) -> BoxFuture<'task, Result<(), DbErr>>
+    where
+        Self: 'task,
+    {
+        Box::pin(self.rollback())
+    }
+
+    #[cfg(feature = "sync")]
+    fn rollback(self) -> Result<(), DbErr> {
+        self.rollback()
     }
 }
 
@@ -502,15 +766,15 @@ impl RestrictedTransaction {
     }
 
     /// Commit a transaction
-    #[instrument(level = "trace")]
     pub async fn commit(self) -> Result<(), DbErr> {
-        self.conn.commit().await
+        let span = tracing::trace_span!("commit", self = ?self);
+        attach_span(span, || self.conn.commit_impl()).await
     }
 
     /// Rolls back a transaction explicitly
-    #[instrument(level = "trace")]
     pub async fn rollback(self) -> Result<(), DbErr> {
-        self.conn.rollback().await
+        let span = tracing::trace_span!("rollback", self = ?self);
+        attach_span(span, || self.conn.rollback_impl()).await
     }
 }
 
@@ -538,7 +802,7 @@ impl RbacEngineMount {
         let engine = holder.as_ref().expect("RBAC Engine not set");
         engine
             .user_can(user_id, permission, resource)
-            .map_err(map_err)
+            .map_err(|err| DbErr::RbacError(err.to_string()))
     }
 
     pub fn user_can_run<S: StatementBuilder>(
@@ -546,10 +810,13 @@ impl RbacEngineMount {
         user_id: UserId,
         stmt: &S,
     ) -> Result<(), DbErr> {
-        let audit = match stmt.audit() {
-            Ok(audit) => audit,
-            Err(err) => return Err(DbErr::RbacError(err.to_string())),
-        };
+        let audit = stmt
+            .audit()
+            .map_err(|err| DbErr::RbacError(err.to_string()))?;
+        self.user_can_run_audit(user_id, audit)
+    }
+
+    fn user_can_run_audit(&self, user_id: UserId, audit: QueryAccessAudit) -> Result<(), DbErr> {
         // There is nothing we can do if RwLock is poisoned.
         let holder = self.inner.read().expect("RBAC Engine died");
         // Constructor of this struct should ensure engine is not None.
@@ -564,7 +831,7 @@ impl RbacEngineMount {
             };
             if !engine
                 .user_can(user_id, permission(), resource())
-                .map_err(map_err)?
+                .map_err(|err| DbErr::RbacError(err.to_string()))?
             {
                 return Err(DbErr::AccessDenied {
                     permission: permission().action.to_owned(),
@@ -613,8 +880,4 @@ impl RbacEngineMount {
             .list_role_permissions_by_resources(role_id)
             .map_err(|err| DbErr::RbacError(err.to_string()))
     }
-}
-
-fn map_err(err: RbacError) -> DbErr {
-    DbErr::RbacError(err.to_string())
 }

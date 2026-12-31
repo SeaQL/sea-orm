@@ -20,7 +20,77 @@ pub use common::{
     bakery_dense::*,
     setup::*,
 };
-use sea_orm::{DbConn, DbErr, EntityLoaderTrait, RuntimeErr, Set, prelude::*, query::*};
+use sea_orm::{DbConn, DbErr, EntityLoaderTrait, Set, prelude::*, query::*};
+
+mod unavailable_relation {
+    use super::*;
+
+    mod post {
+        use sea_orm::entity::prelude::*;
+
+        #[sea_orm::model]
+        #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+        #[sea_orm(table_name = "post")]
+        pub struct Model {
+            #[sea_orm(primary_key)]
+            pub id: i32,
+            #[sea_orm(has_many, relation_enum = "Comments")]
+            pub comments: HasMany<super::comment::Entity>,
+            #[sea_orm(via = "post_comment")]
+            pub referenced_comments: HasMany<super::comment::Entity>,
+        }
+
+        impl ActiveModelBehavior for ActiveModel {}
+    }
+
+    mod comment {
+        use sea_orm::entity::prelude::*;
+
+        #[sea_orm::model]
+        #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+        #[sea_orm(table_name = "comment")]
+        pub struct Model {
+            #[sea_orm(primary_key)]
+            pub id: i32,
+            pub post_id: i32,
+            #[sea_orm(belongs_to, from = "post_id", to = "id")]
+            pub post: BelongsTo<super::post::Entity>,
+        }
+
+        impl ActiveModelBehavior for ActiveModel {}
+    }
+
+    #[sea_orm_macros::test]
+    fn distinguishes_unavailable_unrequested_and_empty_relations() -> Result<(), DbErr> {
+        let ctx = TestContext::new("test_entity_loader_unavailable_relation");
+        let db = &ctx.db;
+
+        db.get_schema_builder()
+            .register(post::Entity)
+            .register(comment::Entity)
+            .apply(db)?;
+        post::ActiveModel::builder().insert(db)?;
+
+        let result = post::Entity::load()
+            .with(post::RelatedEntity::Comment)
+            .one(db);
+        assert!(result.is_err());
+
+        let post = post::Entity::load().one(db)?.expect("post");
+        assert!(post.referenced_comments.is_unloaded());
+        assert!(post.comments.is_unloaded());
+
+        let post = post::Entity::load()
+            .with(post::RelatedEntity::Comments)
+            .one(db)?
+            .expect("post");
+        assert!(post.referenced_comments.is_unloaded());
+        assert!(matches!(post.comments, HasMany::Loaded(rows) if rows.is_empty()));
+
+        ctx.delete();
+        Ok(())
+    }
+}
 
 #[sea_orm_macros::test]
 fn cake_entity_loader() -> Result<(), DbErr> {

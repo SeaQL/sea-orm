@@ -1,3 +1,6 @@
+#[cfg(not(feature = "sync"))]
+use super::tracing_spans::attach_span;
+use super::tracing_spans::with_db_span;
 use super::transaction::run_async_transaction_callback;
 use crate::{
     AccessMode, ConnectionTrait, DatabaseTransaction, ExecResult, IsolationLevel, QueryResult,
@@ -5,10 +8,12 @@ use crate::{
     TransactionTrait, error::*,
 };
 #[cfg(not(feature = "sync"))]
-use futures_util::stream::iter;
+use futures_util::future::lazy;
 use std::fmt::Debug;
 use tracing::instrument;
 use url::Url;
+#[cfg(not(feature = "sync"))]
+use {sea_query::SelectStatement, std::borrow::Borrow};
 
 #[cfg(feature = "sqlx-dep")]
 use sqlx::pool::PoolConnection;
@@ -153,141 +158,253 @@ impl Debug for DatabaseConnectionType {
     }
 }
 
+macro_rules! dispatch_statement_with_spans {
+    ($db:ident, $stmt:ident, $method:ident, $trace_span:literal, $db_span:literal) => {{
+        #[cfg(not(feature = "sync"))]
+        let make_span = |db: &DatabaseConnection| tracing::trace_span!($trace_span, self = ?db);
+
+        macro_rules! with_spans {
+            ($task:expr) => {{
+                let prepare = move || {
+                    #[cfg(not(feature = "sync"))]
+                    let span = make_span($db);
+
+                    let run = move || {
+                        with_db_span!(
+                            $db_span,
+                            $db.get_database_backend(),
+                            $stmt.sql.as_str(),
+                            record_stmt = $db.get_record_stmt_in_spans(),
+                            $task
+                        )
+                    };
+                    #[cfg(not(feature = "sync"))]
+                    {
+                        attach_span(span, run)
+                    }
+                    #[cfg(feature = "sync")]
+                    run()
+                };
+                #[cfg(not(feature = "sync"))]
+                {
+                    lazy(move |_| prepare()).flatten().boxed()
+                }
+                #[cfg(feature = "sync")]
+                prepare()
+            }};
+        }
+
+        use DatabaseConnectionType::*;
+        match &$db.inner {
+            #[cfg(feature = "sqlx-mysql")]
+            SqlxMySqlPoolConnection(conn) => with_spans!(conn.$method($stmt)),
+            #[cfg(feature = "sqlx-postgres")]
+            SqlxPostgresPoolConnection(conn) => with_spans!(conn.$method($stmt)),
+            #[cfg(feature = "sqlx-sqlite")]
+            SqlxSqlitePoolConnection(conn) => with_spans!(conn.$method($stmt)),
+            #[cfg(feature = "rusqlite")]
+            RusqliteSharedConnection(conn) => with_spans!({ conn.$method($stmt) }),
+            #[cfg(feature = "mock")]
+            MockDatabaseConnection(conn) => with_spans!({ conn.$method($stmt) }),
+            #[cfg(feature = "proxy")]
+            ProxyDatabaseConnection(conn) => with_spans!(conn.$method($stmt)),
+            Disconnected => {
+                #[cfg(not(feature = "sync"))]
+                {
+                    lazy(move |_| {
+                        attach_span(make_span($db), || { Err(conn_err("Disconnected")) })
+                    })
+                    .flatten()
+                    .boxed()
+                }
+                #[cfg(feature = "sync")]
+                Err(conn_err("Disconnected"))
+            }
+        }
+    }};
+}
+
+#[cfg(not(feature = "sync"))]
+fn execute_unprepared_with_spans<'a, F>(
+    db: &'a DatabaseConnection,
+    sql: &'a str,
+    execute: impl FnOnce(&'a str) -> F + 'a,
+) -> Result<ExecResult, DbErr>
+where
+    F: Future<Output = Result<ExecResult, DbErr>> + 'a,
+{
+    Box::new(
+        lazy(move |_| {
+            let span = tracing::trace_span!("execute_unprepared", self = ?db);
+            attach_span(span, move || {
+                with_db_span!(
+                    "sea_orm.execute_unprepared",
+                    db.get_database_backend(),
+                    sql,
+                    record_stmt = false,
+                    execute(sql)
+                )
+            })
+        })
+        .flatten(),
+    )
+}
+
 impl ConnectionTrait for DatabaseConnection {
     fn get_database_backend(&self) -> DbBackend {
         self.get_database_backend()
     }
 
+    #[cfg(not(feature = "sync"))]
+    fn execute_raw<'life0, 'async_trait>(&'life0 self, stmt: Statement) -> Result<ExecResult, DbErr>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        dispatch_statement_with_spans!(self, stmt, execute, "execute_raw", "sea_orm.execute")
+    }
+
+    #[cfg(feature = "sync")]
     #[instrument(level = "trace", skip(stmt))]
-    #[allow(unused_variables)]
     fn execute_raw(&self, stmt: Statement) -> Result<ExecResult, DbErr> {
-        super::tracing_spans::with_db_span!(
-            "sea_orm.execute",
-            self.get_database_backend(),
-            stmt.sql.as_str(),
-            record_stmt = self.get_record_stmt_in_spans(),
-            {
-                match &self.inner {
-                    #[cfg(feature = "sqlx-mysql")]
-                    DatabaseConnectionType::SqlxMySqlPoolConnection(conn) => conn.execute(stmt),
-                    #[cfg(feature = "sqlx-postgres")]
-                    DatabaseConnectionType::SqlxPostgresPoolConnection(conn) => conn.execute(stmt),
-                    #[cfg(feature = "sqlx-sqlite")]
-                    DatabaseConnectionType::SqlxSqlitePoolConnection(conn) => conn.execute(stmt),
-                    #[cfg(feature = "rusqlite")]
-                    DatabaseConnectionType::RusqliteSharedConnection(conn) => conn.execute(stmt),
-                    #[cfg(feature = "mock")]
-                    DatabaseConnectionType::MockDatabaseConnection(conn) => conn.execute(stmt),
-                    #[cfg(feature = "proxy")]
-                    DatabaseConnectionType::ProxyDatabaseConnection(conn) => conn.execute(stmt),
-                    DatabaseConnectionType::Disconnected => Err(conn_err("Disconnected")),
-                }
-            }
-        )
+        dispatch_statement_with_spans!(self, stmt, execute, "execute_raw", "sea_orm.execute")
     }
 
+    #[cfg(not(feature = "sync"))]
+    fn execute_unprepared<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        sql: &'life1 str,
+    ) -> Result<ExecResult, DbErr>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        match &self.inner {
+            #[cfg(feature = "sqlx-mysql")]
+            DatabaseConnectionType::SqlxMySqlPoolConnection(conn) => {
+                execute_unprepared_with_spans(self, sql, |sql| conn.execute_unprepared(sql))
+            }
+            #[cfg(feature = "sqlx-postgres")]
+            DatabaseConnectionType::SqlxPostgresPoolConnection(conn) => {
+                execute_unprepared_with_spans(self, sql, |sql| conn.execute_unprepared(sql))
+            }
+            #[cfg(feature = "sqlx-sqlite")]
+            DatabaseConnectionType::SqlxSqlitePoolConnection(conn) => {
+                execute_unprepared_with_spans(self, sql, |sql| conn.execute_unprepared(sql))
+            }
+            #[cfg(feature = "rusqlite")]
+            DatabaseConnectionType::RusqliteSharedConnection(conn) => {
+                execute_unprepared_with_spans(self, sql, move |sql| conn.execute_unprepared(sql))
+            }
+            #[cfg(feature = "mock")]
+            DatabaseConnectionType::MockDatabaseConnection(conn) => {
+                execute_unprepared_with_spans(self, sql, move |sql| {
+                    let db_backend = conn.get_database_backend();
+                    let stmt = Statement::from_string(db_backend, sql);
+                    conn.execute(stmt)
+                })
+            }
+            #[cfg(feature = "proxy")]
+            DatabaseConnectionType::ProxyDatabaseConnection(conn) => {
+                execute_unprepared_with_spans(self, sql, move |sql| {
+                    let db_backend = conn.get_database_backend();
+                    let stmt = Statement::from_string(db_backend, sql);
+                    conn.execute(stmt)
+                })
+            }
+            DatabaseConnectionType::Disconnected => Box::new(
+                lazy(move |_| {
+                    let span = tracing::trace_span!("execute_unprepared", self = ?self);
+                    attach_span(span, || Err(conn_err("Disconnected")))
+                })
+                .flatten(),
+            ),
+        }
+    }
+
+    #[cfg(feature = "sync")]
     #[instrument(level = "trace", skip(sql))]
-    #[allow(unused_variables)]
     fn execute_unprepared(&self, sql: &str) -> Result<ExecResult, DbErr> {
-        super::tracing_spans::with_db_span!(
-            "sea_orm.execute_unprepared",
-            self.get_database_backend(),
-            sql,
-            record_stmt = false,
-            {
-                match &self.inner {
-                    #[cfg(feature = "sqlx-mysql")]
-                    DatabaseConnectionType::SqlxMySqlPoolConnection(conn) => {
-                        conn.execute_unprepared(sql)
-                    }
-                    #[cfg(feature = "sqlx-postgres")]
-                    DatabaseConnectionType::SqlxPostgresPoolConnection(conn) => {
-                        conn.execute_unprepared(sql)
-                    }
-                    #[cfg(feature = "sqlx-sqlite")]
-                    DatabaseConnectionType::SqlxSqlitePoolConnection(conn) => {
-                        conn.execute_unprepared(sql)
-                    }
-                    #[cfg(feature = "rusqlite")]
-                    DatabaseConnectionType::RusqliteSharedConnection(conn) => {
-                        conn.execute_unprepared(sql)
-                    }
-                    #[cfg(feature = "mock")]
-                    DatabaseConnectionType::MockDatabaseConnection(conn) => {
-                        let db_backend = conn.get_database_backend();
-                        let stmt = Statement::from_string(db_backend, sql);
-                        conn.execute(stmt)
-                    }
-                    #[cfg(feature = "proxy")]
-                    DatabaseConnectionType::ProxyDatabaseConnection(conn) => {
-                        let db_backend = conn.get_database_backend();
-                        let stmt = Statement::from_string(db_backend, sql);
-                        conn.execute(stmt)
-                    }
-                    DatabaseConnectionType::Disconnected => Err(conn_err("Disconnected")),
-                }
+        macro_rules! execute {
+            ($task:expr) => {
+                with_db_span!(
+                    "sea_orm.execute_unprepared",
+                    self.get_database_backend(),
+                    sql,
+                    record_stmt = false,
+                    $task
+                )
+            };
+        }
+
+        match &self.inner {
+            #[cfg(feature = "sqlx-mysql")]
+            DatabaseConnectionType::SqlxMySqlPoolConnection(conn) => {
+                execute!(conn.execute_unprepared(sql))
             }
-        )
+            #[cfg(feature = "sqlx-postgres")]
+            DatabaseConnectionType::SqlxPostgresPoolConnection(conn) => {
+                execute!(conn.execute_unprepared(sql))
+            }
+            #[cfg(feature = "sqlx-sqlite")]
+            DatabaseConnectionType::SqlxSqlitePoolConnection(conn) => {
+                execute!(conn.execute_unprepared(sql))
+            }
+            #[cfg(feature = "rusqlite")]
+            DatabaseConnectionType::RusqliteSharedConnection(conn) => {
+                execute!(conn.execute_unprepared(sql))
+            }
+            #[cfg(feature = "mock")]
+            DatabaseConnectionType::MockDatabaseConnection(conn) => execute!({
+                let db_backend = conn.get_database_backend();
+                let stmt = Statement::from_string(db_backend, sql);
+                conn.execute(stmt)
+            }),
+            #[cfg(feature = "proxy")]
+            DatabaseConnectionType::ProxyDatabaseConnection(conn) => execute!({
+                let db_backend = conn.get_database_backend();
+                let stmt = Statement::from_string(db_backend, sql);
+                conn.execute(stmt)
+            }),
+            DatabaseConnectionType::Disconnected => Err(conn_err("Disconnected")),
+        }
     }
 
+    #[cfg(not(feature = "sync"))]
+    fn query_one_raw<'life0, 'async_trait>(
+        &'life0 self,
+        stmt: Statement,
+    ) -> Result<Option<QueryResult>, DbErr>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        dispatch_statement_with_spans!(self, stmt, query_one, "query_one_raw", "sea_orm.query_one")
+    }
+
+    #[cfg(feature = "sync")]
     #[instrument(level = "trace", skip(stmt))]
-    #[allow(unused_variables)]
     fn query_one_raw(&self, stmt: Statement) -> Result<Option<QueryResult>, DbErr> {
-        super::tracing_spans::with_db_span!(
-            "sea_orm.query_one",
-            self.get_database_backend(),
-            stmt.sql.as_str(),
-            record_stmt = self.get_record_stmt_in_spans(),
-            {
-                match &self.inner {
-                    #[cfg(feature = "sqlx-mysql")]
-                    DatabaseConnectionType::SqlxMySqlPoolConnection(conn) => conn.query_one(stmt),
-                    #[cfg(feature = "sqlx-postgres")]
-                    DatabaseConnectionType::SqlxPostgresPoolConnection(conn) => {
-                        conn.query_one(stmt)
-                    }
-                    #[cfg(feature = "sqlx-sqlite")]
-                    DatabaseConnectionType::SqlxSqlitePoolConnection(conn) => conn.query_one(stmt),
-                    #[cfg(feature = "rusqlite")]
-                    DatabaseConnectionType::RusqliteSharedConnection(conn) => conn.query_one(stmt),
-                    #[cfg(feature = "mock")]
-                    DatabaseConnectionType::MockDatabaseConnection(conn) => conn.query_one(stmt),
-                    #[cfg(feature = "proxy")]
-                    DatabaseConnectionType::ProxyDatabaseConnection(conn) => conn.query_one(stmt),
-                    DatabaseConnectionType::Disconnected => Err(conn_err("Disconnected")),
-                }
-            }
-        )
+        dispatch_statement_with_spans!(self, stmt, query_one, "query_one_raw", "sea_orm.query_one")
     }
 
+    #[cfg(not(feature = "sync"))]
+    fn query_all_raw<'life0, 'async_trait>(
+        &'life0 self,
+        stmt: Statement,
+    ) -> Result<Vec<QueryResult>, DbErr>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        dispatch_statement_with_spans!(self, stmt, query_all, "query_all_raw", "sea_orm.query_all")
+    }
+
+    #[cfg(feature = "sync")]
     #[instrument(level = "trace", skip(stmt))]
-    #[allow(unused_variables)]
     fn query_all_raw(&self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr> {
-        super::tracing_spans::with_db_span!(
-            "sea_orm.query_all",
-            self.get_database_backend(),
-            stmt.sql.as_str(),
-            record_stmt = self.get_record_stmt_in_spans(),
-            {
-                match &self.inner {
-                    #[cfg(feature = "sqlx-mysql")]
-                    DatabaseConnectionType::SqlxMySqlPoolConnection(conn) => conn.query_all(stmt),
-                    #[cfg(feature = "sqlx-postgres")]
-                    DatabaseConnectionType::SqlxPostgresPoolConnection(conn) => {
-                        conn.query_all(stmt)
-                    }
-                    #[cfg(feature = "sqlx-sqlite")]
-                    DatabaseConnectionType::SqlxSqlitePoolConnection(conn) => conn.query_all(stmt),
-                    #[cfg(feature = "rusqlite")]
-                    DatabaseConnectionType::RusqliteSharedConnection(conn) => conn.query_all(stmt),
-                    #[cfg(feature = "mock")]
-                    DatabaseConnectionType::MockDatabaseConnection(conn) => conn.query_all(stmt),
-                    #[cfg(feature = "proxy")]
-                    DatabaseConnectionType::ProxyDatabaseConnection(conn) => conn.query_all(stmt),
-                    DatabaseConnectionType::Disconnected => Err(conn_err("Disconnected")),
-                }
-            }
-        )
+        dispatch_statement_with_spans!(self, stmt, query_all, "query_all_raw", "sea_orm.query_all")
     }
 
     #[cfg(feature = "mock")]
@@ -300,65 +417,6 @@ impl ConnectionTrait for DatabaseConnection {
             }
         )
     }
-
-    #[cfg(not(feature = "sync"))]
-    fn query_rows_raw(&self, stmt: Statement) -> Result<crate::QueryRows<'_>, DbErr> {
-        match &self.inner {
-            #[cfg(feature = "sqlx-mysql")]
-            DatabaseConnectionType::SqlxMySqlPoolConnection(conn) => {
-                let trace_span = tracing::trace_span!("query_all_raw", self = ?self);
-                let rows = trace_span.in_scope(|| {
-                    #[cfg(feature = "tracing-spans")]
-                    {
-                        let span = self.query_all_span(&stmt);
-                        span.in_scope(|| conn.query_rows(stmt)).with_span(span)
-                    }
-                    #[cfg(not(feature = "tracing-spans"))]
-                    conn.query_rows(stmt)
-                });
-                Ok(rows.with_span(trace_span))
-            }
-            #[cfg(feature = "sqlx-postgres")]
-            DatabaseConnectionType::SqlxPostgresPoolConnection(conn) => {
-                let trace_span = tracing::trace_span!("query_all_raw", self = ?self);
-                let rows = trace_span.in_scope(|| {
-                    #[cfg(feature = "tracing-spans")]
-                    {
-                        let span = self.query_all_span(&stmt);
-                        span.in_scope(|| conn.query_rows(stmt)).with_span(span)
-                    }
-                    #[cfg(not(feature = "tracing-spans"))]
-                    conn.query_rows(stmt)
-                });
-                Ok(rows.with_span(trace_span))
-            }
-            #[cfg(feature = "sqlx-sqlite")]
-            DatabaseConnectionType::SqlxSqlitePoolConnection(conn) => {
-                let trace_span = tracing::trace_span!("query_all_raw", self = ?self);
-                let rows = trace_span.in_scope(|| {
-                    #[cfg(feature = "tracing-spans")]
-                    {
-                        let span = self.query_all_span(&stmt);
-                        span.in_scope(|| conn.query_rows(stmt)).with_span(span)
-                    }
-                    #[cfg(not(feature = "tracing-spans"))]
-                    conn.query_rows(stmt)
-                });
-                Ok(rows.with_span(trace_span))
-            }
-            _ => {
-                let rows = self.query_all_raw(stmt)?;
-                Ok(crate::QueryRows::new(Box::new(iter(
-                    rows.into_iter().map(Ok),
-                ))))
-            }
-        }
-    }
-
-    #[cfg(not(feature = "sync"))]
-    fn query_rows<S: StatementBuilder>(&self, stmt: &S) -> Result<crate::QueryRows<'_>, DbErr> {
-        self.query_rows_raw(self.get_database_backend().build(stmt))
-    }
 }
 
 #[cfg(feature = "stream")]
@@ -369,94 +427,332 @@ impl StreamTrait for DatabaseConnection {
         self.get_database_backend()
     }
 
-    #[instrument(level = "trace", skip(stmt))]
-    #[allow(unused_variables)]
+    #[cfg_attr(feature = "sync", instrument(level = "trace", skip(stmt)))]
     fn stream_raw<'a>(&'a self, stmt: Statement) -> Result<Self::Stream<'a>, DbErr> {
-        ({
-            match &self.inner {
-                #[cfg(feature = "sqlx-mysql")]
-                DatabaseConnectionType::SqlxMySqlPoolConnection(conn) => conn.stream(stmt),
-                #[cfg(feature = "sqlx-postgres")]
-                DatabaseConnectionType::SqlxPostgresPoolConnection(conn) => conn.stream(stmt),
-                #[cfg(feature = "sqlx-sqlite")]
-                DatabaseConnectionType::SqlxSqlitePoolConnection(conn) => conn.stream(stmt),
-                #[cfg(feature = "rusqlite")]
-                DatabaseConnectionType::RusqliteSharedConnection(conn) => conn.stream(stmt),
-                #[cfg(feature = "mock")]
-                DatabaseConnectionType::MockDatabaseConnection(conn) => {
-                    Ok(crate::QueryStream::from((Arc::clone(conn), stmt, None)))
-                }
-                #[cfg(feature = "proxy")]
-                DatabaseConnectionType::ProxyDatabaseConnection(conn) => {
-                    Ok(crate::QueryStream::from((Arc::clone(conn), stmt, None)))
-                }
-                DatabaseConnectionType::Disconnected => Err(conn_err("Disconnected")),
+        #[cfg(not(feature = "sync"))]
+        let make_span = move || tracing::trace_span!("stream_raw", self = ?self);
+
+        #[cfg(not(feature = "sync"))]
+        macro_rules! stream {
+            (future $future:expr) => {
+                Box::new(lazy(move |_| attach_span(make_span(), move || $future)).flatten())
+            };
+            (result $result:expr) => {
+                stream!(future { $result })
+            };
+        }
+
+        #[cfg(feature = "sync")]
+        macro_rules! stream {
+            (future $future:expr) => {
+                $future
+            };
+            (result $result:expr) => {
+                $result
+            };
+        }
+
+        match &self.inner {
+            #[cfg(feature = "sqlx-mysql")]
+            DatabaseConnectionType::SqlxMySqlPoolConnection(conn) => {
+                stream!(future conn.stream(stmt))
             }
-        })
+            #[cfg(feature = "sqlx-postgres")]
+            DatabaseConnectionType::SqlxPostgresPoolConnection(conn) => {
+                stream!(future conn.stream(stmt))
+            }
+            #[cfg(feature = "sqlx-sqlite")]
+            DatabaseConnectionType::SqlxSqlitePoolConnection(conn) => {
+                stream!(future conn.stream(stmt))
+            }
+            #[cfg(feature = "rusqlite")]
+            DatabaseConnectionType::RusqliteSharedConnection(conn) => {
+                stream!(result conn.stream(stmt))
+            }
+            #[cfg(feature = "mock")]
+            DatabaseConnectionType::MockDatabaseConnection(conn) => {
+                stream!(result Ok(crate::QueryStream::from((Arc::clone(conn), stmt, None))))
+            }
+            #[cfg(feature = "proxy")]
+            DatabaseConnectionType::ProxyDatabaseConnection(conn) => {
+                stream!(result Ok(crate::QueryStream::from((Arc::clone(conn), stmt, None))))
+            }
+            DatabaseConnectionType::Disconnected => stream!(result Err(conn_err("Disconnected"))),
+        }
+    }
+}
+
+#[cfg(not(feature = "sync"))]
+fn begin_with_trace<'a>(
+    db: &'a DatabaseConnection,
+    options: TransactionOptions,
+    make_span: impl FnOnce() -> tracing::Span + 'a,
+) -> Result<DatabaseTransaction, DbErr> {
+    macro_rules! traced {
+        ($task:expr) => {
+            Box::new(lazy(move |_| attach_span(make_span(), move || $task)).flatten())
+        };
+    }
+
+    let TransactionOptions {
+        isolation_level: _isolation_level,
+        access_mode: _access_mode,
+        sqlite_transaction_mode: _sqlite_transaction_mode,
+    } = options;
+    match &db.inner {
+        #[cfg(feature = "sqlx-mysql")]
+        DatabaseConnectionType::SqlxMySqlPoolConnection(conn) => {
+            traced!(conn.begin(_isolation_level, _access_mode))
+        }
+        #[cfg(feature = "sqlx-postgres")]
+        DatabaseConnectionType::SqlxPostgresPoolConnection(conn) => {
+            traced!(conn.begin(_isolation_level, _access_mode))
+        }
+        #[cfg(feature = "sqlx-sqlite")]
+        DatabaseConnectionType::SqlxSqlitePoolConnection(conn) => {
+            traced!(conn.begin(_isolation_level, _access_mode, _sqlite_transaction_mode))
+        }
+        #[cfg(feature = "rusqlite")]
+        DatabaseConnectionType::RusqliteSharedConnection(conn) => {
+            traced!(conn.begin(_isolation_level, _access_mode, _sqlite_transaction_mode))
+        }
+        // The mock and proxy constructors must run inside the trace span.
+        #[cfg(feature = "mock")]
+        DatabaseConnectionType::MockDatabaseConnection(conn) => {
+            traced!(lazy(move |_| DatabaseTransaction::new_mock(Arc::clone(conn), None)).flatten())
+        }
+        #[cfg(feature = "proxy")]
+        DatabaseConnectionType::ProxyDatabaseConnection(conn) => {
+            traced!(lazy(move |_| DatabaseTransaction::new_proxy(Arc::clone(conn), None)).flatten())
+        }
+        DatabaseConnectionType::Disconnected => {
+            traced!({ Err(conn_err("Disconnected")) })
+        }
+    }
+}
+
+#[cfg(feature = "sync")]
+fn begin_sync(
+    db: &DatabaseConnection,
+    options: TransactionOptions,
+) -> Result<DatabaseTransaction, DbErr> {
+    let TransactionOptions {
+        isolation_level: _isolation_level,
+        access_mode: _access_mode,
+        sqlite_transaction_mode: _sqlite_transaction_mode,
+    } = options;
+    match &db.inner {
+        #[cfg(feature = "sqlx-mysql")]
+        DatabaseConnectionType::SqlxMySqlPoolConnection(conn) => {
+            conn.begin(_isolation_level, _access_mode)
+        }
+        #[cfg(feature = "sqlx-postgres")]
+        DatabaseConnectionType::SqlxPostgresPoolConnection(conn) => {
+            conn.begin(_isolation_level, _access_mode)
+        }
+        #[cfg(feature = "sqlx-sqlite")]
+        DatabaseConnectionType::SqlxSqlitePoolConnection(conn) => {
+            conn.begin(_isolation_level, _access_mode, _sqlite_transaction_mode)
+        }
+        #[cfg(feature = "rusqlite")]
+        DatabaseConnectionType::RusqliteSharedConnection(conn) => {
+            conn.begin(_isolation_level, _access_mode, _sqlite_transaction_mode)
+        }
+        #[cfg(feature = "mock")]
+        DatabaseConnectionType::MockDatabaseConnection(conn) => {
+            DatabaseTransaction::new_mock(Arc::clone(conn), None)
+        }
+        #[cfg(feature = "proxy")]
+        DatabaseConnectionType::ProxyDatabaseConnection(conn) => {
+            DatabaseTransaction::new_proxy(Arc::clone(conn), None)
+        }
+        DatabaseConnectionType::Disconnected => Err(conn_err("Disconnected")),
+    }
+}
+
+#[cfg(not(feature = "sync"))]
+fn transaction_with_trace<'a, F, T, E>(
+    db: &'a DatabaseConnection,
+    callback: F,
+    _isolation_level: Option<IsolationLevel>,
+    _access_mode: Option<AccessMode>,
+    make_span: impl FnOnce() -> tracing::Span + 'a,
+) -> Result<T, TransactionError<E>>
+where
+    F: for<'b> FnOnce(&'b DatabaseTransaction) -> Result<T, E> + 'a,
+    T: 'a,
+    E: std::fmt::Display + std::fmt::Debug + 'a,
+{
+    macro_rules! run {
+        (future $future:expr) => {
+            Box::new(lazy(move |_| attach_span(make_span(), move || $future)).flatten())
+        };
+        (deferred $result:expr) => {
+            run!(future { $result })
+        };
+    }
+
+    match &db.inner {
+        #[cfg(feature = "sqlx-mysql")]
+        DatabaseConnectionType::SqlxMySqlPoolConnection(conn) => {
+            run!(future conn.transaction(callback, _isolation_level, _access_mode))
+        }
+        #[cfg(feature = "sqlx-postgres")]
+        DatabaseConnectionType::SqlxPostgresPoolConnection(conn) => {
+            run!(future conn.transaction(callback, _isolation_level, _access_mode))
+        }
+        #[cfg(feature = "sqlx-sqlite")]
+        DatabaseConnectionType::SqlxSqlitePoolConnection(conn) => {
+            run!(future conn.transaction(callback, _isolation_level, _access_mode))
+        }
+        #[cfg(feature = "rusqlite")]
+        DatabaseConnectionType::RusqliteSharedConnection(conn) => {
+            run!(deferred conn.transaction(callback, _isolation_level, _access_mode))
+        }
+        #[cfg(feature = "mock")]
+        DatabaseConnectionType::MockDatabaseConnection(conn) => run!(deferred {
+            let transaction = DatabaseTransaction::new_mock(Arc::clone(conn), None)
+
+                .map_err(TransactionError::Connection)?;
+            transaction.run(callback)
+        }),
+        #[cfg(feature = "proxy")]
+        DatabaseConnectionType::ProxyDatabaseConnection(conn) => run!(deferred {
+            let transaction = DatabaseTransaction::new_proxy(conn.clone(), None)
+
+                .map_err(TransactionError::Connection)?;
+            transaction.run(callback)
+        }),
+        DatabaseConnectionType::Disconnected => run!(deferred {
+            let _callback = callback;
+            Err(conn_err("Disconnected").into())
+        }),
+    }
+}
+
+#[cfg(feature = "sync")]
+fn transaction_sync<F, T, E>(
+    db: &DatabaseConnection,
+    _callback: F,
+    _isolation_level: Option<IsolationLevel>,
+    _access_mode: Option<AccessMode>,
+) -> Result<T, TransactionError<E>>
+where
+    F: for<'c> FnOnce(&'c DatabaseTransaction) -> Result<T, E>,
+    E: std::fmt::Display + std::fmt::Debug,
+{
+    match &db.inner {
+        #[cfg(feature = "sqlx-mysql")]
+        DatabaseConnectionType::SqlxMySqlPoolConnection(conn) => {
+            conn.transaction(_callback, _isolation_level, _access_mode)
+        }
+        #[cfg(feature = "sqlx-postgres")]
+        DatabaseConnectionType::SqlxPostgresPoolConnection(conn) => {
+            conn.transaction(_callback, _isolation_level, _access_mode)
+        }
+        #[cfg(feature = "sqlx-sqlite")]
+        DatabaseConnectionType::SqlxSqlitePoolConnection(conn) => {
+            conn.transaction(_callback, _isolation_level, _access_mode)
+        }
+        #[cfg(feature = "rusqlite")]
+        DatabaseConnectionType::RusqliteSharedConnection(conn) => {
+            conn.transaction(_callback, _isolation_level, _access_mode)
+        }
+        #[cfg(feature = "mock")]
+        DatabaseConnectionType::MockDatabaseConnection(conn) => {
+            let transaction = DatabaseTransaction::new_mock(Arc::clone(conn), None)
+                .map_err(TransactionError::Connection)?;
+            transaction.run(_callback)
+        }
+        #[cfg(feature = "proxy")]
+        DatabaseConnectionType::ProxyDatabaseConnection(conn) => {
+            let transaction = DatabaseTransaction::new_proxy(conn.clone(), None)
+                .map_err(TransactionError::Connection)?;
+            transaction.run(_callback)
+        }
+        DatabaseConnectionType::Disconnected => Err(conn_err("Disconnected").into()),
     }
 }
 
 impl TransactionTrait for DatabaseConnection {
     type Transaction = DatabaseTransaction;
 
-    #[instrument(level = "trace")]
-    fn begin(&self) -> Result<DatabaseTransaction, DbErr> {
-        match &self.inner {
-            #[cfg(feature = "sqlx-mysql")]
-            DatabaseConnectionType::SqlxMySqlPoolConnection(conn) => conn.begin(None, None),
-            #[cfg(feature = "sqlx-postgres")]
-            DatabaseConnectionType::SqlxPostgresPoolConnection(conn) => conn.begin(None, None),
-            #[cfg(feature = "sqlx-sqlite")]
-            DatabaseConnectionType::SqlxSqlitePoolConnection(conn) => conn.begin(None, None, None),
-            #[cfg(feature = "rusqlite")]
-            DatabaseConnectionType::RusqliteSharedConnection(conn) => conn.begin(None, None, None),
-            #[cfg(feature = "mock")]
-            DatabaseConnectionType::MockDatabaseConnection(conn) => {
-                DatabaseTransaction::new_mock(Arc::clone(conn), None)
-            }
-            #[cfg(feature = "proxy")]
-            DatabaseConnectionType::ProxyDatabaseConnection(conn) => {
-                DatabaseTransaction::new_proxy(conn.clone(), None)
-            }
-            DatabaseConnectionType::Disconnected => Err(conn_err("Disconnected")),
-        }
+    #[cfg(not(feature = "sync"))]
+    fn begin<'life0, 'async_trait>(&'life0 self) -> Result<DatabaseTransaction, DbErr>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        begin_with_trace(
+            self,
+            TransactionOptions::default(),
+            move || tracing::trace_span!("begin", self = ?self),
+        )
     }
 
+    #[cfg(feature = "sync")]
+    #[instrument(level = "trace")]
+    fn begin(&self) -> Result<DatabaseTransaction, DbErr> {
+        begin_sync(self, TransactionOptions::default())
+    }
+
+    #[cfg(not(feature = "sync"))]
+    fn begin_with_config<'life0, 'async_trait>(
+        &'life0 self,
+        isolation_level: Option<IsolationLevel>,
+        access_mode: Option<AccessMode>,
+    ) -> Result<DatabaseTransaction, DbErr>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        let options = TransactionOptions {
+            isolation_level,
+            access_mode,
+            sqlite_transaction_mode: None,
+        };
+        begin_with_trace(self, options, move || {
+            tracing::trace_span!(
+                "begin_with_config",
+                self = ?self,
+                _isolation_level = ?isolation_level,
+                _access_mode = ?access_mode,
+            )
+        })
+    }
+
+    #[cfg(feature = "sync")]
     #[instrument(level = "trace")]
     fn begin_with_config(
         &self,
         _isolation_level: Option<IsolationLevel>,
         _access_mode: Option<AccessMode>,
     ) -> Result<DatabaseTransaction, DbErr> {
-        match &self.inner {
-            #[cfg(feature = "sqlx-mysql")]
-            DatabaseConnectionType::SqlxMySqlPoolConnection(conn) => {
-                conn.begin(_isolation_level, _access_mode)
-            }
-            #[cfg(feature = "sqlx-postgres")]
-            DatabaseConnectionType::SqlxPostgresPoolConnection(conn) => {
-                conn.begin(_isolation_level, _access_mode)
-            }
-            #[cfg(feature = "sqlx-sqlite")]
-            DatabaseConnectionType::SqlxSqlitePoolConnection(conn) => {
-                conn.begin(_isolation_level, _access_mode, None)
-            }
-            #[cfg(feature = "rusqlite")]
-            DatabaseConnectionType::RusqliteSharedConnection(conn) => {
-                conn.begin(_isolation_level, _access_mode, None)
-            }
-            #[cfg(feature = "mock")]
-            DatabaseConnectionType::MockDatabaseConnection(conn) => {
-                DatabaseTransaction::new_mock(Arc::clone(conn), None)
-            }
-            #[cfg(feature = "proxy")]
-            DatabaseConnectionType::ProxyDatabaseConnection(conn) => {
-                DatabaseTransaction::new_proxy(conn.clone(), None)
-            }
-            DatabaseConnectionType::Disconnected => Err(conn_err("Disconnected")),
-        }
+        let options = TransactionOptions {
+            isolation_level: _isolation_level,
+            access_mode: _access_mode,
+            sqlite_transaction_mode: None,
+        };
+        begin_sync(self, options)
     }
 
+    #[cfg(not(feature = "sync"))]
+    fn begin_with_options<'life0, 'async_trait>(
+        &'life0 self,
+        options: TransactionOptions,
+    ) -> Result<DatabaseTransaction, DbErr>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        begin_with_trace(
+            self,
+            options,
+            move || tracing::trace_span!("begin_with_options", self = ?self, __arg1 = ?options),
+        )
+    }
+
+    #[cfg(feature = "sync")]
     #[instrument(level = "trace")]
     fn begin_with_options(
         &self,
@@ -466,78 +762,74 @@ impl TransactionTrait for DatabaseConnection {
             sqlite_transaction_mode: _sqlite_transaction_mode,
         }: TransactionOptions,
     ) -> Result<DatabaseTransaction, DbErr> {
-        match &self.inner {
-            #[cfg(feature = "sqlx-mysql")]
-            DatabaseConnectionType::SqlxMySqlPoolConnection(conn) => {
-                conn.begin(_isolation_level, _access_mode)
-            }
-            #[cfg(feature = "sqlx-postgres")]
-            DatabaseConnectionType::SqlxPostgresPoolConnection(conn) => {
-                conn.begin(_isolation_level, _access_mode)
-            }
-            #[cfg(feature = "sqlx-sqlite")]
-            DatabaseConnectionType::SqlxSqlitePoolConnection(conn) => {
-                conn.begin(_isolation_level, _access_mode, _sqlite_transaction_mode)
-            }
-            #[cfg(feature = "rusqlite")]
-            DatabaseConnectionType::RusqliteSharedConnection(conn) => {
-                conn.begin(_isolation_level, _access_mode, _sqlite_transaction_mode)
-            }
-            #[cfg(feature = "mock")]
-            DatabaseConnectionType::MockDatabaseConnection(conn) => {
-                DatabaseTransaction::new_mock(Arc::clone(conn), None)
-            }
-            #[cfg(feature = "proxy")]
-            DatabaseConnectionType::ProxyDatabaseConnection(conn) => {
-                DatabaseTransaction::new_proxy(conn.clone(), None)
-            }
-            DatabaseConnectionType::Disconnected => Err(conn_err("Disconnected")),
-        }
+        let options = TransactionOptions {
+            isolation_level: _isolation_level,
+            access_mode: _access_mode,
+            sqlite_transaction_mode: _sqlite_transaction_mode,
+        };
+        begin_sync(self, options)
+    }
+
+    #[cfg(not(feature = "sync"))]
+    fn transaction<'life0, 'async_trait, F, T, E>(
+        &'life0 self,
+        callback: F,
+    ) -> Result<T, TransactionError<E>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+        F: for<'c> FnOnce(&'c DatabaseTransaction) -> Result<T, E> + 'async_trait,
+        T: 'async_trait,
+        E: std::fmt::Display + std::fmt::Debug + 'async_trait,
+    {
+        transaction_with_trace(
+            self,
+            callback,
+            None,
+            None,
+            move || tracing::trace_span!("transaction", self = ?self),
+        )
     }
 
     /// Execute the function inside a transaction.
     /// If the function returns an error, the transaction will be rolled back. If it does not return an error, the transaction will be committed.
+    #[cfg(feature = "sync")]
     #[instrument(level = "trace", skip(_callback))]
     fn transaction<F, T, E>(&self, _callback: F) -> Result<T, TransactionError<E>>
     where
         F: for<'c> FnOnce(&'c DatabaseTransaction) -> Result<T, E>,
         E: std::fmt::Display + std::fmt::Debug,
     {
-        match &self.inner {
-            #[cfg(feature = "sqlx-mysql")]
-            DatabaseConnectionType::SqlxMySqlPoolConnection(conn) => {
-                conn.transaction(_callback, None, None)
-            }
-            #[cfg(feature = "sqlx-postgres")]
-            DatabaseConnectionType::SqlxPostgresPoolConnection(conn) => {
-                conn.transaction(_callback, None, None)
-            }
-            #[cfg(feature = "sqlx-sqlite")]
-            DatabaseConnectionType::SqlxSqlitePoolConnection(conn) => {
-                conn.transaction(_callback, None, None)
-            }
-            #[cfg(feature = "rusqlite")]
-            DatabaseConnectionType::RusqliteSharedConnection(conn) => {
-                conn.transaction(_callback, None, None)
-            }
-            #[cfg(feature = "mock")]
-            DatabaseConnectionType::MockDatabaseConnection(conn) => {
-                let transaction = DatabaseTransaction::new_mock(Arc::clone(conn), None)
-                    .map_err(TransactionError::Connection)?;
-                transaction.run(_callback)
-            }
-            #[cfg(feature = "proxy")]
-            DatabaseConnectionType::ProxyDatabaseConnection(conn) => {
-                let transaction = DatabaseTransaction::new_proxy(conn.clone(), None)
-                    .map_err(TransactionError::Connection)?;
-                transaction.run(_callback)
-            }
-            DatabaseConnectionType::Disconnected => Err(conn_err("Disconnected").into()),
-        }
+        transaction_sync(self, _callback, None, None)
+    }
+
+    #[cfg(not(feature = "sync"))]
+    fn transaction_with_config<'life0, 'async_trait, F, T, E>(
+        &'life0 self,
+        callback: F,
+        isolation_level: Option<IsolationLevel>,
+        access_mode: Option<AccessMode>,
+    ) -> Result<T, TransactionError<E>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+        F: for<'c> FnOnce(&'c DatabaseTransaction) -> Result<T, E> + 'async_trait,
+        T: 'async_trait,
+        E: std::fmt::Display + std::fmt::Debug + 'async_trait,
+    {
+        transaction_with_trace(self, callback, isolation_level, access_mode, move || {
+            tracing::trace_span!(
+                "transaction_with_config",
+                self = ?self,
+                _isolation_level = ?isolation_level,
+                _access_mode = ?access_mode,
+            )
+        })
     }
 
     /// Execute the function inside a transaction.
     /// If the function returns an error, the transaction will be rolled back. If it does not return an error, the transaction will be committed.
+    #[cfg(feature = "sync")]
     #[instrument(level = "trace", skip(_callback))]
     fn transaction_with_config<F, T, E>(
         &self,
@@ -549,37 +841,7 @@ impl TransactionTrait for DatabaseConnection {
         F: for<'c> FnOnce(&'c DatabaseTransaction) -> Result<T, E>,
         E: std::fmt::Display + std::fmt::Debug,
     {
-        match &self.inner {
-            #[cfg(feature = "sqlx-mysql")]
-            DatabaseConnectionType::SqlxMySqlPoolConnection(conn) => {
-                conn.transaction(_callback, _isolation_level, _access_mode)
-            }
-            #[cfg(feature = "sqlx-postgres")]
-            DatabaseConnectionType::SqlxPostgresPoolConnection(conn) => {
-                conn.transaction(_callback, _isolation_level, _access_mode)
-            }
-            #[cfg(feature = "sqlx-sqlite")]
-            DatabaseConnectionType::SqlxSqlitePoolConnection(conn) => {
-                conn.transaction(_callback, _isolation_level, _access_mode)
-            }
-            #[cfg(feature = "rusqlite")]
-            DatabaseConnectionType::RusqliteSharedConnection(conn) => {
-                conn.transaction(_callback, _isolation_level, _access_mode)
-            }
-            #[cfg(feature = "mock")]
-            DatabaseConnectionType::MockDatabaseConnection(conn) => {
-                let transaction = DatabaseTransaction::new_mock(Arc::clone(conn), None)
-                    .map_err(TransactionError::Connection)?;
-                transaction.run(_callback)
-            }
-            #[cfg(feature = "proxy")]
-            DatabaseConnectionType::ProxyDatabaseConnection(conn) => {
-                let transaction = DatabaseTransaction::new_proxy(conn.clone(), None)
-                    .map_err(TransactionError::Connection)?;
-                transaction.run(_callback)
-            }
-            DatabaseConnectionType::Disconnected => Err(conn_err("Disconnected").into()),
-        }
+        transaction_sync(self, _callback, _isolation_level, _access_mode)
     }
 }
 
@@ -698,28 +960,7 @@ impl DatabaseConnection {
         run_async_transaction_callback(transaction, callback)
     }
 
-    #[cfg(all(
-        feature = "tracing-spans",
-        not(feature = "sync"),
-        any(
-            feature = "sqlx-mysql",
-            feature = "sqlx-postgres",
-            feature = "sqlx-sqlite"
-        )
-    ))]
-    fn query_all_span(&self, stmt: &Statement) -> tracing::Span {
-        let span = super::tracing_spans::db_span!(
-            "sea_orm.query_all",
-            self.get_database_backend(),
-            stmt.sql.as_str()
-        );
-        if self.get_record_stmt_in_spans() {
-            span.record("db.statement", stmt.sql.as_str());
-        }
-        span
-    }
-
-    #[allow(unused)]
+    #[cfg(feature = "tracing-spans")]
     pub(crate) fn get_record_stmt_in_spans(&self) -> bool {
         match &self.inner {
             #[cfg(feature = "sqlx-mysql")]
@@ -801,6 +1042,7 @@ impl DatabaseConnection {
     }
 
     /// Checks if a connection to the database is still valid.
+    #[cfg_attr(not(feature = "sync"), allow(clippy::large_futures))]
     pub fn ping(&self) -> Result<(), DbErr> {
         match &self.inner {
             #[cfg(feature = "sqlx-mysql")]

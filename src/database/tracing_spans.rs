@@ -24,6 +24,66 @@
 //! let cakes = Cake::find().all(&db).await?;  // Generates a span
 //! ```
 
+use std::future::Future;
+
+#[cfg(not(feature = "sync"))]
+pub(crate) fn attach_span<F>(
+    span: tracing::Span,
+    f: impl FnOnce() -> F,
+) -> impl Future<Output = F::Output>
+where
+    F: Future,
+{
+    use futures_util::FutureExt;
+    use tracing::Instrument;
+
+    // Match #[instrument]: keep disabled spans alive for lifecycle logs without entering them.
+    let task = f();
+    if span.is_disabled() {
+        task.map(move |result| {
+            drop(span);
+            result
+        })
+        .left_future()
+    } else {
+        task.instrument(span).right_future()
+    }
+}
+
+#[cfg(feature = "sync")]
+pub(crate) fn attach_span<R>(span: tracing::Span, run: impl FnOnce() -> R) -> R {
+    span.in_scope(run)
+}
+
+#[cfg(not(feature = "sync"))]
+pub(crate) fn in_span<O, F>(
+    input: O,
+    create_span: impl FnOnce(&O) -> tracing::Span,
+    run: impl FnOnce(O) -> F,
+) -> impl Future<Output = F::Output>
+where
+    F: Future,
+{
+    use futures_util::FutureExt;
+    use futures_util::future::lazy;
+    use tracing::Instrument;
+
+    lazy(move |_| {
+        let span = create_span(&input);
+        run(input).instrument(span)
+    })
+    .flatten()
+}
+
+#[cfg(feature = "sync")]
+pub(crate) fn in_span<O, R>(
+    input: O,
+    create_span: impl FnOnce(&O) -> tracing::Span,
+    run: impl FnOnce(O) -> R,
+) -> R {
+    create_span(&input).in_scope(|| run(input))
+}
+
 #[cfg(feature = "tracing-spans")]
 mod inner {
     use crate::DbBackend;
@@ -48,7 +108,7 @@ mod inner {
         ///
         /// This function is allocation-free and uses case-insensitive comparison.
         pub fn from_sql(sql: &str) -> Self {
-            let first_word = sql.trim_start().split_whitespace().next().unwrap_or("");
+            let first_word = sql.split_whitespace().next().unwrap_or("");
             if first_word.eq_ignore_ascii_case("SELECT") {
                 DbOperation::Select
             } else if first_word.eq_ignore_ascii_case("INSERT") {
@@ -85,6 +145,7 @@ mod inner {
     }
 
     /// Record query result on a span (success/failure status and error message).
+    #[cfg(not(feature = "sync"))]
     pub(crate) fn record_query_result<T, E: std::fmt::Display>(
         span: &tracing::Span,
         result: &Result<T, E>,
@@ -147,12 +208,15 @@ macro_rules! with_db_span {
     ($name:expr, $backend:expr, $sql:expr, record_stmt = $record_stmt:expr, $fut:expr) => {{
         #[cfg(all(feature = "tracing-spans", not(feature = "sync")))]
         {
-            let span = $crate::database::tracing_spans::db_span!($name, $backend, $sql);
-            if $record_stmt {
-                span.record("db.statement", $sql);
-            }
-            let result = ::tracing::Instrument::instrument($fut, span.clone()).await;
-            $crate::database::tracing_spans::record_query_result(&span, &result);
+            let mut fut = ::std::pin::pin!({
+                let span = $crate::database::tracing_spans::db_span!($name, $backend, $sql);
+                if $record_stmt {
+                    span.record("db.statement", $sql);
+                }
+                ::tracing::Instrument::instrument($fut, span)
+            });
+            let result = fut.as_mut().await;
+            $crate::database::tracing_spans::record_query_result(fut.span(), &result);
             result
         }
         #[cfg(all(feature = "tracing-spans", feature = "sync"))]
@@ -176,6 +240,7 @@ pub(crate) use with_db_span;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DbBackend;
 
     #[test]
     fn test_db_operation_from_sql() {

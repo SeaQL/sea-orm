@@ -1,3 +1,8 @@
+#![cfg_attr(
+    not(any(feature = "mysql", feature = "postgres", feature = "sqlite")),
+    allow(unused_imports, unused_variables)
+)]
+
 #[cfg(feature = "cli")]
 pub mod cli;
 pub mod connection;

@@ -52,6 +52,8 @@ impl Visit for QueryFields {
 struct CompletedSpan {
     name: &'static str,
     #[cfg(feature = "tracing-spans")]
+    level: tracing::Level,
+    #[cfg(feature = "tracing-spans")]
     fields: QueryFields,
 }
 
@@ -90,6 +92,8 @@ where
         self.completed.lock().unwrap().push(CompletedSpan {
             name: span.name(),
             #[cfg(feature = "tracing-spans")]
+            level: *span.metadata().level(),
+            #[cfg(feature = "tracing-spans")]
             fields: span.extensions_mut().remove::<QueryFields>().unwrap(),
         });
     }
@@ -111,6 +115,8 @@ async fn database_spans_cover_fetching_without_covering_model_decoding() {
     let _subscriber =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(spans.clone()));
     async {
+        assert!(tracing::enabled!(tracing::Level::TRACE));
+
         let stmt = Statement::from_string(
             DbBackend::Sqlite,
             "SELECT 1 AS value UNION ALL SELECT 2 AS value",
@@ -133,25 +139,24 @@ async fn database_spans_cover_fetching_without_covering_model_decoding() {
     .await;
 
     let observed = observed.lock().unwrap();
-    assert_eq!(observed[0], "query_all");
     #[cfg(feature = "tracing-spans")]
-    assert_eq!(observed[1], "sea_orm.query_all");
+    assert_eq!(*observed, ["sea_orm.query_all", "sea_orm.query_all"]);
     #[cfg(not(feature = "tracing-spans"))]
-    assert_eq!(observed[1], "query_all_raw");
+    assert_eq!(*observed, ["request", "request"]);
     let completed = spans.completed.lock().unwrap();
     assert_eq!(
         completed
             .iter()
             .filter(|span| span.name == "query_all_raw")
             .count(),
-        2
+        0
     );
     assert_eq!(
         completed
             .iter()
             .filter(|span| span.name == "query_all")
             .count(),
-        1
+        0
     );
     #[cfg(feature = "tracing-spans")]
     {
@@ -161,6 +166,7 @@ async fn database_spans_cover_fetching_without_covering_model_decoding() {
             .collect::<Vec<_>>();
         assert_eq!(database_spans.len(), 2);
         for span in database_spans {
+            assert_eq!(span.level, tracing::Level::INFO);
             assert_eq!(span.fields.status.as_deref(), Some("OK"));
             assert_eq!(
                 span.fields.statement.as_deref(),
@@ -168,6 +174,14 @@ async fn database_spans_cover_fetching_without_covering_model_decoding() {
             );
         }
     }
+    #[cfg(not(feature = "tracing-spans"))]
+    assert_eq!(
+        completed
+            .iter()
+            .filter(|span| span.name == "sea_orm.query_all")
+            .count(),
+        0
+    );
 }
 
 #[cfg(feature = "tracing-spans")]
@@ -201,12 +215,20 @@ async fn model_decode_errors_do_not_mark_database_queries_as_failed() {
     .instrument(tracing::trace_span!("request"))
     .await;
     let completed = spans.completed.lock().unwrap();
+    assert_eq!(
+        completed
+            .iter()
+            .filter(|span| span.name == "query_all_raw")
+            .count(),
+        0
+    );
     let database_spans = completed
         .iter()
         .filter(|span| span.name == "sea_orm.query_all")
         .collect::<Vec<_>>();
     assert_eq!(database_spans.len(), 4);
     for span in database_spans {
+        assert_eq!(span.level, tracing::Level::INFO);
         if span.fields.statement.as_deref() == Some("SELECT value FROM missing_table") {
             assert_eq!(span.fields.status.as_deref(), Some("ERROR"));
         } else {

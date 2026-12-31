@@ -150,10 +150,27 @@ where
     Ok(true)
 }
 
-/// Constructs a `WHERE (c1, c2, ...) IN ((v11, v12, ...), (v21, v22, ...), ...)` expression.
-/// Degenerates to `WHERE col IN (v1, v2, ...)` when arity = 1.
-pub fn column_tuple_in_condition(
-    table: &TableRef,
+fn arity_mismatch(expected: usize, actual: &ValueTuple) -> DbErr {
+    DbErr::Type(format!(
+        "Loader: arity mismatch: expected {expected}, got {} in {actual:?}",
+        actual.arity()
+    ))
+}
+
+pub(super) fn table_column(table: &DynIden, col: &DynIden) -> ColumnRef {
+    (table.clone(), col.clone()).into_column_ref()
+}
+
+/// Create a vector of `Expr::col` from the table and identity, e.g. [Expr::col((table, col1)), Expr::col((table, col2)), ...]
+pub(super) fn create_table_columns(table: &DynIden, cols: &Identity) -> Vec<Expr> {
+    cols.iter()
+        .map(|col| table_column(table, col))
+        .map(Expr::col)
+        .collect()
+}
+
+pub(super) fn column_tuple_in_condition_by_qualifier(
+    table: &DynIden,
     to: &Identity,
     keys: &[ValueTuple],
     backend: DbBackend,
@@ -232,21 +249,13 @@ pub fn column_tuple_in_condition(
     }
 }
 
-fn arity_mismatch(expected: usize, actual: &ValueTuple) -> DbErr {
-    DbErr::Type(format!(
-        "Loader: arity mismatch: expected {expected}, got {} in {actual:?}",
-        actual.arity()
-    ))
-}
-
-fn table_column(tbl: &TableRef, col: &DynIden) -> ColumnRef {
-    (tbl.sea_orm_table().to_owned(), col.clone()).into_column_ref()
-}
-
-/// Create a vector of `Expr::col` from the table and identity, e.g. [Expr::col((table, col1)), Expr::col((table, col2)), ...]
-fn create_table_columns(table: &TableRef, cols: &Identity) -> Vec<Expr> {
-    cols.iter()
-        .map(|col| table_column(table, col))
-        .map(Expr::col)
-        .collect()
+/// Constructs a `WHERE (c1, c2, ...) IN ((v11, v12, ...), (v21, v22, ...), ...)` expression.
+/// Degenerates to `WHERE col IN (v1, v2, ...)` when arity = 1.
+pub fn column_tuple_in_condition(
+    table: &TableRef,
+    to: &Identity,
+    keys: &[ValueTuple],
+    backend: DbBackend,
+) -> Result<Condition, DbErr> {
+    column_tuple_in_condition_by_qualifier(table.sea_orm_table(), to, keys, backend)
 }

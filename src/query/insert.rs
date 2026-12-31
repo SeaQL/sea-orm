@@ -358,14 +358,16 @@ where
         for values in all_values {
             // since we've aligned the column set, this never panics
             query.values_panic(values.into_iter().enumerate().filter_map(|(i, v)| {
-                if columns[i].is_some() {
+                if let Some(col) = columns[i] {
                     // only if the column is used
                     if !matches!(v, SimpleExpr::Keyword(Keyword::Null)) {
                         // use the value expression
                         Some(v)
                     } else {
                         // use null as standin, which must be Some
-                        null_value[i].clone().map(SimpleExpr::Value)
+                        null_value[i]
+                            .clone()
+                            .map(|null| col.save_as(Expr::val(null)))
                     }
                 } else {
                     None
@@ -624,7 +626,7 @@ fn on_conflict_primary_key<A: ActiveModelTrait>() -> OnConflict {
 mod tests {
     use sea_query::OnConflict;
 
-    use crate::tests_cfg::{cake, cake_filling};
+    use crate::tests_cfg::{cake, cake_filling, lunch_set, sea_orm_active_enums::Tea};
     use crate::{
         ActiveValue, DbBackend, DbErr, EntityTrait, Insert, IntoActiveModel, NotSet, QueryTrait,
         Set,
@@ -722,6 +724,32 @@ mod tests {
                 .build(DbBackend::Postgres)
                 .to_string(),
             r#"INSERT INTO "cake_filling" ("cake_id", "filling_id") VALUES (2, NULL), (NULL, 3)"#,
+        );
+    }
+
+    #[test]
+    fn insert_many_string_enum_not_set() {
+        assert_eq!(
+            Insert::<lunch_set::ActiveModel>::many([
+                lunch_set::ActiveModel {
+                    id: Set(1),
+                    name: Set("Breakfast".to_owned()),
+                    tea: Set(Tea::BreakfastTea),
+                },
+                lunch_set::ActiveModel {
+                    id: Set(2),
+                    name: Set("Lunch".to_owned()),
+                    tea: NotSet,
+                },
+            ])
+            .build(DbBackend::Postgres)
+            .to_string(),
+            [
+                r#"INSERT INTO "lunch_set" ("id", "name", "tea") VALUES"#,
+                r#"(1, 'Breakfast', CAST('BreakfastTea' AS "tea")),"#,
+                r#"(2, 'Lunch', CAST(NULL AS "tea"))"#,
+            ]
+            .join(" "),
         );
     }
 

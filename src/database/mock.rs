@@ -187,10 +187,10 @@ impl MockDatabaseTrait for MockDatabase {
     fn commit(&mut self) {
         match self.transaction.as_mut() {
             Some(transaction) => {
-                if transaction.commit(self.db_backend) {
-                    if let Some(transaction) = self.transaction.take() {
-                        self.transaction_log.push(transaction.into_transaction());
-                    }
+                if transaction.commit(self.db_backend)
+                    && let Some(transaction) = self.transaction.take()
+                {
+                    self.transaction_log.push(transaction.into_transaction());
                 }
             }
             None => panic!("There is no open transaction to commit"),
@@ -201,10 +201,10 @@ impl MockDatabaseTrait for MockDatabase {
     fn rollback(&mut self) {
         match self.transaction.as_mut() {
             Some(transaction) => {
-                if transaction.rollback(self.db_backend) {
-                    if let Some(transaction) = self.transaction.take() {
-                        self.transaction_log.push(transaction.into_transaction());
-                    }
+                if transaction.rollback(self.db_backend)
+                    && let Some(transaction) = self.transaction.take()
+                {
+                    self.transaction_log.push(transaction.into_transaction());
                 }
             }
             None => panic!("There is no open transaction to rollback"),

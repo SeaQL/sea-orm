@@ -1,6 +1,4 @@
-#![allow(missing_docs, unreachable_code, unused_variables)]
-
-use tracing::instrument;
+#![allow(missing_docs)]
 
 #[cfg(feature = "sqlx-dep")]
 use futures_util::TryStreamExt;
@@ -8,6 +6,15 @@ use futures_util::TryStreamExt;
 #[cfg(feature = "sqlx-dep")]
 use sqlx::Executor;
 
+use super::metric::BoxedMetricStream;
+#[cfg(any(
+    feature = "sqlx-mysql",
+    feature = "sqlx-postgres",
+    feature = "sqlx-sqlite",
+    feature = "rusqlite",
+    feature = "mock",
+    feature = "proxy",
+))]
 use super::metric::MetricStream;
 #[cfg(feature = "sqlx-dep")]
 use crate::driver::*;
@@ -21,7 +28,7 @@ pub struct QueryStream {
     metric_callback: Option<crate::metric::Callback>,
     #[borrows(mut conn, stmt, metric_callback)]
     #[not_covariant]
-    stream: MetricStream<'this>,
+    stream: BoxedMetricStream<'this>,
 }
 
 impl std::fmt::Debug for QueryStream {
@@ -31,8 +38,7 @@ impl std::fmt::Debug for QueryStream {
 }
 
 impl QueryStream {
-    #[allow(dead_code)]
-    #[instrument(level = "trace", skip(metric_callback))]
+    #[tracing::instrument(level = "trace", skip(metric_callback))]
     pub(crate) fn build(
         stmt: Statement,
         conn: InnerConnection,
@@ -52,7 +58,7 @@ impl QueryStream {
                         .map_ok(Into::into)
                         .map_err(sqlx_error_to_query_err);
                     let elapsed = start.map(|s| s.elapsed().unwrap_or_default());
-                    MetricStream::new(_metric_callback, stmt, elapsed, stream)
+                    MetricStream::new(_metric_callback, stmt, elapsed, Box::new(stream))
                 }
                 #[cfg(feature = "sqlx-postgres")]
                 InnerConnection::Postgres(c) => {
@@ -63,7 +69,7 @@ impl QueryStream {
                         .map_ok(Into::into)
                         .map_err(sqlx_error_to_query_err);
                     let elapsed = start.map(|s| s.elapsed().unwrap_or_default());
-                    MetricStream::new(_metric_callback, stmt, elapsed, stream)
+                    MetricStream::new(_metric_callback, stmt, elapsed, Box::new(stream))
                 }
                 #[cfg(feature = "sqlx-sqlite")]
                 InnerConnection::Sqlite(c) => {
@@ -74,7 +80,7 @@ impl QueryStream {
                         .map_ok(Into::into)
                         .map_err(sqlx_error_to_query_err);
                     let elapsed = start.map(|s| s.elapsed().unwrap_or_default());
-                    MetricStream::new(_metric_callback, stmt, elapsed, stream)
+                    MetricStream::new(_metric_callback, stmt, elapsed, Box::new(stream))
                 }
                 #[cfg(feature = "rusqlite")]
                 InnerConnection::Rusqlite(conn) => {
@@ -85,7 +91,7 @@ impl QueryStream {
                         Err(err) => Either::Right(std::iter::once(Err(err))),
                     };
                     let elapsed = start.map(|s| s.elapsed().unwrap_or_default());
-                    MetricStream::new(_metric_callback, stmt, elapsed, stream)
+                    MetricStream::new(_metric_callback, stmt, elapsed, Box::new(stream))
                 }
                 #[cfg(feature = "mock")]
                 InnerConnection::Mock(c) => {
@@ -95,7 +101,7 @@ impl QueryStream {
                     MetricStream::new(_metric_callback, stmt, elapsed, stream)
                 }
                 #[cfg(feature = "proxy")]
-                InnerConnection::Proxy(c) => {
+                InnerConnection::Proxy(_) => {
                     let start = _metric_callback.is_some().then(std::time::SystemTime::now);
                     let stream = std::iter::once({
                         Err(DbErr::BackendNotSupported {
@@ -104,7 +110,7 @@ impl QueryStream {
                         })
                     });
                     let elapsed = start.map(|s| s.elapsed().unwrap_or_default());
-                    MetricStream::new(_metric_callback, stmt, elapsed, stream)
+                    MetricStream::new(_metric_callback, stmt, elapsed, Box::new(stream))
                 }
                 #[allow(unreachable_patterns)]
                 _ => unreachable!(),

@@ -10,7 +10,7 @@ pub struct Model {
     pub profit_margin: f64,
     pub manager_id: i32,
     pub cashier_id: i32,
-    #[sea_orm(belongs_to, relation_enum = "Manager", from = "manager_id", to = "id")]
+    #[sea_orm(belongs_to, relation_enum = "manager", from = "manager_id", to = "id")]
     pub manager: BelongsTo<super::worker::Entity>,
     #[sea_orm(belongs_to, relation_enum = "Cashier", from = "cashier_id", to = "id")]
     pub cashier: BelongsTo<super::worker::Entity>,

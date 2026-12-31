@@ -2,7 +2,12 @@ extern crate proc_macro;
 
 use proc_macro::TokenStream;
 
-use syn::{DeriveInput, Error, parse_macro_input};
+use quote::ToTokens;
+#[cfg(any(feature = "derive", feature = "strum"))]
+use syn::DeriveInput;
+#[cfg(feature = "derive")]
+use syn::Error;
+use syn::parse_macro_input;
 
 #[cfg(feature = "derive")]
 mod derives;
@@ -12,12 +17,13 @@ mod strum;
 
 mod raw_sql;
 
+#[cfg(feature = "derive")]
+mod test;
+
 #[proc_macro]
 pub fn raw_sql(input: TokenStream) -> TokenStream {
-    match raw_sql::expand(input) {
-        Ok(token_stream) => token_stream.into(),
-        Err(e) => e.to_compile_error().into(),
-    }
+    let sql = parse_macro_input!(input as raw_sql::RawSql);
+    sql.to_token_stream().into()
 }
 
 /// Create an Entity
@@ -87,9 +93,11 @@ pub fn raw_sql(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(DeriveEntity, attributes(sea_orm))]
 pub fn derive_entity(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    derives::expand_derive_entity(input)
-        .unwrap_or_else(Error::into_compile_error)
-        .into()
+    match derives::DeriveEntity::try_from(&input) {
+        Ok(entity) => entity.to_token_stream(),
+        Err(err) => err.to_compile_error(),
+    }
+    .into()
 }
 
 /// This derive macro is the 'almighty' macro which automatically generates
@@ -146,77 +154,65 @@ pub fn derive_entity(input: TokenStream) -> TokenStream {
 #[cfg(feature = "derive")]
 #[proc_macro_derive(DeriveEntityModel, attributes(sea_orm, seaography))]
 pub fn derive_entity_model(input: TokenStream) -> TokenStream {
-    let DeriveInput {
-        vis,
-        ident,
-        data,
-        attrs,
-        ..
-    } = parse_macro_input!(input as DeriveInput);
+    let input = parse_macro_input!(input as DeriveInput);
+    match expand_entity_model(&input) {
+        Ok(ts) => ts.into(),
+        Err(error) => error.into_compile_error().into(),
+    }
+}
 
-    if ident != "Model" {
-        panic!("Struct name must be Model");
+#[cfg(feature = "derive")]
+fn expand_entity_model(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
+    if input.ident != "Model" {
+        return Err(Error::new(input.ident.span(), "Struct name must be Model"));
     }
 
-    let mut ts: TokenStream = derives::expand_derive_entity_model(&vis, &data, &attrs)
-        .unwrap_or_else(Error::into_compile_error)
-        .into();
+    let schema = derives::ModelSchema::try_from(input)?;
+    #[cfg(feature = "with-json")]
+    let serde_meta = derives::SerdeMeta::new(input)?;
 
-    ts.extend::<TokenStream>(
-        derives::expand_derive_model(&ident, &data, &attrs)
-            .unwrap_or_else(Error::into_compile_error)
-            .into(),
-    );
+    let entity = derives::DeriveEntityModel::new(
+        &schema,
+        #[cfg(feature = "with-json")]
+        &serde_meta,
+    )?;
+    let model = derives::DeriveModel(&schema);
+    let active_model = derives::DeriveActiveModel {
+        schema: &schema,
+        #[cfg(feature = "with-json")]
+        serde_meta: &serde_meta,
+    };
 
-    ts.extend::<TokenStream>(
-        derives::expand_derive_active_model(&vis, &ident, &data)
-            .unwrap_or_else(Error::into_compile_error)
-            .into(),
-    );
-
-    ts
+    let mut ts = entity.into_token_stream();
+    model.to_tokens(&mut ts);
+    active_model.to_tokens(&mut ts);
+    Ok(ts)
 }
 
 /// Derive a complex model with relational fields
 #[cfg(feature = "derive")]
 #[proc_macro_derive(DeriveModelEx, attributes(sea_orm, seaography))]
 pub fn derive_model_ex(input: TokenStream) -> TokenStream {
-    let DeriveInput {
-        vis,
-        ident,
-        data,
-        attrs,
-        ..
-    } = parse_macro_input!(input as DeriveInput);
+    let input = parse_macro_input!(input as DeriveInput);
 
-    if ident != "ModelEx" {
-        panic!("Struct name must be ModelEx");
+    match derives::DeriveModelEx::try_from(&input) {
+        Ok(model) => model.to_token_stream(),
+        Err(err) => err.to_compile_error(),
     }
-
-    derives::expand_derive_model_ex(&vis, ident, data, attrs)
-        .unwrap_or_else(Error::into_compile_error)
-        .into()
+    .into()
 }
 
 /// Derive a complex active model with relational fields
 #[cfg(feature = "derive")]
 #[proc_macro_derive(DeriveActiveModelEx, attributes(sea_orm, seaography))]
 pub fn derive_active_model_ex(input: TokenStream) -> TokenStream {
-    let DeriveInput {
-        vis,
-        ident,
-        data,
-        attrs,
-        ..
-    } = parse_macro_input!(input as DeriveInput);
+    let input = parse_macro_input!(input as DeriveInput);
 
-    if ident != "ModelEx" {
-        panic!("Struct name must be ModelEx");
+    match derives::DeriveActiveModelEx::try_from(&input) {
+        Ok(model) => model.to_token_stream(),
+        Err(err) => err.to_compile_error(),
     }
-
-    derives::expand_derive_active_model_ex(&vis, &ident, &data, &attrs)
-        .unwrap_or_else(Error::into_compile_error)
-        .into()
+    .into()
 }
 
 /// The DerivePrimaryKey derive macro will implement [PrimaryKeyToColumn]
@@ -288,12 +284,12 @@ pub fn derive_active_model_ex(input: TokenStream) -> TokenStream {
 #[cfg(feature = "derive")]
 #[proc_macro_derive(DerivePrimaryKey, attributes(sea_orm))]
 pub fn derive_primary_key(input: TokenStream) -> TokenStream {
-    let DeriveInput { ident, data, .. } = parse_macro_input!(input);
-
-    match derives::expand_derive_primary_key(&ident, &data) {
-        Ok(ts) => ts.into(),
-        Err(e) => e.to_compile_error().into(),
+    let input = parse_macro_input!(input as DeriveInput);
+    match derives::DerivePrimaryKey::try_from(&input) {
+        Ok(primary_key) => primary_key.to_token_stream(),
+        Err(err) => err.to_compile_error(),
     }
+    .into()
 }
 
 /// The DeriveColumn derive macro will implement [ColumnTrait] for Columns.
@@ -314,12 +310,12 @@ pub fn derive_primary_key(input: TokenStream) -> TokenStream {
 #[cfg(feature = "derive")]
 #[proc_macro_derive(DeriveColumn, attributes(sea_orm))]
 pub fn derive_column(input: TokenStream) -> TokenStream {
-    let DeriveInput { ident, data, .. } = parse_macro_input!(input);
-
-    match derives::expand_derive_column(&ident, &data) {
-        Ok(ts) => ts.into(),
-        Err(e) => e.to_compile_error().into(),
+    let input = parse_macro_input!(input as DeriveInput);
+    match derives::DeriveColumn::try_from(&input) {
+        Ok(column) => column.to_token_stream(),
+        Err(err) => err.to_compile_error(),
     }
+    .into()
 }
 
 /// The DeriveModel derive macro will implement ModelTrait for Model,
@@ -390,13 +386,12 @@ pub fn derive_column(input: TokenStream) -> TokenStream {
 #[cfg(feature = "derive")]
 #[proc_macro_derive(DeriveModel, attributes(sea_orm))]
 pub fn derive_model(input: TokenStream) -> TokenStream {
-    let DeriveInput {
-        ident, data, attrs, ..
-    } = parse_macro_input!(input as DeriveInput);
-
-    derives::expand_derive_model(&ident, &data, &attrs)
-        .unwrap_or_else(Error::into_compile_error)
-        .into()
+    let input = parse_macro_input!(input as DeriveInput);
+    match derives::ModelSchema::try_from(&input) {
+        Ok(schema) => derives::DeriveModel(&schema).to_token_stream(),
+        Err(err) => err.to_compile_error(),
+    }
+    .into()
 }
 
 /// The DeriveActiveModel derive macro will implement ActiveModelTrait for ActiveModel
@@ -466,14 +461,23 @@ pub fn derive_model(input: TokenStream) -> TokenStream {
 #[cfg(feature = "derive")]
 #[proc_macro_derive(DeriveActiveModel, attributes(sea_orm))]
 pub fn derive_active_model(input: TokenStream) -> TokenStream {
-    let DeriveInput {
-        vis, ident, data, ..
-    } = parse_macro_input!(input);
-
-    match derives::expand_derive_active_model(&vis, &ident, &data) {
-        Ok(ts) => ts.into(),
-        Err(e) => e.to_compile_error().into(),
+    let input = parse_macro_input!(input as DeriveInput);
+    let schema = match derives::ModelSchema::try_from(&input) {
+        Ok(schema) => schema,
+        Err(error) => return error.into_compile_error().into(),
+    };
+    #[cfg(feature = "with-json")]
+    let serde_meta = match derives::SerdeMeta::new(&input) {
+        Ok(meta) => meta,
+        Err(error) => return error.into_compile_error().into(),
+    };
+    derives::DeriveActiveModel {
+        schema: &schema,
+        #[cfg(feature = "with-json")]
+        serde_meta: &serde_meta,
     }
+    .into_token_stream()
+    .into()
 }
 
 /// Derives `IntoActiveModel` for a struct with named fields.
@@ -534,9 +538,11 @@ pub fn derive_active_model(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(DeriveIntoActiveModel, attributes(sea_orm))]
 pub fn derive_into_active_model(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    derives::expand_into_active_model(input)
-        .unwrap_or_else(Error::into_compile_error)
-        .into()
+    match derives::DeriveIntoActiveModel::try_from(&input) {
+        Ok(model) => model.to_token_stream(),
+        Err(err) => err.to_compile_error(),
+    }
+    .into()
 }
 
 /// Models that a user can override
@@ -604,13 +610,8 @@ pub fn derive_into_active_model(input: TokenStream) -> TokenStream {
 /// ```
 #[cfg(feature = "derive")]
 #[proc_macro_derive(DeriveActiveModelBehavior)]
-pub fn derive_active_model_behavior(input: TokenStream) -> TokenStream {
-    let DeriveInput { ident, data, .. } = parse_macro_input!(input);
-
-    match derives::expand_derive_active_model_behavior(ident, data) {
-        Ok(ts) => ts.into(),
-        Err(e) => e.to_compile_error().into(),
-    }
+pub fn derive_active_model_behavior(_: TokenStream) -> TokenStream {
+    derives::DeriveActiveModelBehavior.to_token_stream().into()
 }
 
 /// A derive macro to implement `sea_orm::ActiveEnum` trait for enums.
@@ -662,24 +663,33 @@ pub fn derive_active_model_behavior(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(DeriveActiveEnum, attributes(sea_orm))]
 pub fn derive_active_enum(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-
-    match derives::expand_derive_active_enum(input) {
-        Ok(ts) => ts.into(),
-        Err(e) => e.to_compile_error().into(),
+    match derives::DeriveActiveEnum::try_from(&input) {
+        Ok(active_enum) => active_enum.to_token_stream(),
+        Err(err) => err.to_compile_error(),
     }
+    .into()
 }
 
-/// Convert a query result into the corresponding Model.
+/// Derives `FromQueryResult` for a struct with named fields.
+///
+/// By default, each field reads the column with the same name from the query result.
+/// Use field attributes to match the column names returned by your query.
 ///
 /// ### Attributes
 ///
-/// - `skip`: will not try to pull this field from the query result. And set it to the default value of the type.
-/// - `nested`: allows nesting models. can be any type that implements `FromQueryResult`. supports `nested(prefix = "...")` to set an explicit column prefix.
-/// - `alias` / `from_alias`: get the value from this column alias
+/// Choose at most one mapping per field. `alias` and `from_alias` are synonyms.
 ///
-/// ### Usage
+/// - `alias = "name"` or `from_alias = "name"` reads the column named `name`.
+/// - `skip` uses `Default::default()` for the field without reading a column.
+/// - `nested` reads a value of a type that implements `FromQueryResult` from the same row.
+///   The nested type inherits the current column prefix.
+/// - `nested(prefix = "reviewer_")` appends `reviewer_` to the current prefix before reading the nested fields.
+///   Specify `prefix` at most once per nested field.
 ///
-/// For more complete examples, please refer to https://github.com/SeaQL/sea-orm/blob/master/tests/from_query_result_tests.rs
+/// ### Reading a joined row
+///
+/// In this example, the query returns `id`, `name`, `bakery_id`, and `bakery_name`.
+/// The aliases on `CakeBakery` distinguish its columns from those of `Cake`.
 ///
 /// ```
 /// use sea_orm::{FromQueryResult, entity::prelude::*};
@@ -703,30 +713,39 @@ pub fn derive_active_enum(input: TokenStream) -> TokenStream {
 /// }
 /// ```
 ///
-/// You can compose this with regular Models, if there's no column collision:
+/// ### Reading two fields of the same type
 ///
-/// ```ignore
+/// Use distinct prefixes when the same nested type appears more than once.
+/// Here, `baker.id` reads `id` and `reviewer.id` reads `reviewer_id`.
+/// You can also use an entity's `Model` as the nested type.
+///
+/// ```
+/// use sea_orm::FromQueryResult;
+///
 /// #[derive(FromQueryResult)]
-/// struct CakePlain {
+/// struct Baker {
 ///     id: i32,
-///     name: String,
-///     price: Decimal,
+/// }
+///
+/// #[derive(FromQueryResult)]
+/// struct CakeReview {
 ///     #[sea_orm(nested)]
-///     baker: Option<cakes_bakers::Model>,
-///     // prefix is optional, useful when multiple fields share the same type
+///     baker: Baker,
 ///     #[sea_orm(nested(prefix = "reviewer_"))]
-///     reviewer: Option<cakes_bakers::Model>,
+///     reviewer: Baker,
 /// }
 /// ```
+///
+/// For more examples, see the [`FromQueryResult` integration tests](https://github.com/SeaQL/sea-orm/blob/master/tests/from_query_result_tests.rs).
 #[cfg(feature = "derive")]
 #[proc_macro_derive(FromQueryResult, attributes(sea_orm))]
 pub fn derive_from_query_result(input: TokenStream) -> TokenStream {
-    let derive_input = parse_macro_input!(input);
-
-    match derives::expand_derive_from_query_result(derive_input) {
-        Ok(token_stream) => token_stream.into(),
-        Err(e) => e.to_compile_error().into(),
+    let input = parse_macro_input!(input as DeriveInput);
+    match derives::DeriveFromQueryResult::try_from(&input) {
+        Ok(result) => result.to_token_stream(),
+        Err(err) => err.to_compile_error(),
     }
+    .into()
 }
 
 /// The DeriveRelation derive macro will implement RelationTrait for Relation.
@@ -757,9 +776,11 @@ pub fn derive_from_query_result(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(DeriveRelation, attributes(sea_orm))]
 pub fn derive_relation(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    derives::expand_derive_relation(input)
-        .unwrap_or_else(Error::into_compile_error)
-        .into()
+    match derives::DeriveRelation::try_from(&input) {
+        Ok(relation) => relation.to_token_stream(),
+        Err(err) => err.to_compile_error(),
+    }
+    .into()
 }
 
 /// The DeriveRelatedEntity derive macro will implement seaography::RelationBuilder for RelatedEntity enumeration.
@@ -792,10 +813,20 @@ pub fn derive_relation(input: TokenStream) -> TokenStream {
 #[cfg(feature = "derive")]
 #[proc_macro_derive(DeriveRelatedEntity, attributes(sea_orm))]
 pub fn derive_related_entity(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    derives::expand_derive_related_entity(input)
-        .unwrap_or_else(Error::into_compile_error)
+    #[cfg(feature = "seaography")]
+    {
+        let input = parse_macro_input!(input as DeriveInput);
+        match derives::DeriveRelatedEntity::try_from(&input) {
+            Ok(related_entity) => related_entity.to_token_stream(),
+            Err(err) => err.to_compile_error(),
+        }
         .into()
+    }
+    #[cfg(not(feature = "seaography"))]
+    {
+        let _ = input;
+        TokenStream::new()
+    }
 }
 
 /// The DeriveMigrationName derive macro will implement `sea_orm_migration::MigrationName` for a migration.
@@ -821,20 +852,18 @@ pub fn derive_related_entity(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(DeriveMigrationName)]
 pub fn derive_migration_name(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    derives::expand_derive_migration_name(input)
-        .unwrap_or_else(Error::into_compile_error)
+    derives::DeriveMigrationName(&input.ident)
+        .to_token_stream()
         .into()
 }
 
 #[cfg(feature = "derive")]
 #[proc_macro_derive(FromJsonQueryResult)]
 pub fn derive_from_json_query_result(input: TokenStream) -> TokenStream {
-    let DeriveInput { ident, .. } = parse_macro_input!(input);
-
-    match derives::expand_derive_from_json_query_result(ident) {
-        Ok(ts) => ts.into(),
-        Err(e) => e.to_compile_error().into(),
-    }
+    let input = parse_macro_input!(input as DeriveInput);
+    derives::DeriveFromJsonQueryResult(&input.ident)
+        .to_token_stream()
+        .into()
 }
 
 /// The DerivePartialModel derive macro will implement [`sea_orm::PartialModelTrait`] for simplify partial model queries.
@@ -1072,12 +1101,12 @@ pub fn derive_from_json_query_result(input: TokenStream) -> TokenStream {
 #[cfg(feature = "derive")]
 #[proc_macro_derive(DerivePartialModel, attributes(sea_orm))]
 pub fn derive_partial_model(input: TokenStream) -> TokenStream {
-    let derive_input = parse_macro_input!(input);
-
-    match derives::expand_derive_partial_model(derive_input) {
-        Ok(token_stream) => token_stream.into(),
-        Err(e) => e.to_compile_error().into(),
+    let input = parse_macro_input!(input as DeriveInput);
+    match derives::DerivePartialModel::try_from(&input) {
+        Ok(model) => model.to_token_stream(),
+        Err(err) => err.to_compile_error(),
     }
+    .into()
 }
 
 #[doc(hidden)]
@@ -1085,47 +1114,7 @@ pub fn derive_partial_model(input: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn test(_: TokenStream, input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as syn::ItemFn);
-
-    let ret = &input.sig.output;
-    let name = &input.sig.ident;
-    let body = &input.block;
-    let attrs = &input.attrs;
-
-    if cfg!(feature = "async") {
-        quote::quote! (
-            #[test]
-            #[cfg(any(
-                feature = "sqlx-mysql",
-                feature = "sqlx-sqlite",
-                feature = "sqlx-postgres",
-            ))]
-            #(#attrs)*
-            fn #name() #ret {
-                let _ = ::tracing_subscriber::fmt()
-                    .with_max_level(::tracing::Level::DEBUG)
-                    .with_test_writer()
-                    .try_init();
-                crate::block_on!(async { #body })
-            }
-        )
-        .into()
-    } else {
-        quote::quote! (
-            #[test]
-            #[cfg(any(
-                feature = "rusqlite",
-            ))]
-            #(#attrs)*
-            fn #name() #ret {
-                let _ = ::tracing_subscriber::fmt()
-                    .with_max_level(::tracing::Level::DEBUG)
-                    .with_test_writer()
-                    .try_init();
-                #body
-            }
-        )
-        .into()
-    }
+    test::TestFn(&input).to_token_stream().into()
 }
 
 /// Creates a new type that iterates of the variants of an enum.
@@ -1137,11 +1126,12 @@ pub fn test(_: TokenStream, input: TokenStream) -> TokenStream {
 #[cfg(feature = "strum")]
 #[proc_macro_derive(EnumIter, attributes(strum))]
 pub fn enum_iter(input: TokenStream) -> TokenStream {
-    let ast = parse_macro_input!(input as DeriveInput);
-
-    strum::enum_iter::enum_iter_inner(&ast)
-        .unwrap_or_else(Error::into_compile_error)
-        .into()
+    let input = parse_macro_input!(input as DeriveInput);
+    match strum::enum_iter::EnumIter::try_from(&input) {
+        Ok(iter) => iter.to_token_stream(),
+        Err(err) => err.to_compile_error(),
+    }
+    .into()
 }
 
 /// Implements traits for types that wrap a database value type.
@@ -1245,21 +1235,23 @@ pub fn enum_iter(input: TokenStream) -> TokenStream {
 #[cfg(feature = "derive")]
 #[proc_macro_derive(DeriveValueType, attributes(sea_orm))]
 pub fn derive_value_type(input: TokenStream) -> TokenStream {
-    let derive_input = parse_macro_input!(input as DeriveInput);
-    match derives::expand_derive_value_type(derive_input) {
-        Ok(token_stream) => token_stream.into(),
-        Err(e) => e.to_compile_error().into(),
+    let input = parse_macro_input!(input as DeriveInput);
+    match derives::DeriveValueType::try_from(&input) {
+        Ok(value_type) => value_type.to_token_stream(),
+        Err(err) => err.to_compile_error(),
     }
+    .into()
 }
 
 #[cfg(feature = "derive")]
 #[proc_macro_derive(DeriveDisplay, attributes(sea_orm))]
 pub fn derive_active_enum_display(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    match derives::expand_derive_active_enum_display(input) {
-        Ok(ts) => ts.into(),
-        Err(e) => e.to_compile_error().into(),
+    match derives::Display::try_from(&input) {
+        Ok(display) => display.to_token_stream(),
+        Err(err) => err.to_compile_error(),
     }
+    .into()
 }
 
 /// The DeriveIden derive macro will implement `sea_orm::Iden` for simplify Iden implementation.
@@ -1290,12 +1282,12 @@ pub fn derive_active_enum_display(input: TokenStream) -> TokenStream {
 #[cfg(feature = "derive")]
 #[proc_macro_derive(DeriveIden, attributes(sea_orm))]
 pub fn derive_iden(input: TokenStream) -> TokenStream {
-    let derive_input = parse_macro_input!(input as DeriveInput);
-
-    match derives::expand_derive_iden(derive_input) {
-        Ok(token_stream) => token_stream.into(),
-        Err(e) => e.to_compile_error().into(),
+    let input = parse_macro_input!(input as DeriveInput);
+    match derives::DeriveIden::try_from(&input) {
+        Ok(iden) => iden.to_token_stream(),
+        Err(err) => err.to_compile_error(),
     }
+    .into()
 }
 
 /// The DeriveArrowSchema derive macro generates an `arrow_schema()` method
@@ -1323,36 +1315,36 @@ pub fn derive_iden(input: TokenStream) -> TokenStream {
 #[cfg(feature = "derive")]
 #[proc_macro_derive(DeriveArrowSchema, attributes(sea_orm))]
 pub fn derive_arrow_schema(input: TokenStream) -> TokenStream {
-    let derive_input = parse_macro_input!(input as DeriveInput);
-
-    match derives::expand_derive_arrow_schema(
-        derive_input.ident,
-        derive_input.data,
-        derive_input.attrs,
-    ) {
-        Ok(token_stream) => token_stream.into(),
-        Err(e) => e.to_compile_error().into(),
+    let input = parse_macro_input!(input as DeriveInput);
+    if !cfg!(feature = "with-arrow") {
+        return TokenStream::new();
     }
+
+    match derives::DeriveArrowSchema::try_from(&input) {
+        Ok(schema) => schema.to_token_stream(),
+        Err(err) => err.to_compile_error(),
+    }
+    .into()
 }
 
 #[cfg(feature = "derive")]
 #[proc_macro_attribute]
 pub fn sea_orm_model(_attr: TokenStream, input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as syn::ItemStruct);
-
-    match derives::expand_sea_orm_model(input, false) {
-        Ok(token_stream) => token_stream.into(),
-        Err(e) => e.to_compile_error().into(),
+    match derives::expand_sea_orm_model(&input, false) {
+        Ok(tokens) => tokens,
+        Err(err) => err.into_compile_error(),
     }
+    .into()
 }
 
 #[cfg(feature = "derive")]
 #[proc_macro_attribute]
 pub fn sea_orm_compact_model(_attr: TokenStream, input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as syn::ItemStruct);
-
-    match derives::expand_sea_orm_model(input, true) {
-        Ok(token_stream) => token_stream.into(),
-        Err(e) => e.to_compile_error().into(),
+    match derives::expand_sea_orm_model(&input, true) {
+        Ok(tokens) => tokens,
+        Err(err) => err.into_compile_error(),
     }
+    .into()
 }
