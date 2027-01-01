@@ -566,7 +566,6 @@ where
     }
 }
 
-// AI-generated:
 /// Encode single-column keys as a JSON array for SQLite's `json_each`.
 /// NULL keys are left out, since they match no row.
 ///
