@@ -173,6 +173,7 @@ sea-orm-internal = []
 seaography = ["sea-orm-macros/seaography"]
 serde = ["dep:serde", "serde/derive", "uuid?/serde"]
 sqlite-no-row-value-before-3_15 = []
+sqlite-use-json-each-for-3_38 = ["with-json"]
 sqlite-use-returning-for-3_35 = []
 sqlx-all = ["sqlx-mysql", "sqlx-postgres", "sqlx-sqlite"]
 sqlx-dep = ["sqlx", "sqlx-core"]
@@ -203,6 +204,7 @@ tests-features = [
     "postgres-array",
     "rbac",
     "schema-sync",
+    "sqlite-use-json-each-for-3_38",
     "with-arrow",
     "with-bigdecimal",
     "with-jiff",

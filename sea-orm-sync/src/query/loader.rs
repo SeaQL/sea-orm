@@ -514,8 +514,67 @@ where
     if matches!(db_backend, DbBackend::Postgres) {
         prepare_condition_with_save_as::<Model>(table, from, to, keys)
     } else {
+        #[cfg(feature = "sqlite-use-json-each-for-3_38")]
+        if let (DbBackend::Sqlite, Identity::Unary(to_col)) = (db_backend, to) {
+            use sea_query::{Func, Query};
+
+            if let Some(array) = json_array(keys) {
+                // An `IN` list has no affinity, but a subquery keeps its column's.
+                // The unary `+` drops it: https://www.sqlite.org/datatype3.html#affinity_of_expressions
+                let values = Query::select()
+                    .expr(Expr::cust(r#"+"value""#))
+                    .from_function(Func::cust("json_each").arg(array), "json_each")
+                    .take();
+                return Ok(Expr::col(table_column(table, to_col))
+                    .in_subquery(values)
+                    .into());
+            }
+        }
         column_tuple_in_condition_by_qualifier(table, to, keys, db_backend)
     }
+}
+
+/// Encode single-column keys as a JSON array for SQLite's `json_each`.
+/// NULL keys are left out, since they match no row.
+///
+/// Returns `None` if a key wouldn't come back as the same SQLite value. Integers above
+/// `i64::MAX` become REAL, and strings can be cut at NUL.
+#[cfg(feature = "sqlite-use-json-each-for-3_38")]
+fn json_array(keys: &[ValueTuple]) -> Option<String> {
+    use itertools::Itertools;
+    use sea_query::{Value, sea_value_to_json_value};
+
+    // Check every key first, so that falling back to `IN` costs no hashing or encoding
+    let encodable = keys.iter().all(|key| match key {
+        ValueTuple::One(value) => match value {
+            Value::TinyInt(_)
+            | Value::SmallInt(_)
+            | Value::Int(_)
+            | Value::BigInt(_)
+            | Value::TinyUnsigned(_)
+            | Value::SmallUnsigned(_)
+            | Value::Unsigned(_) => true,
+            Value::BigUnsigned(Some(v)) => i64::try_from(*v).is_ok(),
+            Value::String(Some(v)) => !v.contains('\0'),
+            value => !value.is_some(),
+        },
+        _ => false,
+    });
+    if !encodable {
+        return None;
+    }
+
+    let array = keys
+        .iter()
+        .filter_map(|key| match key {
+            ValueTuple::One(value) if value.is_some() => Some(value),
+            _ => None,
+        })
+        .unique()
+        .map(sea_value_to_json_value)
+        .collect();
+
+    Some(serde_json::Value::Array(array).to_string())
 }
 
 struct DirectRelation {
@@ -2616,6 +2675,57 @@ mod tests {
             sql::<Model>(Column::Id, [PgVector::from(vec![1.0]).into()]),
             r#"("child"."key") IN (('[1]'))"#
         );
+    }
+
+    #[cfg(feature = "sqlite-use-json-each-for-3_38")]
+    #[test]
+    fn test_prepare_condition_sqlite() {
+        use super::prepare_condition;
+        use crate::{DbBackend, IntoIdentity, tests_cfg::cake};
+        use sea_query::{IntoIden, Query, SqliteQueryBuilder, Value, ValueTuple};
+
+        fn build(keys: impl IntoIterator<Item = Value>) -> (String, Vec<Value>) {
+            let keys: Vec<_> = keys.into_iter().map(ValueTuple::One).collect();
+            let condition = prepare_condition::<cake::Model>(
+                &"child".into_iden(),
+                &cake::Column::Id.into_identity(),
+                &"key".into_identity(),
+                &keys,
+                DbBackend::Sqlite,
+            )
+            .unwrap();
+            let (sql, values) = Query::select()
+                .cond_where(condition)
+                .build(SqliteQueryBuilder);
+            let sql = sql.strip_prefix(r#"SELECT  WHERE "#).unwrap().to_owned();
+            (sql, values.0)
+        }
+
+        // One bound value, however many keys there are
+        let json_each = r#""child"."key" IN (SELECT +"value" FROM json_each(?) AS "json_each")"#;
+        for (keys, array) in [
+            (
+                [Some(1), None, Some(2), Some(1)].map(Value::Int).to_vec(),
+                "[1,2]",
+            ),
+            (vec!["a".into(), "b\"".into()], r#"["a","b\""]"#),
+            (vec![(i64::MAX as u64).into()], "[9223372036854775807]"),
+            (vec![Value::Int(None)], "[]"),
+        ] {
+            assert_eq!(build(keys), (json_each.to_owned(), vec![array.into()]));
+        }
+
+        // One key that can't be encoded puts the whole load back on `IN`
+        for keys in [
+            [1.5.into(), 2.5.into()],
+            [1u64.into(), u64::MAX.into()],
+            ["a".into(), "a\0b".into()],
+        ] {
+            assert_eq!(
+                build(keys.clone()),
+                (r#""child"."key" IN (?, ?)"#.to_owned(), keys.to_vec())
+            );
+        }
     }
 
     #[test]
