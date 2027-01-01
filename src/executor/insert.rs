@@ -1,12 +1,12 @@
 use super::{returning_all, returning_all_columns, returning_one};
 use crate::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, Insert, InsertMany,
-    IntoActiveModel, Iterable, PrimaryKeyToColumn, PrimaryKeyTrait, TryFromU64, TryInsert,
-    error::*,
+    IntoActiveModel, Iterable, PrimaryKeyToColumn, PrimaryKeyTrait, QueryResult, TryFromU64,
+    TryInsert, error::*,
 };
 use futures_util::FutureExt;
 use futures_util::TryFutureExt;
-use sea_query::{FromValueTuple, Iden, InsertStatement, Query, ReturningClause, ValueTuple};
+use sea_query::{FromValueTuple, InsertStatement, Query, ReturningClause, ValueTuple};
 use std::{future::Future, marker::PhantomData};
 
 type PrimaryKey<A> = <<A as ActiveModelTrait>::Entity as EntityTrait>::PrimaryKey;
@@ -380,12 +380,7 @@ where
             if returning {
                 let mut rows = db.query_all(&self.query).await?;
                 let row = rows.pop().ok_or(DbErr::RecordNotInserted)?;
-                let cols = PrimaryKey::<A>::iter()
-                    .map(|col| col.to_string())
-                    .collect::<Vec<_>>();
-                let last_insert_id = row
-                    .try_get_many("", cols.as_ref())
-                    .map_err(|_| DbErr::UnpackInsertId)?;
+                let last_insert_id = decode_returning_pk::<A>(&row, &mut None)?;
                 Ok(InsertResult { last_insert_id })
             } else {
                 let res = db.execute(&self.query).await?;
@@ -482,15 +477,10 @@ where
             self.query.returning(returning_pk::<A>(db_backend));
             async move {
                 let rows = db.query_all(&self.query).await?;
-                let cols = PrimaryKey::<A>::iter()
-                    .map(|col| col.to_string())
-                    .collect::<Vec<_>>();
-                let mut keys = Vec::new();
+                let mut keys = Vec::with_capacity(rows.len());
+                let mut cols = None;
                 for row in rows {
-                    keys.push(
-                        row.try_get_many("", cols.as_ref())
-                            .map_err(|_| DbErr::UnpackInsertId)?,
-                    );
+                    keys.push(decode_returning_pk::<A>(&row, &mut cols)?);
                 }
                 Ok(keys)
             }
@@ -542,6 +532,34 @@ where
     }))
 }
 
+/// Decode the primary key returned by [`returning_pk`].
+///
+/// `sea_query::ReturningClause::Exprs` cannot emit `AS <alias>` clauses, so
+/// backends like SQLite name `select_as` expressions after the SQL expression
+/// (e.g. `CAST("id" AS INTEGER)`) rather than the column name. Decoding by
+/// column position matches the exact order emitted by [`returning_pk`], while
+/// `MockRow` and `ProxyRow` keep name-based lookup because both store columns
+/// in a `BTreeMap` (lexicographical order rather than `RETURNING` order).
+fn decode_returning_pk<A>(
+    row: &QueryResult,
+    cols: &mut Option<Vec<String>>,
+) -> Result<PrimaryKeyValue<A>, DbErr>
+where
+    A: ActiveModelTrait,
+{
+    if !row.preserves_column_order() {
+        use sea_query::Iden;
+
+        let cols = cols
+            .get_or_insert_with(|| PrimaryKey::<A>::iter().map(|col| col.to_string()).collect());
+        return row
+            .try_get_many("", cols.as_ref())
+            .map_err(|_| DbErr::UnpackInsertId);
+    }
+    row.try_get_many_by_index()
+        .map_err(|_| DbErr::UnpackInsertId)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{
@@ -581,5 +599,82 @@ mod tests {
                 "Failed to find inserted item".to_owned()
             ))
         );
+    }
+
+    #[cfg(all(
+        feature = "sqlx-sqlite",
+        feature = "sqlite-use-returning-for-3_35",
+        feature = "runtime-tokio"
+    ))]
+    #[tokio::test]
+    async fn returning_pk_with_select_as_sqlite() -> Result<(), DbErr> {
+        use crate::query::insert::tests::post;
+        use crate::{ConnectionTrait, Database, DbBackend, Schema, Set};
+
+        let db = Database::connect("sqlite::memory:").await?;
+        let schema = Schema::new(DbBackend::Sqlite);
+        db.execute(&schema.create_table_from_entity(post::Entity))
+            .await?;
+
+        let inserted = post::Entity::insert(post::ActiveModel {
+            id_primary: Set(1),
+            id_secondary: Set(1001),
+            title: Set("alpha".to_owned()),
+            text: Set("body-1".to_owned()),
+        })
+        .exec(&db)
+        .await?;
+        assert_eq!(inserted.last_insert_id, (1, 1001));
+
+        let keys = post::Entity::insert_many([post::ActiveModel {
+            id_primary: Set(2),
+            id_secondary: Set(1002),
+            title: Set("beta".to_owned()),
+            text: Set("body-2".to_owned()),
+        }])
+        .exec_with_returning_keys(&db)
+        .await?;
+        assert_eq!(keys, vec![(2, 1002)]);
+
+        Ok(())
+    }
+
+    #[cfg(feature = "proxy")]
+    #[test]
+    fn decode_returning_pk_proxy_row_preserves_composite_pk_order() -> Result<(), DbErr> {
+        use std::collections::BTreeMap;
+
+        use super::decode_returning_pk;
+        use crate::{ProxyRow, QueryResult};
+
+        mod membership {
+            use crate as sea_orm;
+            use crate::entity::prelude::*;
+
+            #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+            #[sea_orm(table_name = "memberships")]
+            pub struct Model {
+                #[sea_orm(primary_key, auto_increment = false)]
+                pub user_id: i32,
+                #[sea_orm(primary_key, auto_increment = false)]
+                pub group_id: i32,
+            }
+
+            #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+            pub enum Relation {}
+
+            impl ActiveModelBehavior for ActiveModel {}
+        }
+
+        // BTreeMap orders "group_id" before "user_id", opposite of PrimaryKey order.
+        let row = QueryResult::from(ProxyRow::from(BTreeMap::from([
+            ("user_id".to_owned(), 10.into()),
+            ("group_id".to_owned(), 20.into()),
+        ])));
+
+        let pk = decode_returning_pk::<membership::ActiveModel>(&row, &mut None)?;
+        assert_eq!(pk, (10, 20));
+
+        Ok(())
     }
 }

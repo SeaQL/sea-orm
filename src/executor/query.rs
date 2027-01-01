@@ -338,6 +338,22 @@ impl QueryResult {
         }
     }
 
+    /// Whether this row preserves the SQL projection column order rather than
+    /// storing columns in a `BTreeMap` keyed by name (`MockRow`, `ProxyRow`).
+    pub(crate) fn preserves_column_order(&self) -> bool {
+        #[cfg(feature = "mock")]
+        let is_mock = self.try_as_mock_row().is_some();
+        #[cfg(not(feature = "mock"))]
+        let is_mock = false;
+
+        #[cfg(feature = "proxy")]
+        let is_proxy = self.try_as_proxy_row().is_some();
+        #[cfg(not(feature = "proxy"))]
+        let is_proxy = false;
+
+        !(is_mock || is_proxy)
+    }
+
     #[doc(hidden)]
     #[cfg(feature = "sqlx-postgres")]
     pub fn try_get_from_sqlx_postgres_optional<T, I>(

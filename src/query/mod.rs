@@ -23,7 +23,7 @@ pub(crate) mod combine;
 mod debug;
 mod delete;
 mod helper;
-mod insert;
+pub(crate) mod insert;
 mod join;
 #[cfg(feature = "with-json")]
 mod json;
