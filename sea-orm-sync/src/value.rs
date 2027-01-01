@@ -75,6 +75,10 @@ pub use with_time::*;
 mod with_jiff;
 #[cfg(feature = "with-jiff")]
 pub use with_jiff::*;
+#[cfg(feature = "with-jiff-1")]
+mod with_jiff_1;
+#[cfg(feature = "with-jiff-1")]
+pub use with_jiff_1::*;
 
 #[cfg(feature = "with-uuid")]
 mod text_uuid;

@@ -104,6 +104,23 @@ pub use jiff::civil::Time as JiffTime;
 #[cfg(feature = "with-jiff")]
 pub use crate::value::{JiffUnixTimestamp, JiffUnixTimestampMillis};
 
+// AI-generated:
+// jiff 1.x types get their own names, so `with-jiff` and `with-jiff-1` can be enabled together.
+#[cfg(feature = "with-jiff-1")]
+pub use jiff_1::Timestamp as Jiff1Timestamp;
+
+#[cfg(feature = "with-jiff-1")]
+pub use jiff_1::civil::Date as Jiff1Date;
+
+#[cfg(feature = "with-jiff-1")]
+pub use jiff_1::civil::DateTime as Jiff1DateTime;
+
+#[cfg(feature = "with-jiff-1")]
+pub use jiff_1::civil::Time as Jiff1Time;
+
+#[cfg(feature = "with-jiff-1")]
+pub use crate::value::{Jiff1UnixTimestamp, Jiff1UnixTimestampMillis};
+
 #[cfg(feature = "with-rust_decimal")]
 pub use rust_decimal::Decimal;
 

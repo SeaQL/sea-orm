@@ -51,6 +51,10 @@ jiff = { version = "0.2.15", default-features = false, optional = true, features
     "std",
     "perf-inline",
 ] }
+jiff-1 = { package = "jiff", version = "1.0.0", default-features = false, optional = true, features = [
+    "std",
+    "perf-inline",
+] }
 jiff-sqlx = { version = "0.2.2", default-features = false, optional = true }
 log = { version = "0.4", default-features = false }
 mac_address = { version = "1.1", default-features = false, optional = true }
@@ -103,6 +107,7 @@ sea-orm-sync = { path = ".", features = [
     "postgres-array",
     "tests-cfg",
     "with-jiff",
+    "with-jiff-1",
 ] }
 time = { version = "0.3.36", features = ["macros"] }
 tracing-subscriber = { version = "0.3.17", features = ["env-filter"] }
@@ -188,6 +193,11 @@ with-jiff = [
     "jiff-sqlx",
     "sea-query/with-jiff",
     "sea-query-rusqlite?/with-jiff",
+]
+with-jiff-1 = [
+    "jiff-1",
+    "sea-query/with-jiff-1",
+    "sea-query-rusqlite?/with-jiff-1",
 ]
 with-json = [
     "dep:serde",

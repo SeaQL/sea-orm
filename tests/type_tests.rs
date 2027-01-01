@@ -72,6 +72,10 @@ fn main() {
     it_impl_traits!(jiff::civil::Time);
     it_impl_traits!(jiff::civil::DateTime);
     it_impl_traits!(jiff::Timestamp);
+    it_impl_traits!(jiff_1::civil::Date);
+    it_impl_traits!(jiff_1::civil::Time);
+    it_impl_traits!(jiff_1::civil::DateTime);
+    it_impl_traits!(jiff_1::Timestamp);
     it_impl_traits!(rust_decimal::Decimal);
     it_impl_traits!(uuid::Uuid);
     #[cfg(feature = "with-ipnetwork")]
