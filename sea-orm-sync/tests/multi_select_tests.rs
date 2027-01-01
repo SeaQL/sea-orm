@@ -5,8 +5,14 @@ mod common {
     pub mod runtime;
     pub mod setup;
     pub use setup::TestContext;
+    #[cfg(feature = "schema-sync")]
+    pub mod migrate;
+    #[cfg(feature = "schema-sync")]
+    pub use migrate::Migrate;
 }
 
+#[cfg(feature = "schema-sync")]
+use crate::common::Migrate;
 use crate::common::TestContext;
 use sea_orm::{
     Database, DbConn, DbErr,
@@ -514,7 +520,7 @@ fn test_composite_foreign_key() -> Result<(), DbErr> {
             db.get_schema_builder()
                 .register(composite_a::Entity)
                 .register(composite_b_without_index::Entity)
-                .sync(db)?;
+                .migrate(db)?;
         }
 
         // this creates the full 2nd table
@@ -522,14 +528,14 @@ fn test_composite_foreign_key() -> Result<(), DbErr> {
             .register(composite_a::Entity)
             .register(composite_b::Entity)
             .register(composite_c::Entity)
-            .sync(db)?;
+            .migrate(db)?;
 
         // sync again just to be sure
         db.get_schema_builder()
             .register(composite_a::Entity)
             .register(composite_b::Entity)
             .register(composite_c::Entity)
-            .sync(db)?;
+            .migrate(db)?;
 
         #[cfg(feature = "sqlx-postgres")]
         {

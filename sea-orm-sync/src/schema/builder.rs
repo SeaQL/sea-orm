@@ -1,30 +1,38 @@
 use super::{
-    Schema, TopologicalSort,
-    entity::{create_index_from_entity, create_table_index_from_entity, index_table_ref},
+    Schema, TableId, TopologicalSort,
+    entity::{create_index_from_entity, create_table_index_from_entity},
 };
 use crate::{ConnectionTrait, DbBackend, DbErr, EntityTrait, Statement};
 use sea_query::{
-    Expr, ExprTrait, ForeignKeyCreateStatement, Index, IndexCreateStatement, IntoIden,
-    TableAlterStatement, TableCreateStatement, TableName, TableRef,
-    extension::postgres::TypeCreateStatement,
+    IndexCreateStatement, TableCreateStatement, extension::postgres::TypeCreateStatement,
 };
 
 /// A schema builder that can take a registry of Entities and synchronize it with database.
 pub struct SchemaBuilder {
     helper: Schema,
     entities: Vec<EntitySchemaInfo>,
+    #[cfg(feature = "schema-sync")]
+    excluded_tables: Vec<String>,
+    #[cfg(feature = "schema-sync")]
+    excluded_schemas: Vec<String>,
+    #[cfg(feature = "schema-sync")]
+    excluded_indexes: Vec<String>,
 }
 
 /// Schema info for Entity. Can be used to re-create schema in database.
 pub struct EntitySchemaInfo {
     table: TableCreateStatement,
     enums: Vec<TypeCreateStatement>,
+    /// Column-level.
     indexes: Vec<IndexCreateStatement>,
     /// See [`EntityName::table_indexes`](crate::EntityName::table_indexes).
     table_indexes: Vec<IndexCreateStatement>,
     /// The schema name from the entity definition (e.g., `#[sea_orm(schema_name = "sys")]`).
     /// `None` means the entity uses the database's current/default schema.
     schema_name: Option<String>,
+    /// Postgres enum types used by columns: (name, variants).
+    #[cfg(feature = "schema-sync")]
+    enum_defs: Vec<(String, Vec<String>)>,
 }
 
 impl std::fmt::Debug for SchemaBuilder {
@@ -48,20 +56,18 @@ impl std::fmt::Debug for EntitySchemaInfo {
     }
 }
 
-fn get_table_name(table_ref: Option<&TableRef>) -> &TableName {
-    match table_ref {
-        Some(TableRef::Table(table_name, _)) => table_name,
-        None => panic!("Expect TableCreateStatement is properly built"),
-        _ => unreachable!("Unexpected {table_ref:?}"),
-    }
-}
-
 impl SchemaBuilder {
     /// Creates a new schema builder
     pub fn new(schema: Schema) -> Self {
         Self {
             helper: schema,
             entities: Default::default(),
+            #[cfg(feature = "schema-sync")]
+            excluded_tables: Default::default(),
+            #[cfg(feature = "schema-sync")]
+            excluded_schemas: Default::default(),
+            #[cfg(feature = "schema-sync")]
+            excluded_indexes: Default::default(),
         }
     }
 
@@ -88,223 +94,112 @@ impl SchemaBuilder {
         self.entities.push(entity);
     }
 
-    /// Synchronize the schema with the database: creates any missing tables, columns,
-    /// unique keys, and foreign keys.
+    /// Exclude tables from scanning.
     ///
-    /// Non-destructive by design. Sync only adds — it never drops or alters existing tables
-    /// or columns. If a column already exists but its type or constraints differ from the
-    /// entity, sync leaves it untouched and logs a warning; apply such changes with a
-    /// migration. Destructive operations (ALTER / DROP) are intentionally out of scope and
-    /// would be a separate, explicitly-named API.
-    ///
-    /// Unstable: schema sync is experimental and exempt from semver — its behaviour and
-    /// signature may change in a minor (2.x) release.
+    /// They are never show as orphans and are never diffed for column/FK changes
+    /// !!! Enums are known only through scanned columns: one used only by excluded
+    /// table looks unused will be dropped.
     #[cfg(feature = "schema-sync")]
     #[cfg_attr(docsrs, doc(cfg(feature = "schema-sync")))]
-    pub fn sync<C>(self, db: &C) -> Result<(), DbErr>
-    where
-        C: ConnectionTrait + sea_schema::Connection,
-    {
-        let existing = match db.get_database_backend() {
-            #[cfg(feature = "sqlx-mysql")]
-            DbBackend::MySql => {
-                use sea_schema::{mysql::discovery::SchemaDiscovery, probe::SchemaProbe};
+    pub fn exclude(mut self, table: impl Into<String>) -> Self {
+        self.excluded_tables.push(table.into());
+        self
+    }
 
-                let current_schema: String = db
-                    .query_one(
-                        sea_query::SelectStatement::new()
-                            .expr(sea_schema::mysql::MySql::get_current_schema()),
-                    )?
-                    .ok_or_else(|| DbErr::RecordNotFound("Can't get current schema".into()))?
-                    .try_get_by_index(0)?;
+    /// Exclude a PostgreSQL schema from discovery.
+    ///
+    /// When scanning, every non-system schema in the database
+    /// is scanned for orphaned tables.
+    /// Use this to protect schemas that belong to other applications/tenants
+    /// sharing the same database from being scanned at all.
+    #[cfg(all(feature = "schema-sync", feature = "sqlx-postgres"))]
+    #[cfg_attr(
+        docsrs,
+        doc(cfg(all(feature = "schema-sync", feature = "sqlx-postgres")))
+    )]
+    pub fn exclude_schema(mut self, schema: impl Into<String>) -> Self {
+        self.excluded_schemas.push(schema.into());
+        self
+    }
 
-                // Collect all unique schemas that registered entities belong to
-                let mut target_schemas = std::collections::BTreeSet::new();
-                for entity in &self.entities {
-                    let schema = entity.schema_name.as_deref().unwrap_or(&current_schema);
-                    target_schemas.insert(schema.to_string());
-                }
+    /// Exclude indexes by name, in every table: never created nor dropped.
+    ///
+    /// Use for hand-written indexes entities can't declare, e.g. on expressions.
+    #[cfg(feature = "schema-sync")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "schema-sync")))]
+    pub fn exclude_index(mut self, index: impl Into<String>) -> Self {
+        self.excluded_indexes.push(index.into());
+        self
+    }
 
-                let mut tables_by_schema = std::collections::HashMap::new();
-                for schema_name in &target_schemas {
-                    let schema_discovery = SchemaDiscovery::new_no_exec(schema_name);
-                    let schema = schema_discovery
-                        .discover_with(db)
-                        .map_err(|err| DbErr::Query(crate::RuntimeErr::SqlxError(err.into())))?;
+    #[cfg(feature = "schema-sync")]
+    pub(crate) fn backend(&self) -> DbBackend {
+        self.helper.backend
+    }
 
-                    tables_by_schema.insert(
-                        schema_name.clone(),
-                        schema
-                            .tables
-                            .iter()
-                            .map(|table| ExistingTable {
-                                stmt: table.write(),
-                                // MySQL has no partial indexes
-                                partial_indexes: Default::default(),
-                            })
-                            .collect(),
-                    );
-                }
+    #[cfg(feature = "schema-sync")]
+    pub(crate) fn entities(&self) -> &[EntitySchemaInfo] {
+        &self.entities
+    }
 
-                DiscoveredSchema {
-                    current_schema,
-                    tables_by_schema,
-                    enums_by_schema: Default::default(),
-                }
-            }
-            #[cfg(feature = "sqlx-postgres")]
-            DbBackend::Postgres => {
-                use sea_schema::{postgres::discovery::SchemaDiscovery, probe::SchemaProbe};
+    /// Exclusions for [`scan_database`](crate::schema::scan_database).
+    #[cfg(feature = "schema-sync")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "schema-sync")))]
+    pub fn scan_options(&self) -> super::ScanOptions {
+        super::ScanOptions {
+            excluded_tables: self.excluded_tables.iter().map(TableId::new).collect(),
+            excluded_namespaces: self.excluded_schemas.clone(),
+            excluded_indexes: self.excluded_indexes.clone(),
+        }
+    }
 
-                let current_schema: String = db
-                    .query_one(
-                        sea_query::SelectStatement::new()
-                            .expr(sea_schema::postgres::Postgres::get_current_schema()),
-                    )?
-                    .ok_or_else(|| DbErr::RecordNotFound("Can't get current schema".into()))?
-                    .try_get_by_index(0)?;
+    /// Distinct, sorted `schema_name`s referenced by registered entities.
+    fn distinct_schema_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self
+            .entities
+            .iter()
+            .filter_map(|e| e.schema_name.as_deref())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
 
-                // Collect all unique schemas that registered entities belong to
-                let mut target_schemas = std::collections::BTreeSet::new();
-                for entity in &self.entities {
-                    let schema = entity.schema_name.as_deref().unwrap_or(&current_schema);
-                    target_schemas.insert(schema.to_string());
-                }
+    /// Returns the SQL DDL statements for all registered entities.
+    /// Tables are ordered topologically (parents before children).
+    pub fn schema_statements(&self) -> Vec<Statement> {
+        let backend = self.helper.backend;
+        let mut stmts: Vec<Statement> = Vec::new();
 
-                let mut tables_by_schema = std::collections::HashMap::new();
-                let mut enums_by_schema = std::collections::HashMap::new();
-                for schema_name in &target_schemas {
-                    let schema_discovery = SchemaDiscovery::new_no_exec(schema_name);
-                    let schema = schema_discovery
-                        .discover_with(db)
-                        .map_err(|err| DbErr::Query(crate::RuntimeErr::SqlxError(err.into())))?;
-
-                    tables_by_schema.insert(
-                        schema_name.clone(),
-                        schema
-                            .tables
-                            .iter()
-                            .map(|table| ExistingTable {
-                                stmt: table.write(),
-                                partial_indexes: table
-                                    .unique_constraints
-                                    .iter()
-                                    .filter(|index| index.is_partial)
-                                    .map(|index| index.name.clone())
-                                    .collect(),
-                            })
-                            .collect(),
-                    );
-                    enums_by_schema.insert(
-                        schema_name.clone(),
-                        schema.enums.iter().map(|def| def.write()).collect(),
-                    );
-                }
-
-                DiscoveredSchema {
-                    current_schema,
-                    tables_by_schema,
-                    enums_by_schema,
-                }
-            }
-            #[cfg(feature = "sqlx-sqlite")]
-            DbBackend::Sqlite => {
-                use sea_schema::sqlite::{SqliteDiscoveryError, discovery::SchemaDiscovery};
-                let schema = SchemaDiscovery::discover_with(db)
-                    .map_err(|err| {
-                        DbErr::Query(match err {
-                            SqliteDiscoveryError::SqlxError(err) => {
-                                crate::RuntimeErr::SqlxError(err.into())
-                            }
-                            _ => crate::RuntimeErr::Internal(format!("{err:?}")),
-                        })
-                    })?
-                    .merge_indexes_into_table();
-                let mut tables_by_schema = std::collections::HashMap::new();
-                tables_by_schema.insert(
-                    String::new(),
-                    schema
-                        .tables
-                        .iter()
-                        .map(|table| ExistingTable {
-                            stmt: table.write(),
-                            partial_indexes: table
-                                .constraints
-                                .iter()
-                                .filter(|index| index.partial != 0)
-                                .map(|index| index.index_name.clone())
-                                .collect(),
-                        })
-                        .collect(),
-                );
-                DiscoveredSchema {
-                    current_schema: String::new(),
-                    tables_by_schema,
-                    enums_by_schema: Default::default(),
-                }
-            }
-            #[cfg(feature = "rusqlite")]
-            DbBackend::Sqlite => {
-                use sea_schema::sqlite::{SqliteDiscoveryError, discovery::SchemaDiscovery};
-                let schema = SchemaDiscovery::discover_with(db)
-                    .map_err(|err| {
-                        DbErr::Query(match err {
-                            SqliteDiscoveryError::RusqliteError(err) => {
-                                crate::RuntimeErr::Rusqlite(err.into())
-                            }
-                            _ => crate::RuntimeErr::Internal(format!("{err:?}")),
-                        })
-                    })?
-                    .merge_indexes_into_table();
-                let mut tables_by_schema = std::collections::HashMap::new();
-                tables_by_schema.insert(
-                    String::new(),
-                    schema
-                        .tables
-                        .iter()
-                        .map(|table| ExistingTable {
-                            stmt: table.write(),
-                            partial_indexes: table
-                                .constraints
-                                .iter()
-                                .filter(|index| index.partial != 0)
-                                .map(|index| index.index_name.clone())
-                                .collect(),
-                        })
-                        .collect(),
-                );
-                DiscoveredSchema {
-                    current_schema: String::new(),
-                    tables_by_schema,
-                    enums_by_schema: Default::default(),
-                }
-            }
-            #[cfg(not(all(
-                feature = "sqlx-mysql",
-                feature = "sqlx-postgres",
-                any(feature = "sqlx-sqlite", feature = "rusqlite")
-            )))]
-            other => {
-                return Err(DbErr::BackendNotSupported {
-                    db: other.as_str(),
-                    ctx: "SchemaBuilder::sync",
-                });
-            }
-        };
-
-        let mut created_enums: Vec<Statement> = Default::default();
-
-        for table_name in self.sorted_tables() {
-            if let Some(entity) = {
-                self.entities.iter().find(move |entity| {
-                    &table_name == get_table_name(entity.table.get_table_name())
-                })
-            } {
-                entity.sync(db, &existing, &mut created_enums)?;
+        // Create schemas for postgres
+        if backend == DbBackend::Postgres {
+            for schema in self.distinct_schema_names() {
+                stmts.push(create_schema_stmt(backend, schema));
             }
         }
-
-        Ok(())
+        let table_refs: Vec<&TableCreateStatement> =
+            self.entities.iter().map(|e| &e.table).collect();
+        let entities_by_table: std::collections::HashMap<TableId, &EntitySchemaInfo> = self
+            .entities
+            .iter()
+            .map(|e| (table_id(&e.table), e))
+            .collect();
+        for table in sorted_tables(&table_refs, TableSortOrder::ParentsFirst) {
+            if let Some(entity) = entities_by_table.get(&table_id(table)) {
+                for stmt in &entity.enums {
+                    // Shared enum: create once, as `apply` does
+                    let stmt = backend.build(stmt);
+                    if !stmts.contains(&stmt) {
+                        stmts.push(stmt);
+                    }
+                }
+                stmts.push(backend.build(&entity.table));
+                for stmt in entity.all_indexes() {
+                    stmts.push(backend.build(stmt));
+                }
+            }
+        }
+        stmts
     }
 
     /// Create all registered tables, columns, unique keys, and foreign keys.
@@ -313,12 +208,21 @@ impl SchemaBuilder {
     pub fn apply<C: ConnectionTrait>(self, db: &C) -> Result<(), DbErr> {
         let mut created_enums: Vec<Statement> = Default::default();
 
-        for table_name in self.sorted_tables() {
-            if let Some(entity) = {
-                self.entities.iter().find(move |entity| {
-                    &table_name == get_table_name(entity.table.get_table_name())
-                })
-            } {
+        if self.helper.backend == DbBackend::Postgres {
+            for schema in self.distinct_schema_names() {
+                db.execute_raw(create_schema_stmt(self.helper.backend, schema))?;
+            }
+        }
+
+        let table_refs: Vec<&TableCreateStatement> =
+            self.entities.iter().map(|entity| &entity.table).collect();
+        let entities_by_table: std::collections::HashMap<TableId, &EntitySchemaInfo> = self
+            .entities
+            .iter()
+            .map(|entity| (table_id(&entity.table), entity))
+            .collect();
+        for table in sorted_tables(&table_refs, TableSortOrder::ParentsFirst) {
+            if let Some(entity) = entities_by_table.get(&table_id(table)) {
                 entity.apply(db, &mut created_enums)?;
             }
         }
@@ -326,128 +230,14 @@ impl SchemaBuilder {
         Ok(())
     }
 
-    // Regression guard for #3100: `sync()` must return a `Send` future, otherwise it
-    // cannot be used from `tokio::spawn` / most async runtimes. Compiled (never called)
-    // whenever `schema-sync` + a backend is on, so a future dep bump that reintroduces a
-    // `!Send` value across an await fails the build here.
+    // Regression guard for #3100: scanning must return a `Send` future, otherwise it
+    // cannot be used from `tokio::spawn` / most async runtimes.
     #[allow(dead_code)]
     #[cfg(all(feature = "schema-sync", feature = "sqlx-sqlite"))]
-    fn _assert_sync_future_is_send(self, db: &crate::DatabaseConnection) {
+    fn _assert_scan_future_is_send(&self, db: &crate::DatabaseConnection) {
         fn assert_send<T: Send>(_: &T) {}
-        assert_send(&self.sync(db));
-    }
-
-    fn sorted_tables(&self) -> Vec<TableName> {
-        let mut sorter = TopologicalSort::<TableName>::new();
-
-        for entity in self.entities.iter() {
-            let table_name = get_table_name(entity.table.get_table_name());
-            sorter.insert(table_name.clone());
-        }
-        for entity in self.entities.iter() {
-            let self_table = get_table_name(entity.table.get_table_name());
-            for fk in entity.table.get_foreign_key_create_stmts().iter() {
-                let fk = fk.get_foreign_key();
-                let ref_table = get_table_name(fk.get_ref_table());
-                if self_table != ref_table {
-                    // self cycle is okay
-                    sorter.add_dependency(ref_table.clone(), self_table.clone());
-                }
-            }
-        }
-        let mut sorted = Vec::new();
-        while let Some(i) = sorter.pop() {
-            sorted.push(i);
-        }
-        if sorted.len() != self.entities.len() {
-            // push leftover tables
-            for entity in self.entities.iter() {
-                let table_name = get_table_name(entity.table.get_table_name());
-                if !sorted.contains(table_name) {
-                    sorted.push(table_name.clone());
-                }
-            }
-        }
-
-        sorted
-    }
-}
-
-struct ExistingTable {
-    stmt: TableCreateStatement,
-    /// Names of the partial indexes, which `stmt` does not tell apart from the others.
-    partial_indexes: std::collections::HashSet<String>,
-}
-
-impl ExistingTable {
-    /// Whether the index covers only the rows matching its `WHERE` clause. Such an index
-    /// cannot stand in for one declared on a column, even if it is on the same column.
-    fn is_partial(&self, index: &IndexCreateStatement) -> bool {
-        index
-            .get_index_spec()
-            .get_name()
-            .is_some_and(|name| self.partial_indexes.contains(name))
-    }
-}
-
-struct DeclaredIndex {
-    stmt: IndexCreateStatement,
-    /// Table-level indexes are matched by name, column-level ones by columns.
-    by_name: bool,
-}
-
-impl DeclaredIndex {
-    fn matches(&self, table: &ExistingTable, index: &IndexCreateStatement) -> bool {
-        let (existing, declared) = (index.get_index_spec(), self.stmt.get_index_spec());
-        if self.by_name {
-            existing.get_name().is_some() && existing.get_name() == declared.get_name()
-        } else {
-            !table.is_partial(index)
-                && index.is_unique_key() == self.stmt.is_unique_key()
-                && existing.get_column_names() == declared.get_column_names()
-        }
-    }
-}
-
-struct DiscoveredSchema {
-    /// The current/default schema of the database connection (e.g., "public" for Postgres).
-    current_schema: String,
-    /// Tables discovered from the database, grouped by schema name.
-    tables_by_schema: std::collections::HashMap<String, Vec<ExistingTable>>,
-    /// Enums discovered from the database, grouped by schema name.
-    enums_by_schema: std::collections::HashMap<String, Vec<TypeCreateStatement>>,
-}
-
-impl DiscoveredSchema {
-    /// Find an existing table in the discovered schema that matches the given entity.
-    ///
-    /// `entity_schema` is the entity's explicit schema_name (from `#[sea_orm(schema_name = "...")]`).
-    /// If `None`, the entity uses the database's current/default schema.
-    ///
-    /// The comparison uses bare table names (without schema qualifiers) because
-    /// `sea-schema` discovery results do not include schema information in the
-    /// `TableCreateStatement`.
-    fn find_table(
-        &self,
-        entity_schema: Option<&str>,
-        entity_table_name: &TableName,
-    ) -> Option<&ExistingTable> {
-        let schema = entity_schema.unwrap_or(&self.current_schema);
-        let schema_tables = self.tables_by_schema.get(schema)?;
-        // Strip schema from entity table name for comparison, because discovered
-        // tables from sea-schema do not carry schema qualifiers.
-        let bare_entity_name = TableName(None, entity_table_name.1.clone());
-        schema_tables
-            .iter()
-            .find(|tbl| get_table_name(tbl.stmt.get_table_name()) == &bare_entity_name)
-    }
-
-    fn find_enums(&self, entity_schema: Option<&str>) -> &[TypeCreateStatement] {
-        let schema = entity_schema.unwrap_or(&self.current_schema);
-        self.enums_by_schema
-            .get(schema)
-            .map(|v| v.as_slice())
-            .unwrap_or(&[])
+        let entities = super::scan_entities(self, None);
+        assert_send(&super::scan_database(db, &entities, &self.scan_options()));
     }
 }
 
@@ -460,7 +250,36 @@ impl EntitySchemaInfo {
             indexes: create_index_from_entity(entity, helper.backend),
             table_indexes: create_table_index_from_entity(entity, helper.backend),
             schema_name: entity.schema_name().map(|s| s.to_string()),
+            #[cfg(feature = "schema-sync")]
+            enum_defs: super::entity::enum_defs_from_entity(entity, helper.backend),
         }
+    }
+
+    /// Postgres enum types used by columns: (name, variants).
+    #[cfg(feature = "schema-sync")]
+    pub(crate) fn enum_defs(&self) -> &[(String, Vec<String>)] {
+        &self.enum_defs
+    }
+
+    /// Returns a reference to the table create statement.
+    #[cfg(feature = "schema-sync")]
+    pub(crate) fn table(&self) -> &TableCreateStatement {
+        &self.table
+    }
+
+    /// Returns a reference to the column-level index create statements.
+    #[cfg(feature = "schema-sync")]
+    pub(crate) fn indexes(&self) -> &[IndexCreateStatement] {
+        &self.indexes
+    }
+
+    #[cfg(feature = "schema-sync")]
+    pub(crate) fn table_indexes(&self) -> &[IndexCreateStatement] {
+        &self.table_indexes
+    }
+
+    fn all_indexes(&self) -> impl Iterator<Item = &IndexCreateStatement> {
+        self.indexes.iter().chain(&self.table_indexes)
     }
 
     fn apply<C: ConnectionTrait>(
@@ -476,228 +295,8 @@ impl EntitySchemaInfo {
             }
         }
         db.execute(&self.table)?;
-        for stmt in self.indexes.iter().chain(self.table_indexes.iter()) {
+        for stmt in self.all_indexes() {
             db.execute(stmt)?;
-        }
-        Ok(())
-    }
-
-    // better to always compile this function
-    #[allow(dead_code)]
-    fn sync<C: ConnectionTrait>(
-        &self,
-        db: &C,
-        existing: &DiscoveredSchema,
-        created_enums: &mut Vec<Statement>,
-    ) -> Result<(), DbErr> {
-        let db_backend = db.get_database_backend();
-
-        // create enum before creating table
-        let existing_enums = existing.find_enums(self.schema_name.as_deref());
-        for stmt in self.enums.iter() {
-            let mut has_enum = false;
-            let new_stmt = db_backend.build(stmt);
-            for existing_enum in existing_enums {
-                if db_backend.build(existing_enum) == new_stmt {
-                    has_enum = true;
-                    // TODO add enum variants
-                    break;
-                }
-            }
-            if !has_enum && !created_enums.iter().any(|s| s == &new_stmt) {
-                db.execute(stmt)?;
-                created_enums.push(new_stmt);
-            }
-        }
-        let table_name = get_table_name(self.table.get_table_name());
-        // Use schema-aware lookup: find existing table in the correct schema
-        let existing_table = existing.find_table(self.schema_name.as_deref(), table_name);
-        if let Some(existing_table) = existing_table {
-            for column_def in self.table.get_columns() {
-                let existing_column = existing_table
-                    .stmt
-                    .get_columns()
-                    .iter()
-                    .find(|c| c.get_column_name() == column_def.get_column_name());
-                let Some(existing_column) = existing_column else {
-                    let mut renamed_from = "";
-                    if let Some(comment) = &column_def.get_column_spec().comment
-                        && let Some((_, suffix)) = comment.rsplit_once("renamed_from \"")
-                        && let Some((prefix, _)) = suffix.split_once('"')
-                    {
-                        renamed_from = prefix;
-                    }
-                    if renamed_from.is_empty() {
-                        db.execute(
-                            TableAlterStatement::new()
-                                .table(self.table.get_table_name().expect("Checked above").clone())
-                                .add_column(column_def.to_owned()),
-                        )?;
-                    } else {
-                        db.execute(
-                            TableAlterStatement::new()
-                                .table(self.table.get_table_name().expect("Checked above").clone())
-                                .rename_column(
-                                    renamed_from.to_owned(),
-                                    column_def.get_column_name(),
-                                ),
-                        )?;
-                    }
-                    continue;
-                };
-                // The column already exists. Sync is non-destructive and will not alter it,
-                // but warn on a type divergence so the change isn't silently ignored (#3106).
-                if let (Some(desired), Some(current)) = (
-                    column_def.get_column_type(),
-                    existing_column.get_column_type(),
-                ) {
-                    let backend = db.get_database_backend();
-                    let desired_sql = render_column_type(backend, desired);
-                    let current_sql = render_column_type(backend, current);
-                    if desired_sql != current_sql {
-                        tracing::warn!(
-                            "schema sync: column `{}`.`{}` is `{}` in the database but the entity \
-                             defines `{}`; sync is non-destructive and will not alter it (apply the \
-                             change with a migration)",
-                            table_name.1.to_string(),
-                            column_def.get_column_name(),
-                            current_sql,
-                            desired_sql,
-                        );
-                    }
-                }
-            }
-            if db.get_database_backend() != DbBackend::Sqlite {
-                for foreign_key in self.table.get_foreign_key_create_stmts().iter() {
-                    let mut key_exists = false;
-                    for existing_key in existing_table.stmt.get_foreign_key_create_stmts().iter() {
-                        if compare_foreign_key(foreign_key, existing_key) {
-                            key_exists = true;
-                            break;
-                        }
-                    }
-                    if !key_exists {
-                        db.execute(foreign_key)?;
-                    }
-                }
-            }
-        } else {
-            db.execute(&self.table)?;
-        }
-        let existing_indexes = existing_table.map_or(&[][..], |table| table.stmt.get_indexes());
-        let declared_indexes = self.declared_indexes(existing_table, db_backend);
-        let is_same = |index: &IndexCreateStatement, declared: &DeclaredIndex| {
-            existing_table.is_some_and(|table| declared.matches(table, index))
-        };
-        // unique keys that no longer exist in the new schema, to be dropped
-        let mut stale_indexes: Vec<String> = existing_indexes
-            .iter()
-            .filter(|index| index.is_unique_key())
-            .filter(|index| !declared_indexes.iter().any(|d| is_same(index, d)))
-            .filter_map(|index| index.get_index_spec().get_name().map(|s| s.to_owned()))
-            .collect();
-        for mut declared in declared_indexes {
-            if existing_indexes
-                .iter()
-                .any(|index| is_same(index, &declared))
-            {
-                continue;
-            }
-            // `indexed` and `unique` use the same index name, so the stale one has to
-            // make way first.
-            if let Some(name) = declared.stmt.get_index_spec().get_name()
-                && let Some(i) = stale_indexes.iter().position(|stale| stale == name)
-            {
-                let stale = stale_indexes.swap_remove(i);
-                self.drop_unique_index(db, existing, stale)?;
-            }
-            // shall we do alter table add constraint for unique index?
-            db.execute(declared.stmt.if_not_exists())?;
-        }
-        for stale in stale_indexes {
-            self.drop_unique_index(db, existing, stale)?;
-        }
-        Ok(())
-    }
-
-    /// Every index of this entity that `sync` creates if missing.
-    fn declared_indexes(
-        &self,
-        existing_table: Option<&ExistingTable>,
-        backend: DbBackend,
-    ) -> Vec<DeclaredIndex> {
-        // A column-level UNIQUE constraint (from #[sea_orm(unique)]) is embedded in the
-        // definition of a new column, so it only needs an index on a column that exists.
-        let table_name = self.table.get_table_name().expect("Checked above");
-        let unique_columns = self
-            .table
-            .get_columns()
-            .iter()
-            .filter(|column_def| column_def.get_column_spec().unique)
-            .map(|column_def| column_def.get_column_name())
-            .filter(|name| {
-                existing_table.is_some_and(|table| {
-                    let mut columns = table.stmt.get_columns().iter();
-                    columns.any(|column| column.get_column_name() == *name)
-                })
-            })
-            .map(|name| {
-                Index::create()
-                    .name(format!("idx-{}-{name}", table_name.sea_orm_table()))
-                    .table(index_table_ref(table_name.clone(), backend))
-                    .col(name.into_iden())
-                    .unique()
-                    .take()
-            });
-        let by_columns = self.indexes.iter().cloned().chain(unique_columns);
-        let by_name = self.table_indexes.iter().cloned();
-        by_columns
-            .map(|stmt| DeclaredIndex {
-                stmt,
-                by_name: false,
-            })
-            .chain(by_name.map(|stmt| DeclaredIndex {
-                stmt,
-                by_name: true,
-            }))
-            .collect()
-    }
-
-    fn drop_unique_index<C: ConnectionTrait>(
-        &self,
-        db: &C,
-        existing: &DiscoveredSchema,
-        name: String,
-    ) -> Result<(), DbErr> {
-        let db_backend = db.get_database_backend();
-        let table = self.table.get_table_name().expect("Checked above").clone();
-        // On PostgreSQL, unique indexes created via column-level UNIQUE
-        // (e.g. ADD COLUMN ... UNIQUE) are backed by a named constraint.
-        // DROP INDEX fails on constraint-owned indexes, and DROP CONSTRAINT
-        // fails on those created with CREATE UNIQUE INDEX.
-        if db_backend == DbBackend::Postgres
-            && is_unique_constraint(
-                db,
-                self.schema_name
-                    .as_deref()
-                    .unwrap_or(&existing.current_schema),
-                &get_table_name(Some(&table)).1.to_string(),
-                &name,
-            )?
-        {
-            db.execute(
-                TableAlterStatement::new()
-                    .table(table)
-                    .drop_constraint(name),
-            )?;
-        } else {
-            // MySQL requires `DROP INDEX <name> ON <table>`; without the
-            // target table the statement is a syntax error.
-            db.execute(
-                Index::drop()
-                    .name(name)
-                    .table(index_table_ref(table, db_backend)),
-            )?;
         }
         Ok(())
     }
@@ -718,12 +317,7 @@ impl EntitySchemaInfo {
         }
         write!(f, " ]")?;
         write!(f, " indexes: [")?;
-        for (i, stmt) in self
-            .indexes
-            .iter()
-            .chain(self.table_indexes.iter())
-            .enumerate()
-        {
+        for (i, stmt) in self.all_indexes().enumerate() {
             if i > 0 {
                 write!(f, ", ")?;
             }
@@ -734,49 +328,285 @@ impl EntitySchemaInfo {
     }
 }
 
-/// Whether a PostgreSQL unique index is owned by a constraint of the same name.
-fn is_unique_constraint<C: ConnectionTrait>(
-    db: &C,
-    schema: &str,
-    table: &str,
-    name: &str,
-) -> Result<bool, DbErr> {
-    let constraint = db.query_one(
-        sea_query::Query::select()
-            .column("constraint_name")
-            .from(("information_schema", "table_constraints"))
-            .and_where(Expr::col("table_schema").eq(schema))
-            .and_where(Expr::col("table_name").eq(table))
-            .and_where(Expr::col("constraint_name").eq(name))
-            .and_where(Expr::col("constraint_type").eq("UNIQUE")),
-    )?;
-    Ok(constraint.is_some())
+/// Builds a `CREATE SCHEMA IF NOT EXISTS "..."` statement for a PostgreSQL namespace.
+pub(crate) fn create_schema_stmt(backend: DbBackend, schema: &str) -> Statement {
+    let quoted = schema.replace('"', "\"\"");
+    Statement::from_string(
+        backend,
+        format!(r#"CREATE SCHEMA IF NOT EXISTS "{quoted}""#),
+    )
 }
 
-/// Render a `ColumnType` to its backend-specific SQL type string. Used to compare an
-/// entity's column type against the live database (equal renderings mean no divergence,
-/// so e.g. SQLite `Integer`/`BigInteger` — both `integer` — don't false-alarm).
-// Always compiled, like `EntitySchemaInfo::sync` which calls it.
+/// The table a create statement targets.
+///
+/// Panics if the statement has no table name — everything schema building and
+/// discovery handle is fully built by the time it gets here.
+pub(crate) fn table_id(stmt: &TableCreateStatement) -> TableId {
+    //TODO: either rewrite TableCreateStatement or move to something else that is not a builder with options
+    let table_ref = stmt
+        .get_table_name()
+        .expect("Expect TableCreateStatement is properly built");
+    TableId::from_table_ref(table_ref)
+}
+
+/// Controls which tables appear first in [`sorted_tables`] output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
-fn render_column_type(backend: DbBackend, col_type: &sea_query::ColumnType) -> String {
-    use sea_query::backend::TableBuilder;
-    let mut sql = String::new();
-    match backend {
-        DbBackend::MySql => sea_query::MysqlQueryBuilder.prepare_column_type(col_type, &mut sql),
-        DbBackend::Postgres => {
-            sea_query::PostgresQueryBuilder.prepare_column_type(col_type, &mut sql)
-        }
-        DbBackend::Sqlite => sea_query::SqliteQueryBuilder.prepare_column_type(col_type, &mut sql),
-    }
-    sql
+pub(crate) enum TableSortOrder {
+    /// Parent tables (no FK dependents) appear before children
+    ParentsFirst,
+    /// Child tables (FK holders) appear before parents
+    ChildrenFirst,
 }
 
-fn compare_foreign_key(a: &ForeignKeyCreateStatement, b: &ForeignKeyCreateStatement) -> bool {
-    let a = a.get_foreign_key();
-    let b = b.get_foreign_key();
+/// Sort table create statements topologically by FK dependency.
+///
+/// Tables not present in `tables` may still appear as FK targets (e.g. an
+/// orphan table pointing at one still in use); such foreign nodes are
+/// filtered out before returning, since callers expect only their input
+/// reordered.
+pub(crate) fn sorted_tables<'a>(
+    tables: &[&'a TableCreateStatement],
+    order: TableSortOrder,
+) -> Vec<&'a TableCreateStatement> {
+    let by_name: std::collections::HashMap<TableId, &'a TableCreateStatement> =
+        tables.iter().map(|tbl| (table_id(tbl), *tbl)).collect();
 
-    a.get_name() == b.get_name()
-        || (a.get_ref_table() == b.get_ref_table()
-            && a.get_columns() == b.get_columns()
-            && a.get_ref_columns() == b.get_ref_columns())
+    let mut sorter = TopologicalSort::<TableId>::new();
+
+    // Register every input table as a node up front, so tables with no
+    // FKs (in either direction) still show up in the output.
+    for tbl in tables {
+        sorter.insert(table_id(tbl));
+    }
+
+    // Wire up edges per FK. Direction flips based on desired order:
+    // parents-first means "referenced table before referencing table".
+    for tbl in tables {
+        let self_name = table_id(tbl);
+        for fk in tbl.get_foreign_key_create_stmts() {
+            let ref_table = fk
+                .get_foreign_key()
+                .get_ref_table()
+                .map(TableId::from_table_ref)
+                .expect("Expect ForeignKeyCreateStatement is properly built");
+            if self_name == ref_table {
+                continue; // skip self-referencing FKs
+            }
+            match order {
+                TableSortOrder::ParentsFirst => sorter.add_dependency(ref_table, self_name.clone()),
+                TableSortOrder::ChildrenFirst => {
+                    sorter.add_dependency(self_name.clone(), ref_table)
+                }
+            }
+        }
+    }
+
+    let mut sorted = Vec::new();
+    loop {
+        // Pull all currently-unblocked (zero-predecessor) nodes
+        let mut level = sorter.pop_all();
+        if level.is_empty() {
+            break;
+        }
+        level.retain(|table| by_name.contains_key(table));
+        level.sort_by(|a, b| (&a.name, &a.namespace).cmp(&(&b.name, &b.namespace)));
+        sorted.extend(level);
+    }
+
+    // Anything left unsorted here is part of a dependency cycle, since
+    // pop_all() only stops early when nodes remain but none are unblocked.
+    // Append them in input order — there's no valid topological position
+    // for a cycle, so this is just a stable fallback, not a meaningful order.
+    let sorted_set: std::collections::HashSet<TableId> = sorted.iter().cloned().collect();
+    for tbl in tables {
+        let table = table_id(tbl);
+        if !sorted_set.contains(&table) {
+            sorted.push(table);
+        }
+    }
+
+    sorted.into_iter().map(|table| by_name[&table]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{DbBackend, Schema};
+
+    mod widget {
+        use crate as sea_orm;
+        use crate::entity::prelude::*;
+
+        #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+        #[sea_orm(schema_name = "sys", table_name = "widget")]
+        pub struct Model {
+            #[sea_orm(primary_key)]
+            pub id: i32,
+            pub name: String,
+        }
+
+        #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+        pub enum Relation {}
+
+        impl ActiveModelBehavior for ActiveModel {}
+    }
+
+    mod gadget {
+        use crate as sea_orm;
+        use crate::entity::prelude::*;
+
+        #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+        #[sea_orm(schema_name = "sys", table_name = "gadget")]
+        pub struct Model {
+            #[sea_orm(primary_key)]
+            pub id: i32,
+        }
+
+        #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+        pub enum Relation {}
+
+        impl ActiveModelBehavior for ActiveModel {}
+    }
+
+    mod thing {
+        use crate as sea_orm;
+        use crate::entity::prelude::*;
+
+        #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+        #[sea_orm(table_name = "thing")]
+        pub struct Model {
+            #[sea_orm(primary_key)]
+            pub id: i32,
+        }
+
+        #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+        pub enum Relation {}
+
+        impl ActiveModelBehavior for ActiveModel {}
+    }
+
+    /// `schema_statements()` (used by the `entity schema` preview, which never
+    /// connects to a database) must include a `CREATE SCHEMA IF NOT EXISTS` for
+    /// every distinct non-default `schema_name`, deduplicated, and ordered
+    /// before any table targeting it — otherwise the previewed DDL fails to
+    /// apply against a fresh database.
+    #[test]
+    fn test_schema_statements_includes_create_schema_on_postgres() {
+        let builder = Schema::new(DbBackend::Postgres)
+            .builder()
+            .register(widget::Entity)
+            .register(gadget::Entity)
+            .register(thing::Entity);
+        let stmts = builder.schema_statements();
+        let sql: Vec<String> = stmts.iter().map(|s| s.sql.clone()).collect();
+
+        let create_schema_count = sql
+            .iter()
+            .filter(|s| s.contains("CREATE SCHEMA") && s.contains(r#""sys""#))
+            .count();
+        assert_eq!(
+            create_schema_count, 1,
+            "CREATE SCHEMA for `sys` should appear exactly once, got: {sql:?}"
+        );
+
+        let schema_pos = sql
+            .iter()
+            .position(|s| s.contains("CREATE SCHEMA"))
+            .expect("should have a CREATE SCHEMA statement");
+        let widget_pos = sql
+            .iter()
+            .position(|s| s.contains("CREATE TABLE") && s.contains("widget"))
+            .expect("should have a CREATE TABLE for widget");
+        assert!(
+            schema_pos < widget_pos,
+            "CREATE SCHEMA must come before CREATE TABLE targeting it: {sql:?}"
+        );
+
+        assert!(
+            !sql.iter()
+                .any(|s| s.contains("CREATE SCHEMA") && s.contains("thing")),
+            "no CREATE SCHEMA should be emitted for the default-schema `thing` table: {sql:?}"
+        );
+    }
+
+    mod status {
+        use crate as sea_orm;
+        use crate::entity::prelude::*;
+
+        #[derive(Debug, Clone, PartialEq, Eq, EnumIter, DeriveActiveEnum)]
+        #[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "status")]
+        pub enum Status {
+            #[sea_orm(string_value = "open")]
+            Open,
+            #[sea_orm(string_value = "closed")]
+            Closed,
+        }
+    }
+
+    mod order {
+        use crate as sea_orm;
+        use crate::entity::prelude::*;
+
+        #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+        #[sea_orm(table_name = "order")]
+        pub struct Model {
+            #[sea_orm(primary_key)]
+            pub id: i32,
+            pub status: super::status::Status,
+        }
+
+        #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+        pub enum Relation {}
+
+        impl ActiveModelBehavior for ActiveModel {}
+    }
+
+    mod invoice {
+        use crate as sea_orm;
+        use crate::entity::prelude::*;
+
+        #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+        #[sea_orm(table_name = "invoice")]
+        pub struct Model {
+            #[sea_orm(primary_key)]
+            pub id: i32,
+            pub status: super::status::Status,
+        }
+
+        #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+        pub enum Relation {}
+
+        impl ActiveModelBehavior for ActiveModel {}
+    }
+
+    /// Enum shared by two entities is created once, as `apply` does.
+    #[test]
+    fn test_schema_statements_shared_enum_created_once() {
+        let builder = Schema::new(DbBackend::Postgres)
+            .builder()
+            .register(order::Entity)
+            .register(invoice::Entity);
+        let sql: Vec<String> = builder
+            .schema_statements()
+            .into_iter()
+            .map(|s| s.sql)
+            .collect();
+        let creates = sql.iter().filter(|s| s.contains("CREATE TYPE")).count();
+        assert_eq!(creates, 1, "{sql:?}");
+    }
+
+    /// Non-Postgres backends have no separate namespace-creation step —
+    /// `schema_name` there is just a qualifier baked into the table name.
+    #[test]
+    fn test_schema_statements_no_create_schema_on_sqlite() {
+        let builder = Schema::new(DbBackend::Sqlite)
+            .builder()
+            .register(widget::Entity);
+        let stmts = builder.schema_statements();
+        assert!(
+            !stmts.iter().any(|s| s.sql.contains("CREATE SCHEMA")),
+            "SQLite should never emit CREATE SCHEMA: {:?}",
+            stmts.iter().map(|s| &s.sql).collect::<Vec<_>>()
+        );
+    }
 }

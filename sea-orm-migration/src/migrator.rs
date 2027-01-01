@@ -10,6 +10,7 @@ use std::fmt::Display;
 use tracing::info;
 
 use super::{IntoSchemaManagerConnection, MigrationTrait, SchemaManager, seaql_migrations};
+use crate::response::{AppliedData, LifecycleData, MigrationEntry, RolledBackData, StatusData};
 use sea_orm::sea_query::IntoIden;
 use sea_orm::{ConnectionTrait, DbErr, DynIden};
 
@@ -188,14 +189,10 @@ pub trait MigratorTrait: Send {
     where
         C: ConnectionTrait,
     {
-        Self::install(db).await?;
-
         info!("Checking migration status");
-
-        for Migration { migration, status } in Self::get_migration_with_status(db).await? {
-            info!("Migration '{}'... {}", migration.name(), status);
+        for m in status_data::<Self, _>(db).await?.migrations {
+            info!("Migration '{}'... {}", m.name, m.status);
         }
-
         Ok(())
     }
 
@@ -204,9 +201,7 @@ pub trait MigratorTrait: Send {
     where
         C: IntoSchemaManagerConnection<'c>,
     {
-        let db = db.into_database_executor();
-        let manager = SchemaManager::new(db);
-        exec_fresh::<Self>(&manager).await
+        fresh_data::<Self, _>(db).await.map(drop)
     }
 
     /// Rollback all applied migrations, then reapply all migrations
@@ -214,10 +209,7 @@ pub trait MigratorTrait: Send {
     where
         C: IntoSchemaManagerConnection<'c>,
     {
-        let db = db.into_database_executor();
-        let manager = SchemaManager::new(db);
-        exec_down::<Self>(&manager, None).await?;
-        exec_up::<Self>(&manager, None).await
+        refresh_data::<Self, _>(db).await.map(drop)
     }
 
     /// Rollback all applied migrations
@@ -225,16 +217,7 @@ pub trait MigratorTrait: Send {
     where
         C: IntoSchemaManagerConnection<'c>,
     {
-        let db = db.into_database_executor();
-        check_no_missing_migrations(
-            &db,
-            Self::get_migration_files(),
-            Self::migration_table_name(),
-        )
-        .await?;
-        let manager = SchemaManager::new(db);
-        exec_down::<Self>(&manager, None).await?;
-        uninstall(&manager, Self::migration_table_name()).await
+        reset_data::<Self, _>(db).await.map(drop)
     }
 
     /// Uninstall migration tracking table only (non-destructive)
@@ -253,9 +236,7 @@ pub trait MigratorTrait: Send {
     where
         C: IntoSchemaManagerConnection<'c>,
     {
-        let db = db.into_database_executor();
-        let manager = SchemaManager::new(db);
-        exec_up::<Self>(&manager, steps).await
+        up_data::<Self, _>(db, steps).await.map(drop)
     }
 
     /// Rollback applied migrations
@@ -263,35 +244,104 @@ pub trait MigratorTrait: Send {
     where
         C: IntoSchemaManagerConnection<'c>,
     {
-        let db = db.into_database_executor();
-        let manager = SchemaManager::new(db);
-        exec_down::<Self>(&manager, steps).await
+        down_data::<Self, _>(db, steps).await.map(drop)
     }
 }
 
-async fn exec_fresh<M>(manager: &SchemaManager<'_>) -> Result<(), DbErr>
+// Lifecycle bodies; `MigratorTrait` drops result, `MigratorTraitSelf` blanket impl returns it.
+
+async fn status_data<M, C>(db: &C) -> Result<StatusData, DbErr>
 where
     M: MigratorTrait + ?Sized,
+    C: ConnectionTrait,
 {
-    let db = manager.get_connection();
-
-    check_isolation_level(db).await?;
     M::install(db).await?;
-
-    drop_everything(db).await?;
-
-    exec_up::<M>(manager, None).await
+    let migrations = M::get_migration_with_status(db)
+        .await?
+        .into_iter()
+        .map(|m| MigrationEntry {
+            name: m.migration.name().to_owned(),
+            status: m.status.to_string(),
+        })
+        .collect();
+    Ok(StatusData { migrations })
 }
 
-async fn exec_up<M>(manager: &SchemaManager<'_>, steps: Option<u32>) -> Result<(), DbErr>
+async fn fresh_data<'c, M, C>(db: C) -> Result<AppliedData, DbErr>
+where
+    M: MigratorTrait + ?Sized,
+    C: IntoSchemaManagerConnection<'c>,
+{
+    let manager = SchemaManager::new(db.into_database_executor());
+    exec_fresh::<M>(&manager).await
+}
+
+async fn refresh_data<'c, M, C>(db: C) -> Result<LifecycleData, DbErr>
+where
+    M: MigratorTrait + ?Sized,
+    C: IntoSchemaManagerConnection<'c>,
+{
+    let manager = SchemaManager::new(db.into_database_executor());
+    let rolled_back = exec_down::<M>(&manager, None).await?;
+    let applied = exec_up::<M>(&manager, None).await?;
+    Ok(LifecycleData {
+        rolled_back,
+        applied,
+    })
+}
+
+async fn reset_data<'c, M, C>(db: C) -> Result<RolledBackData, DbErr>
+where
+    M: MigratorTrait + ?Sized,
+    C: IntoSchemaManagerConnection<'c>,
+{
+    let db = db.into_database_executor();
+    check_no_missing_migrations(&db, M::get_migration_files(), M::migration_table_name()).await?;
+    let manager = SchemaManager::new(db);
+    let rolled_back = exec_down::<M>(&manager, None).await?;
+    uninstall(&manager, M::migration_table_name()).await?;
+    Ok(RolledBackData { rolled_back })
+}
+
+async fn up_data<'c, M, C>(db: C, steps: Option<u32>) -> Result<AppliedData, DbErr>
+where
+    M: MigratorTrait + ?Sized,
+    C: IntoSchemaManagerConnection<'c>,
+{
+    let manager = SchemaManager::new(db.into_database_executor());
+    let applied = exec_up::<M>(&manager, steps).await?;
+    Ok(AppliedData { applied })
+}
+
+async fn down_data<'c, M, C>(db: C, steps: Option<u32>) -> Result<RolledBackData, DbErr>
+where
+    M: MigratorTrait + ?Sized,
+    C: IntoSchemaManagerConnection<'c>,
+{
+    let manager = SchemaManager::new(db.into_database_executor());
+    let rolled_back = exec_down::<M>(&manager, steps).await?;
+    Ok(RolledBackData { rolled_back })
+}
+
+async fn exec_fresh<M>(manager: &SchemaManager<'_>) -> Result<AppliedData, DbErr>
 where
     M: MigratorTrait + ?Sized,
 {
     let db = manager.get_connection();
-
     check_isolation_level(db).await?;
     M::install(db).await?;
+    drop_everything(db).await?;
+    let applied = exec_up::<M>(manager, None).await?;
+    Ok(AppliedData { applied })
+}
 
+async fn exec_up<M>(manager: &SchemaManager<'_>, steps: Option<u32>) -> Result<Vec<String>, DbErr>
+where
+    M: MigratorTrait + ?Sized,
+{
+    let db = manager.get_connection();
+    check_isolation_level(db).await?;
+    M::install(db).await?;
     exec_up_with(
         manager,
         steps,
@@ -302,15 +352,13 @@ where
     .await
 }
 
-async fn exec_down<M>(manager: &SchemaManager<'_>, steps: Option<u32>) -> Result<(), DbErr>
+async fn exec_down<M>(manager: &SchemaManager<'_>, steps: Option<u32>) -> Result<Vec<String>, DbErr>
 where
     M: MigratorTrait + ?Sized,
 {
     let db = manager.get_connection();
-
     check_isolation_level(db).await?;
     M::install(db).await?;
-
     exec_down_with(
         manager,
         steps,

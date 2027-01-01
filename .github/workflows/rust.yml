@@ -359,9 +359,9 @@ jobs:
       - uses: mozilla-actions/sccache-action@v0.0.9
       - run: cargo test --test '*' --features tests-features,sqlx-sqlite,runtime-${{ matrix.runtime }} --no-run
       - run: cargo test --test '*' --features tests-features,sqlx-sqlite,runtime-${{ matrix.runtime }}
-      - run: cargo test --manifest-path sea-orm-migration/Cargo.toml --test '*' --features sqlx-sqlite,runtime-${{ matrix.runtime }} --no-run
-      - run: cargo test --manifest-path sea-orm-migration/Cargo.toml --test '*' --features sqlx-sqlite,runtime-${{ matrix.runtime }}
-      - run: cargo test --manifest-path sea-orm-migration/Cargo.toml --test '*' --features sqlx-sqlite,runtime-${{ matrix.runtime }},feat-sqlite-transactional-migrations
+      - run: cargo test --manifest-path sea-orm-migration/Cargo.toml --test '*' --features entity-first,sqlx-sqlite,runtime-${{ matrix.runtime }} --no-run
+      - run: cargo test --manifest-path sea-orm-migration/Cargo.toml --test '*' --features entity-first,sqlx-sqlite,runtime-${{ matrix.runtime }}
+      - run: cargo test --manifest-path sea-orm-migration/Cargo.toml --test '*' --features entity-first,sqlx-sqlite,runtime-${{ matrix.runtime }},feat-sqlite-transactional-migrations
 
   rusqlite:
     name: rusqlite
@@ -433,7 +433,7 @@ jobs:
       - name: Archive migration tests
         run: >-
           cargo nextest archive --manifest-path sea-orm-migration/Cargo.toml --test '*'
-          --features sqlx-mysql,runtime-${{ matrix.runtime }}-${{ matrix.tls }}
+          --features entity-first,sqlx-mysql,runtime-${{ matrix.runtime }}-${{ matrix.tls }}
           --archive-file ${{ runner.temp }}/mysql-migration-tests.tar.zst
       - uses: actions/upload-artifact@v7
         with:
@@ -567,7 +567,7 @@ jobs:
       - name: Archive migration tests
         run: >-
           cargo nextest archive --manifest-path sea-orm-migration/Cargo.toml --test '*'
-          --features sqlx-postgres,runtime-${{ matrix.runtime }}-${{ matrix.tls }}
+          --features entity-first,sqlx-postgres,runtime-${{ matrix.runtime }}-${{ matrix.tls }}
           --archive-file ${{ runner.temp }}/postgres-migration-tests.tar.zst
       - uses: actions/upload-artifact@v7
         with:

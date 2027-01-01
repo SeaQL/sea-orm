@@ -1,7 +1,7 @@
 use super::{attributes::define_attrs, derive_iden::UnitStructIden};
 use proc_macro2::{Ident, TokenStream};
 use quote::{ToTokens, quote};
-use syn::{DeriveInput, LitStr};
+use syn::{Data, DataStruct, DeriveInput, Fields, LitStr};
 
 define_attrs! { sea_orm =>
     struct EntityAttrs {
@@ -20,6 +20,8 @@ define_attrs! { sea_orm =>
 pub(crate) struct DeriveEntity<'a> {
     ident: &'a Ident,
     attrs: EntityAttrs,
+    /// Non-unit entities (e.g. dynamic table name) can't be registered statically.
+    is_unit: bool,
 }
 
 impl<'a> TryFrom<&'a DeriveInput> for DeriveEntity<'a> {
@@ -29,6 +31,13 @@ impl<'a> TryFrom<&'a DeriveInput> for DeriveEntity<'a> {
         Ok(Self {
             ident: &input.ident,
             attrs: EntityAttrs::try_from(input.attrs.as_slice())?,
+            is_unit: matches!(
+                input.data,
+                Data::Struct(DataStruct {
+                    fields: Fields::Unit,
+                    ..
+                })
+            ),
         })
     }
 }
@@ -108,15 +117,16 @@ impl ToTokens for DeriveEntity<'_> {
             }
         });
 
-        #[cfg(feature = "entity-registry")]
-        tokens.extend(quote! {
-            sea_orm::register_entity! {
-                sea_orm::EntityRegistry {
-                    module_path: module_path!(),
-                    schema_info: |schema| sea_orm::EntitySchemaInfo::new(Entity, schema),
+        if cfg!(feature = "entity-registry") && self.is_unit {
+            tokens.extend(quote! {
+                sea_orm::register_entity! {
+                    sea_orm::EntityRegistry {
+                        module_path: module_path!(),
+                        schema_info: |schema| sea_orm::EntitySchemaInfo::new(Entity, schema),
+                    }
                 }
-            }
-        });
+            });
+        }
     }
 }
 

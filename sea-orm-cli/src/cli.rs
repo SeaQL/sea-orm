@@ -1,12 +1,19 @@
-use clap::{ArgAction, ArgGroup, Parser, Subcommand, ValueEnum};
-#[cfg(feature = "codegen")]
+use clap::{ArgAction, ArgGroup, Args, Parser, Subcommand, ValueEnum};
+use colored::Colorize;
+#[cfg(feature = "cli")]
 use dotenvy::dotenv;
 use std::ffi::OsStr;
-#[cfg(feature = "codegen")]
+#[cfg(feature = "cli")]
 use std::path::Path;
 
+#[cfg(feature = "cli")]
+use crate::commands::entity::{run_entity_schema, run_entity_sync};
+#[cfg(feature = "cli")]
+use crate::commands::init::run_init;
 #[cfg(feature = "codegen")]
-use crate::{handle_error, run_generate_command, run_migrate_command};
+use crate::run_generate_command;
+#[cfg(feature = "cli")]
+use crate::{handle_error, run_migrate_command};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -14,11 +21,9 @@ use crate::{handle_error, run_generate_command, run_migrate_command};
     author,
     help_template = r#"{before-help}{name} {version}
 {about-with-newline}
-
 {usage-heading} {usage}
 
 {all-args}{after-help}
-
 "#,
     about = r#"
    ____                 ___   ____   __  __        /\
@@ -42,8 +47,7 @@ use crate::{handle_error, run_generate_command, run_migrate_command};
   SeaQL Community Survey 2025
     - Link: https://www.sea-ql.org/community-survey/
 
-  If you like what we do, consider starring, sharing and contributing!
-"#
+  If you like what we do, consider starring, sharing and contributing!"#
 )]
 pub struct Cli {
     #[arg(global = true, short, long, help = "Show debug messages")]
@@ -57,6 +61,12 @@ pub struct Cli {
 #[derive(Subcommand, PartialEq, Eq, Debug)]
 pub enum Commands {
     #[command(
+        about = "Set up a starter project: entity, migration and app crates",
+        after_help = "Options not given are asked for. Without a terminal, pass all of them or --defaults.",
+        display_order = 5
+    )]
+    Init(InitArgs),
+    #[command(
         about = "Codegen related commands",
         arg_required_else_help = true,
         display_order = 10
@@ -64,6 +74,15 @@ pub enum Commands {
     Generate {
         #[command(subcommand)]
         command: GenerateSubcommands,
+    },
+    #[command(
+        about = "Entity-first workflow commands",
+        arg_required_else_help = true,
+        display_order = 15
+    )]
+    Entity {
+        #[command(subcommand)]
+        command: EntitySubcommands,
     },
     #[command(about = "Migration related commands", display_order = 20)]
     Migrate {
@@ -165,9 +184,195 @@ pub enum MigrateSubcommands {
     },
 }
 
+/// Everything `entity sync` needs, kept as one value so it can travel from the
+/// CLI parser to `run_entity_sync` without an argument list nobody can read.
+#[derive(Args, PartialEq, Eq, Debug)]
+pub struct EntitySyncArgs {
+    // TODO: add a help message in case default value fails
+    #[arg(
+        short = 'd',
+        long,
+        env = "ENTITY_DIR",
+        help = "Path to the entity crate root directory",
+        default_value = "./entity"
+    )]
+    pub dir: String,
+
+    #[arg(
+        long,
+        env = "MIGRATION_DIR",
+        help = "Path to the migration crate root directory",
+        default_value = "./migration"
+    )]
+    pub migration_dir: String,
+
+    #[arg(
+        short = 'u',
+        long,
+        env = "DATABASE_URL",
+        help = "Database URL",
+        hide_env_values = true
+    )]
+    pub database_url: Option<String>,
+
+    #[arg(
+        short = 's',
+        long,
+        env = "DATABASE_SCHEMA",
+        long_help = "Database schema\n \
+                    - For MySQL and SQLite, this argument is ignored.\n \
+                    - For PostgreSQL, this argument is optional with default value 'public'.\n"
+    )]
+    pub database_schema: Option<String>,
+
+    /// Name for the generated migration (e.g. add_users). Prompted interactively if omitted.
+    #[arg(
+        long,
+        value_parser = migration_name,
+        help = "Name for the generated migration (e.g. add_users)"
+    )]
+    pub name: Option<String>,
+
+    /// Answers from a previous run (printed after questions). Non-interactive: open questions are an error.
+    #[arg(long, value_name = "FILE")]
+    pub decisions: Option<String>,
+
+    /// JSON array of change keys (`operations[].key` in `--json` output) to leave out.
+    #[arg(long, value_name = "FILE")]
+    pub exclude: Option<String>,
+
+    /// Print one JSON object to stdout and never prompt. Without `--name`, nothing is written.
+    #[arg(long, default_value_t = false, conflicts_with = "review_all")]
+    pub json: bool,
+
+    /// Skip the Y/n confirmation prompt and generate the migration immediately.
+    #[arg(long, default_value_t = false)]
+    pub no_confirm: bool,
+
+    /// Interactively review every change, excluding rejected ones from the migration.
+    #[arg(long, default_value_t = false)]
+    pub review_all: bool,
+
+    /// Show proposed migration and stop; nothing is written.
+    #[arg(long, default_value_t = false, conflicts_with_all = ["name", "no_confirm"])]
+    pub dry_run: bool,
+
+    /// `plan_hash` of reviewed `--json` plan; generation refused if plan changed since. Required with `--json --name`.
+    #[arg(long, value_name = "HASH", requires = "name")]
+    pub plan_hash: Option<String>,
+}
+
+#[derive(Subcommand, PartialEq, Eq, Debug)]
+pub enum EntitySubcommands {
+    #[command(
+        about = "Diff entity definitions against the live database and interactively generate a migration",
+        display_order = 10,
+        after_help = r#"Non-interactive use (scripts, agents):
+  1. sea-orm-cli entity sync --json --dry-run [--decisions answers.json] [--exclude excluded.json]
+     Prints one JSON object; `status` is:
+       questions   open questions (exit code 3)
+       planned     complete plan; nothing written
+       manual      nothing to generate; `warnings` need manual migration
+       no_changes  nothing to migrate
+       generated   migration written (only with --name)
+       error       `message` says why (exit code 1)
+  2. For each question append [question.id, choice.id] to `answers` in answers.json
+     (start from {"answers": []}) and rerun: answers can reveal new questions.
+  3. To leave a change out, add its `operations[].key` to the array in excluded.json.
+  4. Review `operations` and `warnings`, then rerun with --name NAME --plan-hash HASH
+     (`plan_hash` from step 1) to write the migration. Apply it with `sea-orm-cli migrate up`."#
+    )]
+    Sync(EntitySyncArgs),
+
+    #[command(
+        about = "Preview the schema as defined by registered entities, without connecting to a database",
+        display_order = 15
+    )]
+    Schema {
+        #[arg(
+            short = 'd',
+            long,
+            env = "ENTITY_DIR",
+            help = "Path to the entity crate root directory",
+            default_value = "./entity"
+        )]
+        dir: String,
+
+        #[arg(
+            long,
+            default_value = "postgres",
+            help = "Database backend to render SQL for (postgres, mysql, sqlite)"
+        )]
+        database_backend: String,
+    },
+}
+
+/// Options left out are asked for; without a terminal that is an error unless `--defaults`.
+#[derive(Args, PartialEq, Eq, Debug)]
+pub struct InitArgs {
+    /// Directory to set up; created if missing
+    #[arg(default_value = ".")]
+    pub path: String,
+
+    #[arg(long, value_enum)]
+    pub workflow: Option<Workflow>,
+
+    #[arg(long, value_enum)]
+    pub database: Option<Database>,
+
+    #[arg(long, value_enum)]
+    pub runtime: Option<Runtime>,
+
+    /// Add an `app` crate that connects to the database
+    #[arg(long, value_name = "BOOL")]
+    pub app: Option<bool>,
+
+    /// Add a sample `post` entity (and its migration when migration-first)
+    #[arg(long, value_name = "BOOL")]
+    pub sample: Option<bool>,
+
+    /// Use defaults for options not given instead of asking
+    #[arg(long, default_value_t = false)]
+    pub defaults: bool,
+
+    /// Depend on a local sea-orm checkout instead of crates.io (development)
+    #[arg(long, hide = true)]
+    pub sea_orm_path: Option<String>,
+}
+
+/// First variant is the default.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum, Default)]
+pub enum Workflow {
+    /// Entities are the source of truth; `entity sync` writes migrations from them
+    #[default]
+    EntityFirst,
+    /// Migrations are written by hand; `generate entity` derives entities from the database
+    MigrationFirst,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum, Default)]
+pub enum Database {
+    #[default]
+    Postgres,
+    Mysql,
+    Sqlite,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum, Default)]
+pub enum Runtime {
+    /// tokio, TLS via rustls
+    #[default]
+    TokioRustls,
+    /// tokio, TLS via the system library (OpenSSL, Schannel, Security.framework)
+    TokioNativeTls,
+    /// tokio, no TLS
+    Tokio,
+}
+
+#[allow(clippy::large_enum_variant)] //TODO: later
 #[derive(Subcommand, PartialEq, Eq, Debug)]
 pub enum GenerateSubcommands {
-    #[command(about = "Generate entity")]
+    #[command(about = "Generate entities from existing database")]
     #[command(group(ArgGroup::new("formats").args(&["compact_format", "expanded_format", "frontend_format"])))]
     #[command(group(ArgGroup::new("group-tables").args(&["tables", "include_hidden_tables"])))]
     Entity {
@@ -389,6 +594,57 @@ pub enum GenerateSubcommands {
         )]
         er_diagram: bool,
     },
+    #[command(about = "Preview the current database schema as SQL DDL statements")]
+    Schema {
+        #[arg(
+            short = 'u',
+            long,
+            env = "DATABASE_URL",
+            help = "Database URL",
+            hide_env_values = true
+        )]
+        database_url: String,
+
+        #[arg(
+            short = 's',
+            long,
+            env = "DATABASE_SCHEMA",
+            long_help = "Database schema\n \
+                        - For MySQL, this argument is ignored.\n \
+                        - For PostgreSQL, this argument is optional with default value 'public'."
+        )]
+        database_schema: Option<String>,
+
+        #[arg(
+            short = 't',
+            long,
+            value_delimiter = ',',
+            help = "Preview schema for specified tables only (comma separated)"
+        )]
+        tables: Vec<String>,
+
+        #[arg(
+            long,
+            value_delimiter = ',',
+            default_value = "seaql_migrations",
+            help = "Skip tables from schema preview (comma separated)"
+        )]
+        ignore_tables: Vec<String>,
+
+        #[arg(
+            long,
+            default_value = "1",
+            help = "The maximum amount of connections to use when connecting to the database."
+        )]
+        max_connections: u32,
+
+        #[arg(
+            long,
+            default_value = "30",
+            long_help = "Acquire timeout in seconds of the connection used for schema discovery"
+        )]
+        acquire_timeout: u64,
+    },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum, Default)]
@@ -415,6 +671,16 @@ pub enum BannerVersion {
     Patch,
 }
 
+pub(crate) fn migration_name(s: &str) -> Result<String, String> {
+    if s.trim().is_empty() {
+        return Err("cannot be empty".into());
+    }
+    if s.contains('-') {
+        return Err("cannot contain `-`; use `_`".into());
+    }
+    Ok(s.to_owned())
+}
+
 fn is_deprecated_preserve_user_modifications_flag(arg: &OsStr) -> bool {
     arg.to_str()
         .is_some_and(|arg| arg.starts_with("--preserve-user-modifications"))
@@ -422,7 +688,7 @@ fn is_deprecated_preserve_user_modifications_flag(arg: &OsStr) -> bool {
 
 /// Use this to build a local, version-controlled `sea-orm-cli` in dependent projects
 /// (see [example use case](https://github.com/SeaQL/sea-orm/discussions/1889)).
-#[cfg(feature = "codegen")]
+#[cfg(feature = "cli")]
 pub async fn main() {
     dotenv().ok();
 
@@ -449,17 +715,47 @@ pub async fn main() {
     };
     if deprecated_preserve_user_modifications_flag_used {
         eprintln!(
-            "warning: `--preserve-user-modifications` is deprecated; use `--experimental-preserve-user-modifications` instead."
+            "{}: `--preserve-user-modifications` is deprecated; use `--experimental-preserve-user-modifications` instead.",
+            "warning".yellow().bold()
         );
     }
     let verbose = cli.verbose;
 
     match cli.command {
+        Commands::Init(args) => run_init(&args).unwrap_or_else(handle_error),
         Commands::Generate { command } => {
+            #[cfg(feature = "codegen")]
             run_generate_command(command, verbose)
                 .await
                 .unwrap_or_else(handle_error);
+            #[cfg(not(feature = "codegen"))]
+            {
+                let _ = command;
+                eprintln!(
+                    "{} `generate` requires the `codegen` feature.",
+                    "Error:".red().bold()
+                );
+                std::process::exit(1);
+            }
         }
+        Commands::Entity { command } => match command {
+            EntitySubcommands::Sync(args) => match run_entity_sync(&args) {
+                Ok(code) => std::process::exit(code),
+                Err(e) => {
+                    eprintln!("{} {e}", "Error:".red().bold());
+                    std::process::exit(1);
+                }
+            },
+            EntitySubcommands::Schema {
+                dir,
+                database_backend,
+            } => {
+                if let Err(e) = run_entity_schema(&dir, &database_backend) {
+                    eprintln!("{} {e}", "Error:".red().bold());
+                    std::process::exit(1);
+                }
+            }
+        },
         Commands::Migrate {
             migration_dir,
             database_schema,

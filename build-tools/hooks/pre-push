@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Skip once:  git push --no-verify
+# Skip always: git config hooks.skipCiCheck true
+# Also run DB-backed tests (mysql/mariadb/postgres via docker or podman): git config hooks.runDbTests true
+
+set -euo pipefail
+
+if git config --bool hooks.skipCiCheck >/dev/null 2>&1 && [ "$(git config --bool hooks.skipCiCheck)" = "true" ]; then
+    echo "pre-push: hooks.skipCiCheck is set, skipping CI checks"
+    exit 0
+fi
+
+cd "$(git rev-parse --show-toplevel)"
+
+step() {
+    echo
+    echo "==> $*"
+    "$@"
+}
+
+# rustfmt
+if rustup toolchain list 2>/dev/null | grep -q '^nightly'; then
+    FMT_TOOLCHAIN=+nightly
+else
+    echo "pre-push: nightly toolchain not found, falling back to stable for fmt (CI uses nightly)"
+    FMT_TOOLCHAIN=
+fi
+
+step cargo $FMT_TOOLCHAIN fmt --all -- --check
+step cargo $FMT_TOOLCHAIN fmt --manifest-path sea-orm-cli/Cargo.toml --all -- --check
+step cargo $FMT_TOOLCHAIN fmt --manifest-path sea-orm-migration/Cargo.toml --all -- --check
+
+#  taplo
+if command -v taplo >/dev/null 2>&1; then
+    step taplo fmt --check
+else
+    echo "pre-push: taplo not installed, skipping taplo check (install with: cargo install --locked taplo-cli)"
+fi
+
+# clippy
+step cargo clippy --all -- -D warnings
+step cargo clippy --all --features runtime-tokio-native-tls,sqlx-all -- -D warnings
+step cargo clippy --manifest-path sea-orm-cli/Cargo.toml -- -D warnings
+step cargo clippy --manifest-path sea-orm-migration/Cargo.toml -- -D warnings
+
+#  unit tests
+step cargo test --workspace --no-run
+step cargo test --workspace
+step cargo test --lib --features rbac
+step cargo test --lib --features entity-registry -- registry
+step cargo test --manifest-path sea-orm-cli/Cargo.toml --no-run
+step cargo test --manifest-path sea-orm-cli/Cargo.toml
+
+# db-backed tests (opt-in, off by default: most devs won't have a container engine set up)
+if git config --bool hooks.runDbTests >/dev/null 2>&1 && [ "$(git config --bool hooks.runDbTests)" = "true" ]; then
+    step ./build-tools/hooks/run-db-tests.sh
+else
+    echo
+    echo "pre-push: hooks.runDbTests not set, skipping DB-backed tests (enable with: git config hooks.runDbTests true)"
+fi
+
+echo
+echo "pre-push: all checks passed"

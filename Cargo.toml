@@ -168,7 +168,7 @@ runtime-tokio = ["sqlx?/runtime-tokio"]
 runtime-tokio-native-tls = ["sqlx?/tls-native-tls", "runtime-tokio"]
 runtime-tokio-rustls = ["sqlx?/tls-rustls", "runtime-tokio"]
 rusqlite = []
-schema-sync = ["sea-schema"]
+schema-sync = ["sea-schema", "dep:serde", "serde/derive", "serde/std"]
 sea-orm-internal = []
 seaography = ["sea-orm-macros/seaography"]
 serde = ["dep:serde", "serde/derive", "uuid?/serde"]
@@ -224,7 +224,8 @@ with-bigdecimal = [
 with-chrono = [
     "chrono",
     "sea-query/with-chrono",
-    "sea-query-sqlx?/with-chrono",
+    "dep:sea-query-sqlx",
+    "sea-query-sqlx/with-chrono",
     "sea-orm-arrow?/with-chrono",
 ]
 with-ipnetwork = [

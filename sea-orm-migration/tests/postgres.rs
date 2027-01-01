@@ -131,11 +131,17 @@ mod inner {
             return Ok(());
         };
 
-        concurrently(&url, |_, db| async move { Migrator::up(&db, None).await }).await?;
+        concurrently(&url, |_, db| async move {
+            Migrator::up(&db, None).await.map(drop)
+        })
+        .await?;
         let db = Database::connect(&url).await?;
         assert!(Migrator::get_pending_migrations(&db).await?.is_empty());
 
-        concurrently(&url, |_, db| async move { Migrator::down(&db, None).await }).await?;
+        concurrently(&url, |_, db| async move {
+            Migrator::down(&db, None).await.map(drop)
+        })
+        .await?;
         assert!(Migrator::get_applied_migrations(&db).await?.is_empty());
 
         Ok(())
@@ -170,9 +176,9 @@ mod inner {
 
         concurrently(&url, |i, db| async move {
             let run = if i % 2 == 0 {
-                Migrator::up(&db, None).await
+                Migrator::up(&db, None).await.map(drop)
             } else {
-                Migrator::down(&db, None).await
+                Migrator::down(&db, None).await.map(drop)
             };
             // A run gives up once another one has moved the state past it.
             match run {

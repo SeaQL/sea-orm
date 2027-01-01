@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 #[cfg(not(feature = "with-time"))]
 use std::time::SystemTime;
-use tracing::info;
 
 use super::{Migration, MigrationStatus, queries::*};
 use crate::{SchemaManager, seaql_migrations};
@@ -163,46 +162,33 @@ async fn drop_everything_impl(db: &DatabaseExecutor<'_>) -> Result<(), DbErr> {
     let db_backend = db.get_database_backend();
     let tables_query = query_tables(db)?;
 
-    // Temporarily disable the foreign key check
     if db_backend == DbBackend::Sqlite {
-        info!("Disabling foreign key check");
         db.execute_raw(Statement::from_string(
             db_backend,
             "PRAGMA foreign_keys = OFF".to_owned(),
         ))
         .await?;
-        info!("Foreign key check disabled");
     }
 
-    // Drop all foreign keys
     if db_backend == DbBackend::MySql {
-        info!("Dropping all foreign keys");
         let stmt = db.build(&query_mysql_foreign_keys(db));
         let rows = db.query_all_raw(stmt).await?;
         for row in rows.into_iter() {
             let constraint_name: String = row.try_get("", "CONSTRAINT_NAME")?;
             let table_name: String = row.try_get("", "TABLE_NAME")?;
-            info!(
-                "Dropping foreign key '{}' from table '{}'",
-                constraint_name, table_name
-            );
             let stmt = db.build(
                 ForeignKey::drop()
                     .table(Alias::new(table_name.as_str()))
                     .name(constraint_name.as_str()),
             );
             db.execute_raw(stmt).await?;
-            info!("Foreign key '{}' has been dropped", constraint_name);
         }
-        info!("All foreign keys dropped");
     }
 
-    // Drop all tables
     let stmt = db.build(&tables_query);
     let rows = db.query_all_raw(stmt).await?;
     for row in rows.into_iter() {
         let table_name: String = row.try_get("", "table_name")?;
-        info!("Dropping table '{}'", table_name);
         let stmt = db.build(
             Table::drop()
                 .table(Alias::new(table_name.as_str()))
@@ -210,17 +196,13 @@ async fn drop_everything_impl(db: &DatabaseExecutor<'_>) -> Result<(), DbErr> {
                 .cascade(),
         );
         db.execute_raw(stmt).await?;
-        info!("Table '{}' has been dropped", table_name);
     }
 
-    // Drop all types
     if db_backend == DbBackend::Postgres {
-        info!("Dropping all types");
         let stmt = db.build(&query_pg_types(db));
         let rows = db.query_all_raw(stmt).await?;
         for row in rows {
             let type_name: String = row.try_get("", "typname")?;
-            info!("Dropping type '{}'", type_name);
             let stmt = db.build(
                 Type::drop()
                     .name(Alias::new(&type_name))
@@ -228,19 +210,15 @@ async fn drop_everything_impl(db: &DatabaseExecutor<'_>) -> Result<(), DbErr> {
                     .cascade(),
             );
             db.execute_raw(stmt).await?;
-            info!("Type '{}' has been dropped", type_name);
         }
     }
 
-    // Restore the foreign key check
     if db_backend == DbBackend::Sqlite {
-        info!("Restoring foreign key check");
         db.execute_raw(Statement::from_string(
             db_backend,
             "PRAGMA foreign_keys = ON".to_owned(),
         ))
         .await?;
-        info!("Foreign key check restored");
     }
 
     Ok(())
@@ -377,8 +355,9 @@ pub async fn exec_up_with(
     migrations: Vec<Migration>,
     migration_table_name: DynIden,
     ignore_missing: bool,
-) -> Result<(), DbErr> {
+) -> Result<Vec<String>, DbErr> {
     let db = manager.get_connection();
+    let mut applied = Vec::new();
     let names: Vec<String> = migrations.iter().map(|m| m.name().to_owned()).collect();
     let known: HashSet<&str> = names.iter().map(String::as_str).collect();
     let pending_migrations: Vec<_> = migrations
@@ -386,15 +365,6 @@ pub async fn exec_up_with(
         .enumerate()
         .filter(|(_, m)| m.status == MigrationStatus::Pending)
         .collect();
-
-    if let Some(steps) = steps {
-        info!("Applying {} pending migrations", steps);
-    } else {
-        info!("Applying all pending migrations");
-    }
-    if pending_migrations.is_empty() {
-        info!("No pending migrations");
-    }
 
     for (i, Migration { migration, .. }) in pending_migrations {
         if let Some(steps) = steps.as_mut() {
@@ -405,7 +375,6 @@ pub async fn exec_up_with(
         }
 
         let use_txn = should_use_transaction(migration.as_ref(), db.get_database_backend());
-        info!("Applying migration '{}'", migration.name());
 
         if use_txn {
             let transaction = db.begin().await?;
@@ -417,26 +386,21 @@ pub async fn exec_up_with(
             )
             .await?;
             if !applied.map_or(Ok(true), |applied| should_apply(&names, i, &applied))? {
-                info!(
-                    "Migration '{}' has been applied by another process",
-                    migration.name()
-                );
                 continue;
             }
             let txn_manager = SchemaManager::new(&transaction);
             migration.up(&txn_manager).await?;
-            info!("Migration '{}' has been applied", migration.name());
             insert_migration_record(&transaction, migration.name(), migration_table_name.clone())
                 .await?;
             transaction.commit().await?;
         } else {
             migration.up(manager).await?;
-            info!("Migration '{}' has been applied", migration.name());
             insert_migration_record(db, migration.name(), migration_table_name.clone()).await?;
         }
+        applied.push(migration.name().to_owned());
     }
 
-    Ok(())
+    Ok(applied)
 }
 
 pub async fn exec_down_with(
@@ -445,8 +409,9 @@ pub async fn exec_down_with(
     migrations: Vec<Migration>,
     migration_table_name: DynIden,
     ignore_missing: bool,
-) -> Result<(), DbErr> {
+) -> Result<Vec<String>, DbErr> {
     let db = manager.get_connection();
+    let mut rolled_back = Vec::new();
     let names: Vec<String> = migrations.iter().map(|m| m.name().to_owned()).collect();
     let known: HashSet<&str> = names.iter().map(String::as_str).collect();
     let applied_migrations: Vec<_> = migrations
@@ -454,15 +419,6 @@ pub async fn exec_down_with(
         .enumerate()
         .filter(|(_, m)| m.status == MigrationStatus::Applied)
         .collect();
-
-    if let Some(steps) = steps {
-        info!("Rolling back {} applied migrations", steps);
-    } else {
-        info!("Rolling back all applied migrations");
-    }
-    if applied_migrations.is_empty() {
-        info!("No applied migrations");
-    }
 
     for (i, Migration { migration, .. }) in applied_migrations.into_iter().rev() {
         if let Some(steps) = steps.as_mut() {
@@ -473,7 +429,6 @@ pub async fn exec_down_with(
         }
 
         let use_txn = should_use_transaction(migration.as_ref(), db.get_database_backend());
-        info!("Rolling back migration '{}'", migration.name());
 
         if use_txn {
             let transaction = db.begin().await?;
@@ -485,26 +440,21 @@ pub async fn exec_down_with(
             )
             .await?;
             if !applied.map_or(Ok(true), |applied| should_roll_back(&names, i, &applied))? {
-                info!(
-                    "Migration '{}' has been rolled back by another process",
-                    migration.name()
-                );
                 continue;
             }
             let txn_manager = SchemaManager::new(&transaction);
             migration.down(&txn_manager).await?;
-            info!("Migration '{}' has been rolled back", migration.name());
             delete_migration_record(&transaction, migration.name(), migration_table_name.clone())
                 .await?;
             transaction.commit().await?;
         } else {
             migration.down(manager).await?;
-            info!("Migration '{}' has been rolled back", migration.name());
             delete_migration_record(db, migration.name(), migration_table_name.clone()).await?;
         }
+        rolled_back.push(migration.name().to_owned());
     }
 
-    Ok(())
+    Ok(rolled_back)
 }
 
 #[cfg(test)]
