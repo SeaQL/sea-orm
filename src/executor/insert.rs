@@ -543,19 +543,7 @@ fn decode_returning_pk<A>(row: &QueryResult) -> Result<PrimaryKeyValue<A>, DbErr
 where
     A: ActiveModelTrait,
 {
-    #[cfg(any(feature = "mock", feature = "proxy"))]
-    let decode_by_name = {
-        #[allow(unreachable_patterns)]
-        match row.row {
-            #[cfg(feature = "mock")]
-            crate::QueryResultRow::Mock(_) => true,
-            #[cfg(feature = "proxy")]
-            crate::QueryResultRow::Proxy(_) => true,
-            _ => false,
-        }
-    };
-    #[cfg(any(feature = "mock", feature = "proxy"))]
-    if decode_by_name {
+    if !row.preserves_column_order() {
         use sea_query::Iden;
 
         let cols = PrimaryKey::<A>::iter()
