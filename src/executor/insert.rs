@@ -380,7 +380,7 @@ where
             if returning {
                 let mut rows = db.query_all(&self.query).await?;
                 let row = rows.pop().ok_or(DbErr::RecordNotInserted)?;
-                let last_insert_id = decode_returning_pk::<A>(&row)?;
+                let last_insert_id = decode_returning_pk::<A>(&row, &mut None)?;
                 Ok(InsertResult { last_insert_id })
             } else {
                 let res = db.execute(&self.query).await?;
@@ -478,8 +478,9 @@ where
             async move {
                 let rows = db.query_all(&self.query).await?;
                 let mut keys = Vec::with_capacity(rows.len());
+                let mut cols = None;
                 for row in rows {
-                    keys.push(decode_returning_pk::<A>(&row)?);
+                    keys.push(decode_returning_pk::<A>(&row, &mut cols)?);
                 }
                 Ok(keys)
             }
@@ -539,16 +540,18 @@ where
 /// column position matches the exact order emitted by [`returning_pk`], while
 /// `MockRow` and `ProxyRow` keep name-based lookup because both store columns
 /// in a `BTreeMap` (lexicographical order rather than `RETURNING` order).
-fn decode_returning_pk<A>(row: &QueryResult) -> Result<PrimaryKeyValue<A>, DbErr>
+fn decode_returning_pk<A>(
+    row: &QueryResult,
+    cols: &mut Option<Vec<String>>,
+) -> Result<PrimaryKeyValue<A>, DbErr>
 where
     A: ActiveModelTrait,
 {
     if !row.preserves_column_order() {
         use sea_query::Iden;
 
-        let cols = PrimaryKey::<A>::iter()
-            .map(|col| col.to_string())
-            .collect::<Vec<_>>();
+        let cols = cols
+            .get_or_insert_with(|| PrimaryKey::<A>::iter().map(|col| col.to_string()).collect());
         return row
             .try_get_many("", cols.as_ref())
             .map_err(|_| DbErr::UnpackInsertId);
@@ -669,7 +672,7 @@ mod tests {
             ("group_id".to_owned(), 20.into()),
         ])));
 
-        let pk = decode_returning_pk::<membership::ActiveModel>(&row)?;
+        let pk = decode_returning_pk::<membership::ActiveModel>(&row, &mut None)?;
         assert_eq!(pk, (10, 20));
 
         Ok(())

@@ -342,14 +342,16 @@ impl QueryResult {
     /// storing columns in a `BTreeMap` keyed by name (`MockRow`, `ProxyRow`).
     pub(crate) fn preserves_column_order(&self) -> bool {
         #[cfg(feature = "mock")]
-        if self.try_as_mock_row().is_some() {
-            return false;
-        }
+        let is_mock = self.try_as_mock_row().is_some();
+        #[cfg(not(feature = "mock"))]
+        let is_mock = false;
+
         #[cfg(feature = "proxy")]
-        if self.try_as_proxy_row().is_some() {
-            return false;
-        }
-        true
+        let is_proxy = self.try_as_proxy_row().is_some();
+        #[cfg(not(feature = "proxy"))]
+        let is_proxy = false;
+
+        !(is_mock || is_proxy)
     }
 
     #[doc(hidden)]
